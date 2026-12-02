@@ -1,0 +1,558 @@
+import { createHash } from 'crypto';
+import type { Activity } from 'src/activities/entities/activity.entity';
+import { RUN_SPORTS } from 'src/activities/run-sports';
+import type { BestEffort, Trophy } from 'src/achievements/achievement-rules';
+import type { Goal } from 'src/goals/entities/goal.entity';
+import type { AgePlanAdjustment } from 'src/health/age-policy';
+import type { HealthAlert } from 'src/health/health-alerts.service';
+import { assessAdherence } from 'src/insights/adherence';
+import type { AthleteProfile } from 'src/training-plans/athlete-profile.service';
+import type { TrainingPlan } from 'src/training-plans/entities/training-plan.entity';
+import type { TrainingSession } from 'src/training-plans/entities/training-session.entity';
+import { QUALITY_SESSION_TYPES } from 'src/training-plans/training-session-state';
+
+export type WeeklyReviewSessionStatus =
+  | 'done'
+  | 'missed'
+  | 'swapped'
+  | 'pending';
+
+export interface WeeklyReviewAnchor {
+  type: 'race' | 'long_run' | null;
+  completed: boolean;
+}
+
+export interface WeeklyReviewLongRun {
+  plannedKm: number;
+  actualKm: number;
+  status: WeeklyReviewSessionStatus;
+}
+
+export interface WeeklyReviewQuality {
+  planned: number;
+  completed: number;
+  missed: number;
+  swapped: number;
+}
+
+export interface WeeklyReviewPace {
+  planned: number;
+  actual: number;
+}
+
+export interface WeeklyReviewMetrics {
+  plannedKm: number;
+  actualKm: number;
+  plannedSessions: number;
+  completedSessions: number;
+  longRun: WeeklyReviewLongRun | null;
+  quality: WeeklyReviewQuality;
+  pace: WeeklyReviewPace | null;
+  extraActivities: number;
+  noRuns: boolean;
+  noRunSessions: boolean;
+}
+
+export interface WeeklyReviewAchievement {
+  kind: 'trophy' | 'best_effort';
+  name: string;
+  detail: string;
+  date: string;
+}
+
+export interface WeeklyReviewContent {
+  overview: string;
+  wentWell: string[];
+  toImprove: string[];
+  goalLink: string;
+  achievements: WeeklyReviewAchievement[];
+}
+
+export interface WeeklyReviewWindow {
+  weekStart: Date;
+  weekEnd: Date;
+}
+
+export interface WeeklyReviewMetricsInput {
+  sessions: TrainingSession[];
+  activities: Activity[];
+  weekStart: Date;
+  weekEnd: Date;
+  now: Date;
+}
+
+export interface WeeklyReviewAchievementsInput {
+  trophies?: Trophy[];
+  bestEfforts?: BestEffort[];
+}
+
+export interface WeeklyReviewContextInput {
+  weekStart: Date;
+  weekEnd: Date;
+  now: Date;
+  plan: Pick<TrainingPlan, 'weekStart' | 'focus' | 'coachNotes'>;
+  sessions: TrainingSession[];
+  activities: Activity[];
+  metrics: WeeklyReviewMetrics;
+  goal?: Goal | null;
+  profile: AthleteProfile;
+  age?: number | null;
+  planAdjustment?: AgePlanAdjustment | null;
+  healthAlerts?: HealthAlert[];
+  achievements: WeeklyReviewAchievement[];
+}
+
+export interface WeeklyReviewHashInput {
+  weekStart: Date;
+  weekEnd: Date;
+  plan: Pick<TrainingPlan, 'id' | 'weekStart' | 'focus' | 'coachNotes'>;
+  sessions: TrainingSession[];
+  activities: Activity[];
+  goal?: Goal | null;
+  profile: AthleteProfile;
+  achievements: WeeklyReviewAchievement[];
+}
+
+function isDateOnly(value: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+function parseDateOnly(value: string): Date | null {
+  const [year, month, day] = value.split('-').map(Number);
+  const date = new Date(year, month - 1, day);
+  if (
+    date.getFullYear() !== year ||
+    date.getMonth() !== month - 1 ||
+    date.getDate() !== day
+  ) {
+    return null;
+  }
+  date.setHours(0, 0, 0, 0);
+  return date;
+}
+
+/**
+ * Resolve a janela semanal (segunda 00:00 a segunda seguinte) no horário
+ * local do servidor. Datas só de dia são lidas no calendário local, não em
+ * UTC, para não deslocar a segunda-feira em fusos negativos.
+ */
+export function resolveWeeklyReviewWindow(
+  weekStart: string | Date,
+): WeeklyReviewWindow | null {
+  let start: Date | null;
+
+  if (weekStart instanceof Date) {
+    start = new Date(weekStart.getTime());
+  } else if (isDateOnly(weekStart)) {
+    start = parseDateOnly(weekStart);
+  } else {
+    const parsed = new Date(weekStart);
+    start = Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+
+  if (!start) return null;
+
+  start.setHours(0, 0, 0, 0);
+  if (start.getDay() !== 1) return null;
+
+  const weekEnd = new Date(start.getTime());
+  weekEnd.setDate(weekEnd.getDate() + 7);
+
+  return { weekStart: start, weekEnd };
+}
+
+export function resolveWeeklyReviewAnchor(
+  sessions: TrainingSession[] | undefined,
+): WeeklyReviewAnchor {
+  const list = sessions ?? [];
+  const race = list.find((session) => session.type === 'race');
+  if (race) return { type: 'race', completed: Boolean(race.completed) };
+
+  const longRun = list.find((session) => session.type === 'long_run');
+  if (longRun)
+    return { type: 'long_run', completed: Boolean(longRun.completed) };
+
+  return { type: null, completed: false };
+}
+
+function activityDate(activity: Activity): Date | undefined {
+  return activity.start_date ?? undefined;
+}
+
+function isRunInsideWindow(
+  activity: Activity,
+  weekStart: Date,
+  weekEnd: Date,
+): boolean {
+  if (!RUN_SPORTS.includes(activity.sport_type)) return false;
+  const date = activityDate(activity);
+  if (!date) return false;
+  return date >= weekStart && date < weekEnd;
+}
+
+function sessionStatus(
+  session: TrainingSession,
+  now: Date,
+  weekEnd: Date,
+): WeeklyReviewSessionStatus {
+  if (!session.completed) {
+    return now >= weekEnd ? 'missed' : 'pending';
+  }
+
+  const adherence = assessAdherence({
+    plannedDistance: session.plannedDistance,
+    plannedPace: session.plannedPace,
+    actualDistance: session.actualDistance,
+    actualPace: session.actualPace,
+  });
+
+  return adherence?.verdict === 'diferente' ? 'swapped' : 'done';
+}
+
+function linkedActivityIds(sessions: TrainingSession[]): Set<string> {
+  return new Set(
+    sessions
+      .map((session) => session.activityId)
+      .filter((id): id is string => Boolean(id)),
+  );
+}
+
+/**
+ * Métricas do balanço, recalculadas sempre a partir do banco. Distâncias em
+ * metros, como `plannedWeeklyKm`; paces em segundos por km.
+ */
+export function buildWeeklyReviewMetrics(
+  input: WeeklyReviewMetricsInput,
+): WeeklyReviewMetrics {
+  const { sessions, activities, weekStart, weekEnd, now } = input;
+  const trainingSessions = sessions.filter(
+    (session) => session.type !== 'rest',
+  );
+  const runs = activities.filter((activity) =>
+    isRunInsideWindow(activity, weekStart, weekEnd),
+  );
+  const linkedActivityIdsSet = linkedActivityIds(sessions);
+
+  const plannedKm = trainingSessions.reduce(
+    (sum, session) => sum + (session.plannedDistance ?? 0),
+    0,
+  );
+  const actualKm = runs.reduce((sum, activity) => sum + activity.distance, 0);
+
+  const longRunSession = sessions.find(
+    (session) => session.type === 'long_run',
+  );
+  const longRun: WeeklyReviewLongRun | null = longRunSession
+    ? {
+        plannedKm: longRunSession.plannedDistance ?? 0,
+        actualKm: longRunSession.actualDistance ?? 0,
+        status: sessionStatus(longRunSession, now, weekEnd),
+      }
+    : null;
+
+  const qualitySessions = trainingSessions.filter((session) =>
+    QUALITY_SESSION_TYPES.includes(session.type),
+  );
+  const quality: WeeklyReviewQuality = {
+    planned: qualitySessions.length,
+    completed: 0,
+    missed: 0,
+    swapped: 0,
+  };
+  for (const session of qualitySessions) {
+    const status = sessionStatus(session, now, weekEnd);
+    if (status === 'done') quality.completed++;
+    else if (status === 'missed') quality.missed++;
+    else if (status === 'swapped') quality.swapped++;
+  }
+
+  const paired = trainingSessions.filter((session) =>
+    Boolean(session.activityId),
+  );
+  let plannedWeight = 0;
+  let plannedTime = 0;
+  let actualWeight = 0;
+  let actualTime = 0;
+
+  for (const session of paired) {
+    if ((session.plannedPace ?? 0) > 0 && (session.plannedDistance ?? 0) > 0) {
+      plannedTime += session.plannedPace * session.plannedDistance;
+      plannedWeight += session.plannedDistance;
+    }
+    if ((session.actualPace ?? 0) > 0 && (session.actualDistance ?? 0) > 0) {
+      actualTime += session.actualPace! * session.actualDistance!;
+      actualWeight += session.actualDistance!;
+    }
+  }
+
+  const pace: WeeklyReviewPace | null =
+    paired.length > 0 && (plannedWeight > 0 || actualWeight > 0)
+      ? {
+          planned: plannedWeight > 0 ? plannedTime / plannedWeight : 0,
+          actual: actualWeight > 0 ? actualTime / actualWeight : 0,
+        }
+      : null;
+
+  const extraActivities = runs.filter(
+    (activity) => !linkedActivityIdsSet.has(activity.id),
+  ).length;
+
+  return {
+    plannedKm,
+    actualKm,
+    plannedSessions: trainingSessions.length,
+    completedSessions: trainingSessions.filter((session) => session.completed)
+      .length,
+    longRun,
+    quality,
+    pace,
+    extraActivities,
+    noRuns: runs.length === 0,
+    noRunSessions: trainingSessions.length === 0,
+  };
+}
+
+function inWindow(iso: string | null | undefined, window: WeeklyReviewWindow) {
+  if (!iso) return false;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return false;
+  return date >= window.weekStart && date < window.weekEnd;
+}
+
+function formatSeconds(total: number): string {
+  const safe = Math.max(0, Math.round(total));
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const seconds = safe % 60;
+  const mm = minutes.toString().padStart(2, '0');
+  const ss = seconds.toString().padStart(2, '0');
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${minutes}:${ss}`;
+}
+
+/**
+ * Conquista citada pelo balanço: só troféus e melhores tempos com data dentro
+ * da semana. Nada é criado nem recalculado aqui.
+ */
+export function resolveWeeklyReviewAchievements(
+  input: WeeklyReviewAchievementsInput,
+  window: WeeklyReviewWindow,
+): WeeklyReviewAchievement[] {
+  const achievements: WeeklyReviewAchievement[] = [];
+
+  for (const trophy of input.trophies ?? []) {
+    if (!trophy.earned || !inWindow(trophy.earnedDate, window)) continue;
+    achievements.push({
+      kind: 'trophy',
+      name: trophy.name,
+      detail: trophy.description,
+      date: trophy.earnedDate!,
+    });
+  }
+
+  for (const effort of input.bestEfforts ?? []) {
+    if (!inWindow(effort.achievedAt, window)) continue;
+    achievements.push({
+      kind: 'best_effort',
+      name: `Melhor esforço de ${effort.distanceKm} km`,
+      detail: `${formatSeconds(effort.timeSeconds)} (${formatSeconds(effort.paceSecondsPerKm)}/km)`,
+      date: effort.achievedAt!,
+    });
+  }
+
+  return achievements.sort((a, b) => {
+    const byDate = a.date.localeCompare(b.date);
+    return byDate !== 0 ? byDate : a.name.localeCompare(b.name);
+  });
+}
+
+function toKm(meters: number): number {
+  return Math.round((meters / 1000) * 100) / 100;
+}
+
+function formatPace(secondsPerKm: number): string | null {
+  if (!secondsPerKm || secondsPerKm <= 0) return null;
+  return formatSeconds(secondsPerKm);
+}
+
+function dateOnly(date: Date | string | null | undefined): string | null {
+  if (!date) return null;
+  const parsed = date instanceof Date ? date : new Date(date);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed.toISOString().slice(0, 10);
+}
+
+/**
+ * Contexto JSON enviado ao modelo. Só dados reais do banco; a conquista entra
+ * pelo campo determinístico montado pelo servidor.
+ */
+export function buildWeeklyReviewContext(
+  input: WeeklyReviewContextInput,
+): string {
+  const linkedIds = linkedActivityIds(input.sessions);
+
+  return JSON.stringify({
+    semana: {
+      inicio: dateOnly(input.weekStart),
+      fim: dateOnly(input.weekEnd),
+    },
+    plano: {
+      inicio: dateOnly(input.plan.weekStart),
+      foco: input.plan.focus ?? null,
+      notas: input.plan.coachNotes ?? null,
+    },
+    meta: input.goal
+      ? {
+          titulo: input.goal.title,
+          provaKm: toKm(input.goal.targetDistance),
+          dataAlvo: dateOnly(input.goal.targetDate),
+          tempoAlvoSegundos: input.goal.targetTime ?? null,
+          diasPorSemana: input.goal.daysPerWeek,
+          diaLongao: input.goal.longRunDay ?? null,
+        }
+      : null,
+    metricas: {
+      volumePlanejadoKm: toKm(input.metrics.plannedKm),
+      volumeRealizadoKm: toKm(input.metrics.actualKm),
+      sessoesPlanejadas: input.metrics.plannedSessions,
+      sessoesConcluidas: input.metrics.completedSessions,
+      longao: input.metrics.longRun
+        ? {
+            planejadoKm: toKm(input.metrics.longRun.plannedKm),
+            realizadoKm: toKm(input.metrics.longRun.actualKm),
+            status: input.metrics.longRun.status,
+          }
+        : null,
+      qualidade: input.metrics.quality,
+      pacePlanejado: formatPace(input.metrics.pace?.planned ?? 0),
+      paceRealizado: formatPace(input.metrics.pace?.actual ?? 0),
+      atividadesExtras: input.metrics.extraActivities,
+      semCorrida: input.metrics.noRuns,
+      semSessaoDeCorrida: input.metrics.noRunSessions,
+    },
+    sessoes: input.sessions.map((session) => ({
+      dia: session.day,
+      tipo: session.type,
+      kmPlanejados: toKm(session.plannedDistance ?? 0),
+      pacePlanejado: formatPace(session.plannedPace ?? 0),
+      concluida: Boolean(session.completed),
+      kmRealizados:
+        session.actualDistance != null ? toKm(session.actualDistance) : null,
+      paceRealizado: formatPace(session.actualPace ?? 0),
+      status:
+        session.type === 'rest'
+          ? 'rest'
+          : sessionStatus(session, input.now, input.weekEnd),
+    })),
+    atividades: input.activities
+      .filter((activity) =>
+        isRunInsideWindow(activity, input.weekStart, input.weekEnd),
+      )
+      .map((activity) => ({
+        nome: activity.name,
+        data: dateOnly(activity.start_date),
+        km: toKm(activity.distance),
+        pace:
+          activity.moving_time && activity.distance
+            ? formatPace(activity.moving_time / (activity.distance / 1000))
+            : null,
+        vinculada: linkedIds.has(activity.id),
+      })),
+    perfil: {
+      nivel: input.profile.level,
+      volumeSemanalRecenteKm: input.profile.recentWeeklyKm,
+      longaoRecenteKm: input.profile.longestRunKm,
+      corridasPorSemana: input.profile.runsPerWeek,
+      idade: input.age ?? input.profile.age ?? null,
+    },
+    limitePorIdade: input.planAdjustment?.reason ?? null,
+    alertasDeSaude: (input.healthAlerts ?? []).slice(0, 5).map((alert) => ({
+      severidade: alert.severity,
+      titulo: alert.title,
+      mensagem: alert.message,
+      recomendacao: alert.recommendation,
+    })),
+    conquistas: input.achievements,
+  });
+}
+
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value
+      .map(canonicalize)
+      .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  }
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return Object.keys(record)
+      .sort()
+      .reduce<Record<string, unknown>>((acc, key) => {
+        acc[key] = canonicalize(record[key]);
+        return acc;
+      }, {});
+  }
+  return value;
+}
+
+/**
+ * Hash determinístico do insumo: a mesma entrada, em qualquer ordem, gera o
+ * mesmo valor; mudança de plano, sessão, atividade, meta ou perfil muda o hash.
+ */
+export function buildWeeklyReviewInputHash(
+  input: WeeklyReviewHashInput,
+): string {
+  const payload = {
+    semana: {
+      inicio: input.weekStart.toISOString(),
+      fim: input.weekEnd.toISOString(),
+    },
+    plano: {
+      id: input.plan.id,
+      inicio: input.plan.weekStart,
+      foco: input.plan.focus ?? null,
+      notas: input.plan.coachNotes ?? null,
+    },
+    meta: input.goal
+      ? {
+          id: input.goal.id,
+          distancia: input.goal.targetDistance,
+          dataAlvo: input.goal.targetDate,
+          temAlvo: input.goal.targetTime ?? null,
+          diasPorSemana: input.goal.daysPerWeek,
+          diaLongao: input.goal.longRunDay ?? null,
+          status: input.goal.status,
+        }
+      : null,
+    perfil: {
+      nivel: input.profile.level,
+      volumeSemanalRecenteKm: input.profile.recentWeeklyKm,
+      longaoRecenteKm: input.profile.longestRunKm,
+      corridasPorSemana: input.profile.runsPerWeek,
+      idade: input.profile.age ?? null,
+    },
+    sessoes: input.sessions.map((session) => ({
+      id: session.id,
+      dia: session.day,
+      ordemDia: session.dayOrder,
+      tipo: session.type,
+      kmPlanejados: session.plannedDistance ?? 0,
+      pacePlanejado: session.plannedPace ?? 0,
+      concluida: Boolean(session.completed),
+      atividade: session.activityId ?? null,
+      kmRealizados: session.actualDistance ?? null,
+      paceRealizado: session.actualPace ?? null,
+    })),
+    atividades: input.activities.map((activity) => ({
+      id: activity.id,
+      data: activityDate(activity)?.toISOString() ?? null,
+      esporte: activity.sport_type,
+      nome: activity.name,
+      km: activity.distance,
+      tempo: activity.moving_time,
+    })),
+    conquistas: input.achievements,
+  };
+
+  return createHash('sha256')
+    .update(JSON.stringify(canonicalize(payload)))
+    .digest('hex');
+}

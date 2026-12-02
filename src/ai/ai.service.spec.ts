@@ -47,6 +47,13 @@ const PLAN_REVIEW_JSON = JSON.stringify({
 
 const MATCH_JSON = JSON.stringify({ sessionId: 'session-1', reason: 'ok' });
 
+const WEEKLY_REVIEW_JSON = JSON.stringify({
+  overview: 'Semana bem conduzida.',
+  wentWell: ['Longão cumprido'],
+  toImprove: ['Cuidar do descanso'],
+  goalLink: 'A base construída sustenta a meta.',
+});
+
 function result(
   text: string,
   tier: AiTier = 'cheap',
@@ -70,6 +77,8 @@ function textForTask(task: AiTask): string {
       return INSIGHT_JSON;
     case 'plan_review':
       return PLAN_REVIEW_JSON;
+    case 'weekly_review':
+      return WEEKLY_REVIEW_JSON;
     case 'activity_match':
       return MATCH_JSON;
     case 'coach_reply':
@@ -210,6 +219,17 @@ describe('AiService', () => {
       lastContent: 'contexto do plano',
     });
 
+    await service.generateWeeklyReview('contexto do balanço');
+    expectRequest(lastComplete(), {
+      task: 'weekly_review',
+      temperature: 0.2,
+      maxTokens: 2000,
+      timeoutMs: 45000,
+      systemStartsWith:
+        'Você é o Veltra Coach, treinador de corrida experiente. Analise a semana',
+      lastContent: 'contexto do balanço',
+    });
+
     await service.classifyActivityMatch('contexto do pareamento');
     expectRequest(lastComplete(), {
       task: 'activity_match',
@@ -263,6 +283,25 @@ describe('AiService', () => {
       lastContent: 'como estou?',
     });
     expect(tokens).toEqual(['Resposta do coach']);
+  });
+
+  it('devolve null quando o parser do balanço semanal não recebe o JSON esperado', async () => {
+    provider.complete.mockResolvedValue(result('não é json'));
+
+    await expect(service.generateWeeklyReview('contexto')).resolves.toBeNull();
+  });
+
+  it('lê o balanço semanal com os campos de texto do contrato', async () => {
+    provider.complete.mockResolvedValueOnce(result(WEEKLY_REVIEW_JSON));
+
+    const review = await service.generateWeeklyReview('contexto');
+
+    expect(review).toEqual({
+      overview: 'Semana bem conduzida.',
+      wentWell: ['Longão cumprido'],
+      toImprove: ['Cuidar do descanso'],
+      goalLink: 'A base construída sustenta a meta.',
+    });
   });
 
   it('escala para o premium quando o texto do cheap não passa no parser', async () => {

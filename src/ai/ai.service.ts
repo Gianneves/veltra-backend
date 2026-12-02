@@ -41,6 +41,13 @@ export interface ActivityInsightContent {
   tips: string[];
 }
 
+export interface WeeklyReviewContent {
+  overview: string;
+  wentWell: string[];
+  toImprove: string[];
+  goalLink: string;
+}
+
 export interface CoachProposal {
   session: number;
   changes: {
@@ -64,6 +71,7 @@ export interface CoachReplyResult {
 export const MAX_COACH_PROPOSALS = 5;
 
 const PLAN_REVIEW_TIMEOUT_MS = 45000;
+const WEEKLY_REVIEW_TIMEOUT_MS = 45000;
 const ACTIVITY_MATCH_TIMEOUT_MS = 20000;
 const ACTIVITY_INSIGHT_TIMEOUT_MS = 30000;
 const COACH_REPLY_TIMEOUT_MS = 60000;
@@ -400,6 +408,36 @@ Regras: português do Brasil; "overview" com 2-3 frases resumindo a estratégia;
     );
   }
 
+  async generateWeeklyReview(
+    context: string,
+  ): Promise<WeeklyReviewContent | null> {
+    if (!this.isConfigured()) return null;
+
+    const messages: AiProviderMessage[] = [
+      {
+        role: 'system',
+        content: `Você é o Veltra Coach, treinador de corrida experiente. Analise a semana de treino do atleta e escreva o balanço semanal.
+Responda SOMENTE com JSON válido, sem markdown, no formato:
+{"overview":"...","wentWell":["..."],"toImprove":["..."],"goalLink":"..."}
+Regras: português do Brasil; "overview" com 2-3 frases resumindo a semana; "wentWell" com 2 a 4 itens curtos do que foi bem; "toImprove" com 1 a 3 itens práticos do que melhorar; "goalLink" com 1-2 frases ligando a semana à meta ativa, ou dizendo que não há meta ativa para comparar. Reconheça o que foi cumprido ou superado e seja honesto sobre o que faltou. Se "semCorrida" for true, diga que não houve corrida registrada na semana. Se "semSessaoDeCorrida" for true, diga que não havia o que comparar no plano. Cite a conquista da semana quando "conquistas" trouxer alguma. Respeite "limitePorIdade" e nunca proponha acima dele. Nunca faça diagnóstico médico; se houver "alertasDeSaude", seja cauteloso e recomende acompanhamento profissional quando indicado. Use apenas os dados do contexto e não invente números.`,
+      },
+      { role: 'user', content: context },
+    ];
+
+    return this.invokeParsed(
+      'weekly_review',
+      0.2,
+      {
+        contextLength: context.length,
+        hasHealthSignal: hasHealthSignal(context),
+      },
+      messages,
+      (text) => this.parseWeeklyReview(text),
+      WEEKLY_REVIEW_TIMEOUT_MS,
+      'Erro ao gerar balanço semanal com IA',
+    );
+  }
+
   async classifyActivityMatch(
     context: string,
   ): Promise<{ sessionId: string; reason?: string } | null> {
@@ -553,6 +591,42 @@ Regras: escolha apenas ids presentes em "candidatos"; prefira o candidato com ma
 
   private providerOf(err: unknown): AiProviderName | null {
     return err instanceof AiProviderUnavailableError ? err.provider : null;
+  }
+
+  private parseWeeklyReview(text: string): WeeklyReviewContent | null {
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start < 0 || end <= start) return null;
+
+    try {
+      const parsed = JSON.parse(text.slice(start, end + 1)) as {
+        overview?: unknown;
+        wentWell?: unknown;
+        toImprove?: unknown;
+        goalLink?: unknown;
+      };
+
+      if (typeof parsed.overview !== 'string') return null;
+      if (typeof parsed.goalLink !== 'string') return null;
+      if (!Array.isArray(parsed.wentWell)) return null;
+      if (!Array.isArray(parsed.toImprove)) return null;
+
+      return {
+        overview: parsed.overview,
+        wentWell: this.parseStringList(parsed.wentWell),
+        toImprove: this.parseStringList(parsed.toImprove),
+        goalLink: parsed.goalLink,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private parseStringList(raw: unknown[]): string[] {
+    return raw
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
   }
 
   private parsePlanReview(text: string): PlanReview | null {
