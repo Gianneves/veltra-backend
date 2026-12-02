@@ -1,0 +1,390 @@
+import type { Activity } from 'src/activities/entities/activity.entity';
+import type { BestEffort, Trophy } from 'src/achievements/achievement-rules';
+import type { Goal } from 'src/goals/entities/goal.entity';
+import type { AthleteProfile } from 'src/training-plans/athlete-profile.service';
+import type { TrainingPlan } from 'src/training-plans/entities/training-plan.entity';
+import type { TrainingSession } from 'src/training-plans/entities/training-session.entity';
+import {
+  buildWeeklyReviewInputHash,
+  buildWeeklyReviewMetrics,
+  resolveWeeklyReviewAchievements,
+  resolveWeeklyReviewAnchor,
+  resolveWeeklyReviewWindow,
+  type WeeklyReviewMetrics,
+} from './weekly-review-context';
+
+const WEEK_START = new Date(2026, 10, 30); // segunda-feira, 30/11/2026 local
+const WEEK_END = new Date(2026, 11, 7);
+const AFTER_WEEK = new Date(2026, 11, 8, 9, 0, 0);
+
+function session(overrides: Partial<TrainingSession> = {}): TrainingSession {
+  return {
+    id: 'session-1',
+    planId: 'plan-1',
+    day: 'Seg',
+    dayOrder: 0,
+    type: 'easy',
+    plannedDistance: 5000,
+    plannedPace: 380,
+    completed: false,
+    activityId: null,
+    actualDistance: null,
+    actualPace: null,
+    ...overrides,
+  } as TrainingSession;
+}
+
+function activity(overrides: Partial<Activity> = {}): Activity {
+  return {
+    id: 'activity-1',
+    activityStravaId: 1,
+    elapsed_time: 2000,
+    moving_time: 1800,
+    name: 'Corrida',
+    type: 'Run',
+    sport_type: 'Run',
+    distance: 5000,
+    start_date: new Date(2026, 11, 1, 8, 0, 0),
+    ...overrides,
+  } as Activity;
+}
+
+function metrics(
+  sessions: TrainingSession[],
+  activities: Activity[],
+  now: Date = AFTER_WEEK,
+): WeeklyReviewMetrics {
+  return buildWeeklyReviewMetrics({
+    sessions,
+    activities,
+    weekStart: WEEK_START,
+    weekEnd: WEEK_END,
+    now,
+  });
+}
+
+const profile = {
+  level: 'intermediate',
+  hasData: true,
+  recentWeeklyKm: 42,
+  peakWeeklyKm: 48,
+  typicalWeeklyKm: 45,
+  longestRunKm: 18,
+  runsPerWeek: 4,
+} as AthleteProfile;
+
+const goal = {
+  id: 'goal-1',
+  userId: 'user-1',
+  title: 'Meia maratona',
+  targetDistance: 21100,
+  targetDate: '2026-12-20',
+  discipline: 'Corrida de rua',
+  currentProgress: 0,
+  status: 'active',
+  daysPerWeek: 4,
+  threeKmTime: 0,
+} as Goal;
+
+const plan = {
+  id: 'plan-1',
+  userId: 'user-1',
+  weekStart: WEEK_START.toISOString(),
+  focus: 'Base',
+  coachNotes: 'Semana de base',
+} as TrainingPlan;
+
+describe('weekly-review-context', () => {
+  it('calcula volume, longão, qualidade e pace na janela da semana', () => {
+    const sessions = [
+      session({
+        id: 'long',
+        type: 'long_run',
+        dayOrder: 2,
+        plannedDistance: 18000,
+        plannedPace: 360,
+        completed: true,
+        activityId: 'activity-long',
+        actualDistance: 18400,
+        actualPace: 365,
+      }),
+      session({
+        id: 'interval',
+        type: 'interval',
+        dayOrder: 1,
+        plannedDistance: 8000,
+        plannedPace: 300,
+        completed: true,
+        activityId: 'activity-interval',
+        actualDistance: 7000,
+        actualPace: 330,
+      }),
+      session({
+        id: 'tempo',
+        type: 'tempo',
+        dayOrder: 3,
+        plannedDistance: 10000,
+        plannedPace: 320,
+        completed: true,
+        activityId: 'activity-tempo',
+        actualDistance: 5000,
+        actualPace: 420,
+      }),
+      session({
+        id: 'fartlek',
+        type: 'fartlek',
+        dayOrder: 4,
+        plannedDistance: 6000,
+        plannedPace: 330,
+        completed: false,
+      }),
+      session({
+        id: 'easy',
+        type: 'easy',
+        dayOrder: 5,
+        plannedDistance: 5000,
+        plannedPace: 380,
+        completed: true,
+      }),
+      session({
+        id: 'rest',
+        type: 'rest',
+        dayOrder: 6,
+        plannedDistance: 0,
+        plannedPace: 0,
+      }),
+    ];
+
+    const activities = [
+      activity({
+        id: 'activity-long',
+        distance: 18400,
+        moving_time: 6716,
+        start_date: new Date(2026, 11, 2, 7, 0, 0),
+      }),
+      activity({
+        id: 'activity-interval',
+        distance: 7000,
+        moving_time: 2310,
+        start_date: new Date(2026, 11, 1, 7, 0, 0),
+      }),
+      activity({
+        id: 'activity-tempo',
+        distance: 5000,
+        moving_time: 2100,
+        start_date: new Date(2026, 11, 3, 7, 0, 0),
+      }),
+      activity({
+        id: 'activity-extra',
+        distance: 3000,
+        moving_time: 1050,
+        start_date: new Date(2026, 11, 4, 7, 0, 0),
+      }),
+    ];
+
+    const result = metrics(sessions, activities);
+
+    expect(result.plannedKm).toBe(47000);
+    expect(result.actualKm).toBe(33400);
+    expect(result.plannedSessions).toBe(5);
+    expect(result.completedSessions).toBe(4);
+    expect(result.longRun).toEqual({
+      plannedKm: 18000,
+      actualKm: 18400,
+      status: 'done',
+    });
+    expect(result.quality).toEqual({
+      planned: 3,
+      completed: 1,
+      missed: 1,
+      swapped: 1,
+    });
+    expect(result.pace?.planned).toBeCloseTo(335.56, 1);
+    expect(result.pace?.actual).toBeCloseTo(365.99, 1);
+    expect(result.extraActivities).toBe(1);
+    expect(result.noRuns).toBe(false);
+    expect(result.noRunSessions).toBe(false);
+  });
+
+  it('separa atividades extras e ignora descanso', () => {
+    const sessions = [
+      session({
+        id: 'rest',
+        type: 'rest',
+        plannedDistance: 0,
+        plannedPace: 0,
+      }),
+      session({
+        id: 'easy',
+        completed: true,
+        activityId: 'activity-easy',
+        actualDistance: 5200,
+        actualPace: 375,
+      }),
+      session({
+        id: 'interval',
+        type: 'interval',
+        plannedDistance: 8000,
+        completed: false,
+      }),
+    ];
+
+    const activities = [
+      activity({ id: 'activity-easy', distance: 5200 }),
+      activity({ id: 'activity-extra', distance: 4000 }),
+    ];
+
+    const result = metrics(sessions, activities, new Date(2026, 11, 2, 12, 0));
+
+    expect(result.plannedKm).toBe(13000);
+    expect(result.plannedSessions).toBe(2);
+    expect(result.actualKm).toBe(9200);
+    expect(result.extraActivities).toBe(1);
+    expect(result.quality).toEqual({
+      planned: 1,
+      completed: 0,
+      missed: 0,
+      swapped: 0,
+    });
+    expect(result.pace).toEqual({ planned: 380, actual: 375 });
+  });
+
+  it('sinaliza semana sem corrida e plano sem sessão de corrida', () => {
+    const result = metrics(
+      [
+        session({
+          id: 'rest',
+          type: 'rest',
+          plannedDistance: 0,
+          plannedPace: 0,
+        }),
+      ],
+      [],
+    );
+
+    expect(result.noRuns).toBe(true);
+    expect(result.noRunSessions).toBe(true);
+    expect(result.plannedKm).toBe(0);
+    expect(result.actualKm).toBe(0);
+    expect(result.extraActivities).toBe(0);
+  });
+
+  it('cita a conquista da semana e ignora a antiga', () => {
+    const trophies: Trophy[] = [
+      {
+        id: 'century',
+        name: 'Centenário',
+        description: 'Acumule 100 km de corrida',
+        icon: 'trophy',
+        category: 'distance',
+        earned: true,
+        earnedDate: '2026-12-03T10:00:00.000Z',
+        progress: null,
+      },
+      {
+        id: 'marathoner',
+        name: 'Maratonista',
+        description: 'Complete uma maratona',
+        icon: 'medal',
+        category: 'distance',
+        earned: true,
+        earnedDate: '2026-10-03T10:00:00.000Z',
+        progress: null,
+      },
+    ];
+    const bestEfforts: BestEffort[] = [
+      {
+        distanceKm: 10,
+        timeSeconds: 2700,
+        paceSecondsPerKm: 270,
+        activityId: 'activity-1',
+        activityName: '10 km forte',
+        achievedAt: '2026-12-02T10:00:00.000Z',
+      },
+      {
+        distanceKm: 5,
+        timeSeconds: 1500,
+        paceSecondsPerKm: 300,
+        activityId: 'activity-2',
+        activityName: '5 km antigo',
+        achievedAt: '2026-11-01T10:00:00.000Z',
+      },
+    ];
+
+    const result = resolveWeeklyReviewAchievements(
+      { trophies, bestEfforts },
+      { weekStart: WEEK_START, weekEnd: WEEK_END },
+    );
+
+    expect(result).toEqual([
+      expect.objectContaining({
+        kind: 'best_effort',
+        name: 'Melhor esforço de 10 km',
+      }),
+      expect.objectContaining({ kind: 'trophy', name: 'Centenário' }),
+    ]);
+  });
+
+  it('gera o mesmo hash para a mesma entrada em ordem diferente', () => {
+    const sessions = [
+      session({ id: 'session-a', activityId: 'activity-a' }),
+      session({ id: 'session-b', type: 'long_run' }),
+    ];
+    const activities = [
+      activity({ id: 'activity-a' }),
+      activity({ id: 'activity-b', distance: 7000 }),
+    ];
+
+    const base = {
+      weekStart: WEEK_START,
+      weekEnd: WEEK_END,
+      plan,
+      sessions,
+      activities,
+      goal,
+      profile,
+      achievements: [],
+    };
+
+    const first = buildWeeklyReviewInputHash(base);
+    const second = buildWeeklyReviewInputHash({
+      ...base,
+      sessions: [...sessions].reverse(),
+      activities: [...activities].reverse(),
+    });
+
+    expect(first).toBe(second);
+
+    const changed = buildWeeklyReviewInputHash({
+      ...base,
+      activities: [
+        activity({ id: 'activity-a', distance: 5100 }),
+        activity({ id: 'activity-b', distance: 7000 }),
+      ],
+    });
+
+    expect(changed).not.toBe(first);
+  });
+
+  it('resolve a âncora com precedência da prova e a janela de segunda-feira', () => {
+    const window = resolveWeeklyReviewWindow('2026-11-30');
+
+    expect(window?.weekStart.getDay()).toBe(1);
+    expect(window?.weekEnd.getTime()).toBe(new Date(2026, 11, 7).getTime());
+
+    expect(
+      resolveWeeklyReviewAnchor([
+        session({ id: 'long', type: 'long_run', completed: true }),
+        session({ id: 'race', type: 'race', completed: false }),
+      ]),
+    ).toEqual({ type: 'race', completed: false });
+
+    expect(resolveWeeklyReviewAnchor([session({ type: 'easy' })])).toEqual({
+      type: null,
+      completed: false,
+    });
+
+    expect(resolveWeeklyReviewWindow('2026-11-29')).toBeNull();
+    expect(resolveWeeklyReviewWindow('2026-13-01')).toBeNull();
+  });
+});

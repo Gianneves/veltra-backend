@@ -1,7 +1,7 @@
 import { Module } from '@nestjs/common';
 import { UsersModule } from './users/users.module';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
-import { TypeOrmModule } from '@nestjs/typeorm';
+import { TypeOrmModule, type TypeOrmModuleOptions } from '@nestjs/typeorm';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { APP_GUARD } from '@nestjs/core';
 import { RedisModule } from './redis/redis.module';
@@ -17,6 +17,7 @@ import { AnalyticsModule } from './analytics/analytics.module';
 import { AchievementsModule } from './achievements/achievements.module';
 import { StravaWebhookModule } from './strava-webhook/strava-webhook.module';
 import { HealthModule } from './health/health.module';
+import { WeeklyReviewsModule } from './weekly-reviews/weekly-reviews.module';
 
 @Module({
   imports: [
@@ -30,16 +31,16 @@ import { HealthModule } from './health/health.module';
     ConfigModule.forRoot({ isGlobal: true }),
     TypeOrmModule.forRootAsync({
       inject: [ConfigService],
-      useFactory: (configService: ConfigService) => ({
-        type: configService.get('DB_TYPE'),
-        host: configService.get('DB_HOST'),
-        port: configService.get('DB_PORT'),
-        username: configService.get('DB_USERNAME'),
-        database: configService.get('DB_DATABASE'),
-        password: configService.get('DB_PASSWORD'),
+      useFactory: (configService: ConfigService): TypeOrmModuleOptions => ({
+        type: configService.get<string>('DB_TYPE') as 'postgres',
+        host: configService.get<string>('DB_HOST'),
+        port: Number(configService.get<string>('DB_PORT')),
+        username: configService.get<string>('DB_USERNAME'),
+        database: configService.get<string>('DB_DATABASE'),
+        password: configService.get<string>('DB_PASSWORD'),
         autoLoadEntities: configService.get('DB_AUTOLOADENTITIES') === '1',
         synchronize: configService.get('DB_SYNCHRONIZE') === '1',
-      }) as any,
+      }),
     }),
     UsersModule,
     RedisModule,
@@ -55,6 +56,7 @@ import { HealthModule } from './health/health.module';
     AchievementsModule,
     StravaWebhookModule,
     HealthModule,
+    WeeklyReviewsModule,
   ],
   controllers: [],
   providers: [

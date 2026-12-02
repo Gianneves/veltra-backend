@@ -7,6 +7,7 @@ export type AiTask =
   | 'activity_match'
   | 'activity_insight'
   | 'plan_review'
+  | 'weekly_review'
   | 'coach_reply'
   | 'generic';
 
@@ -44,6 +45,7 @@ export const MAX_TOKENS_BY_TASK: Record<AiTask, number> = {
   activity_match: 300,
   activity_insight: 900,
   plan_review: 2000,
+  weekly_review: 2000,
   coach_reply: 1400,
   generic: 700,
 };
@@ -107,6 +109,10 @@ export class AiModelRouter {
 
     if (signals.task === 'plan_review') {
       return this.decision('premium', 'multi_week_plan_analysis');
+    }
+
+    if (signals.task === 'weekly_review') {
+      return this.decision('premium', 'weekly_balance_analysis');
     }
 
     if (healthSignal) {
