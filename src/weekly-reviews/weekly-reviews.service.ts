@@ -57,6 +57,15 @@ export interface WeeklyReviewView {
 
 export const WEEKLY_REVIEW_LOCK_PREFIX = 'weekly-review:attempt:';
 export const WEEKLY_REVIEW_LOCK_TTL_SECONDS = 60;
+export const WEEKLY_REVIEW_STALE_MS = 60 * 1000;
+
+interface WeeklyReviewGeneration {
+  review: WeeklyReview;
+  plan: TrainingPlan;
+  userId: string;
+  window: WeeklyReviewWindow;
+  now: Date;
+}
 
 @Injectable()
 export class WeeklyReviewsService {
@@ -113,12 +122,13 @@ export class WeeklyReviewsService {
         return { weekStart, state: 'waiting_anchor', anchor, review: null };
       }
 
-      review = await this.createPendingReview(userId, plan);
-      created = true;
+      const pending = await this.createPendingReview(userId, plan);
+      review = pending.review;
+      created = pending.created;
     }
 
     if (review.status === 'pending' && (created || this.isStale(review, now))) {
-      this.scheduleGeneration(review, plan, userId, window, anchor, now);
+      this.scheduleGeneration({ review, plan, userId, window, now });
     }
 
     const activities = await this.activitiesFor(
@@ -136,7 +146,7 @@ export class WeeklyReviewsService {
 
     return {
       weekStart,
-      state: this.stateOf(review.status),
+      state: review.status,
       anchor,
       review: {
         id: review.id,
@@ -183,19 +193,15 @@ export class WeeklyReviewsService {
   private isStale(review: WeeklyReview, now: Date): boolean {
     const updatedAt = review.updatedAt?.getTime();
     if (!updatedAt) return true;
-    return now.getTime() - updatedAt >= WEEKLY_REVIEW_LOCK_TTL_SECONDS * 1000;
-  }
-
-  private stateOf(status: WeeklyReviewStatus): WeeklyReviewState {
-    return status;
+    return now.getTime() - updatedAt >= WEEKLY_REVIEW_STALE_MS;
   }
 
   private async createPendingReview(
     userId: string,
     plan: TrainingPlan,
-  ): Promise<WeeklyReview> {
+  ): Promise<{ review: WeeklyReview; created: boolean }> {
     const existing = await this.findReview(plan.id, userId);
-    if (existing) return existing;
+    if (existing) return { review: existing, created: false };
 
     const review = this.reviewRepository.create({
       userId,
@@ -205,12 +211,13 @@ export class WeeklyReviewsService {
     });
 
     try {
-      return await this.reviewRepository.save(review);
+      const saved = await this.reviewRepository.save(review);
+      return { review: saved, created: true };
     } catch (err) {
       if (!this.isUniqueViolation(err)) throw err;
 
       const concurrent = await this.findReview(plan.id, userId);
-      if (concurrent) return concurrent;
+      if (concurrent) return { review: concurrent, created: false };
       throw err;
     }
   }
@@ -238,27 +245,15 @@ export class WeeklyReviewsService {
     });
   }
 
-  private scheduleGeneration(
-    review: WeeklyReview,
-    plan: TrainingPlan,
-    userId: string,
-    window: WeeklyReviewWindow,
-    anchor: WeeklyReviewAnchor,
-    now: Date,
-  ): void {
-    this.generate(review, plan, userId, window, anchor, now).catch((err) =>
+  private scheduleGeneration(input: WeeklyReviewGeneration): void {
+    this.generate(input).catch((err) =>
       console.error('Erro ao gerar balanço semanal:', (err as Error).message),
     );
   }
 
-  private async generate(
-    review: WeeklyReview,
-    plan: TrainingPlan,
-    userId: string,
-    window: WeeklyReviewWindow,
-    anchor: WeeklyReviewAnchor,
-    now: Date,
-  ): Promise<void> {
+  private async generate(input: WeeklyReviewGeneration): Promise<void> {
+    const { review, plan, userId, window, now } = input;
+
     if (!(await this.tryStartGeneration(plan.id))) return;
 
     try {

@@ -209,6 +209,14 @@ function sessionStatus(
   return adherence?.verdict === 'diferente' ? 'swapped' : 'done';
 }
 
+function linkedActivityIds(sessions: TrainingSession[]): Set<string> {
+  return new Set(
+    sessions
+      .map((session) => session.activityId)
+      .filter((id): id is string => Boolean(id)),
+  );
+}
+
 /**
  * Métricas do balanço, recalculadas sempre a partir do banco. Distâncias em
  * metros, como `plannedWeeklyKm`; paces em segundos por km.
@@ -223,11 +231,7 @@ export function buildWeeklyReviewMetrics(
   const runs = activities.filter((activity) =>
     isRunInsideWindow(activity, weekStart, weekEnd),
   );
-  const linkedActivityIds = new Set(
-    sessions
-      .map((session) => session.activityId)
-      .filter((id): id is string => Boolean(id)),
-  );
+  const linkedActivityIdsSet = linkedActivityIds(sessions);
 
   const plannedKm = trainingSessions.reduce(
     (sum, session) => sum + (session.plannedDistance ?? 0),
@@ -290,7 +294,7 @@ export function buildWeeklyReviewMetrics(
       : null;
 
   const extraActivities = runs.filter(
-    (activity) => !linkedActivityIds.has(activity.id),
+    (activity) => !linkedActivityIdsSet.has(activity.id),
   ).length;
 
   return {
@@ -384,11 +388,7 @@ function dateOnly(date: Date | string | null | undefined): string | null {
 export function buildWeeklyReviewContext(
   input: WeeklyReviewContextInput,
 ): string {
-  const linkedIds = new Set(
-    input.sessions
-      .map((session) => session.activityId)
-      .filter((id): id is string => Boolean(id)),
-  );
+  const linkedIds = linkedActivityIds(input.sessions);
 
   return JSON.stringify({
     semana: {

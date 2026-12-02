@@ -8,6 +8,7 @@ import { Goal } from 'src/goals/entities/goal.entity';
 import { HealthModule } from 'src/health/health.module';
 import { AthleteProfileService } from 'src/training-plans/athlete-profile.service';
 import { TrainingPlan } from 'src/training-plans/entities/training-plan.entity';
+import { TrainingSession } from 'src/training-plans/entities/training-session.entity';
 import { User } from 'src/users/entities/user.entity';
 import { WeeklyReview } from './entities/weekly-review.entity';
 import { WeeklyReviewsController } from './weekly-reviews.controller';
@@ -18,6 +19,7 @@ import { WeeklyReviewsService } from './weekly-reviews.service';
     TypeOrmModule.forFeature([
       WeeklyReview,
       TrainingPlan,
+      TrainingSession,
       Activity,
       Goal,
       User,

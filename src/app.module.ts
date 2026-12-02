@@ -34,7 +34,7 @@ import { WeeklyReviewsModule } from './weekly-reviews/weekly-reviews.module';
       useFactory: (configService: ConfigService): TypeOrmModuleOptions => ({
         type: configService.get<string>('DB_TYPE') as 'postgres',
         host: configService.get<string>('DB_HOST'),
-        port: Number(configService.get<string>('DB_PORT')),
+        port: configService.get<number>('DB_PORT'),
         username: configService.get<string>('DB_USERNAME'),
         database: configService.get<string>('DB_DATABASE'),
         password: configService.get<string>('DB_PASSWORD'),

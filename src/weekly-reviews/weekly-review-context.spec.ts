@@ -249,6 +249,40 @@ describe('weekly-review-context', () => {
     expect(result.pace).toEqual({ planned: 380, actual: 375 });
   });
 
+  it('mantém pendente o que ainda não foi concluído na semana aberta', () => {
+    const sessions = [
+      session({
+        id: 'long',
+        type: 'long_run',
+        plannedDistance: 14000,
+        plannedPace: 370,
+        completed: false,
+      }),
+      session({
+        id: 'tempo',
+        type: 'tempo',
+        plannedDistance: 9000,
+        plannedPace: 320,
+        completed: false,
+      }),
+    ];
+
+    const result = metrics(sessions, [], new Date(2026, 11, 2, 12, 0));
+
+    expect(result.longRun).toEqual({
+      plannedKm: 14000,
+      actualKm: 0,
+      status: 'pending',
+    });
+    expect(result.quality).toEqual({
+      planned: 1,
+      completed: 0,
+      missed: 0,
+      swapped: 0,
+    });
+    expect(result.noRuns).toBe(true);
+  });
+
   it('sinaliza semana sem corrida e plano sem sessão de corrida', () => {
     const result = metrics(
       [
