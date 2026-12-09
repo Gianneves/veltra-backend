@@ -438,6 +438,27 @@ describe('weekly-review-context', () => {
     expect(
       buildWeeklyReviewInputHash({
         ...base,
+        sessions: [
+          session({
+            id: 'session-a',
+            activityId: 'activity-a',
+            actualDistance: 5000,
+            actualPace: 380,
+          }),
+        ],
+      }),
+    ).not.toBe(baseHash);
+
+    expect(
+      buildWeeklyReviewInputHash({
+        ...base,
+        plan: { ...plan, coachNotes: 'Semana editada' },
+      }),
+    ).not.toBe(baseHash);
+
+    expect(
+      buildWeeklyReviewInputHash({
+        ...base,
         goal: { ...goal, targetDistance: 42100 },
       }),
     ).not.toBe(baseHash);

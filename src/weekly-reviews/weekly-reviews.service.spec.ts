@@ -112,7 +112,7 @@ describe('WeeklyReviewsService', () => {
   let aiService: { generateWeeklyReview: jest.Mock };
   let achievementsService: { getAchievements: jest.Mock };
   let healthAlertsService: { getAlerts: jest.Mock };
-  let redisService: { setNx: jest.Mock };
+  let redisService: { setNx: jest.Mock; get: jest.Mock };
   let storedReview: WeeklyReview | null;
   let reviewSequence: number;
 
@@ -174,7 +174,10 @@ describe('WeeklyReviewsService', () => {
       }),
     };
     healthAlertsService = { getAlerts: jest.fn().mockResolvedValue([]) };
-    redisService = { setNx: jest.fn().mockResolvedValue(true) };
+    redisService = {
+      setNx: jest.fn().mockResolvedValue(true),
+      get: jest.fn().mockResolvedValue(null),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -351,6 +354,7 @@ describe('WeeklyReviewsService', () => {
     expect(second.state).toBe('partial');
     expect(third.state).toBe('partial');
     expect(second.review?.id).toBe(third.review?.id);
+    expect(second.review?.lateActivities).toBeNull();
     expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(1);
   });
 
@@ -479,8 +483,11 @@ describe('WeeklyReviewsService', () => {
     expect(second.state).toBe('final');
     expect(second.review?.status).toBe('final');
     expect(second.review?.finalizedAt).not.toBeNull();
+    expect(second.review?.lateActivities).toBeNull();
     expect(storedReview?.includedActivityIds).toEqual(['activity-long']);
     expect(second.review?.content?.overview).toBe(aiContent.overview);
+
+    const finalizedAt = second.review?.finalizedAt;
 
     const third = await service.getForWeek(
       'user-1',
@@ -489,6 +496,7 @@ describe('WeeklyReviewsService', () => {
     );
 
     expect(third.state).toBe('final');
+    expect(third.review?.finalizedAt).toBe(finalizedAt);
     expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(1);
   });
 
@@ -550,6 +558,13 @@ describe('WeeklyReviewsService', () => {
     expect(redisService.setNx).not.toHaveBeenCalled();
 
     storedReview.updatedAt = new Date(NOW.getTime() - 61000);
+    redisService.get.mockResolvedValueOnce('tentativa');
+
+    const locked = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    expect(locked.state).toBe('failed');
+    expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
+
+    redisService.get.mockResolvedValueOnce(null);
 
     const retrying = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
     expect(retrying.state).toBe('pending');

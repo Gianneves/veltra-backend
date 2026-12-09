@@ -67,7 +67,6 @@ export const WEEKLY_REVIEW_LOCK_TTL_SECONDS = 60;
 export const WEEKLY_REVIEW_STALE_MS = 60 * 1000;
 
 interface WeeklyReviewGeneration {
-  review: WeeklyReview;
   plan: TrainingPlan;
   userId: string;
   window: WeeklyReviewWindow;
@@ -115,23 +114,23 @@ export class WeeklyReviewsService {
     rawWeekStart: string | undefined,
     now: Date = new Date(),
   ): Promise<WeeklyReviewView> {
-    const window = this.resolveWindow(rawWeekStart);
-    const plan = await this.findPlan(userId, window);
+    const { window, weekStart, plan, anchor } = await this.resolvePlan(
+      userId,
+      rawWeekStart,
+    );
 
     if (!plan) {
       return {
-        weekStart: window.weekStart.toISOString(),
+        weekStart,
         state: 'no_plan',
-        anchor: { type: null, completed: false },
+        anchor,
         review: null,
       };
     }
 
-    const anchor = resolveWeeklyReviewAnchor(plan.sessions);
-
     if (now < window.weekStart) {
       return {
-        weekStart: window.weekStart.toISOString(),
+        weekStart,
         state: 'not_started',
         anchor,
         review: null,
@@ -144,7 +143,7 @@ export class WeeklyReviewsService {
     if (!review) {
       if (!this.isEligible(anchor, now, window.weekEnd)) {
         return {
-          weekStart: window.weekStart.toISOString(),
+          weekStart,
           state: 'waiting_anchor',
           anchor,
           review: null,
@@ -180,8 +179,10 @@ export class WeeklyReviewsService {
     rawWeekStart: string | undefined,
     now: Date = new Date(),
   ): Promise<WeeklyReviewView> {
-    const window = this.resolveWindow(rawWeekStart);
-    const plan = await this.findPlan(userId, window);
+    const { window, weekStart, plan, anchor } = await this.resolvePlan(
+      userId,
+      rawWeekStart,
+    );
 
     if (!plan) {
       throw new BadRequestException({
@@ -190,11 +191,9 @@ export class WeeklyReviewsService {
       });
     }
 
-    const anchor = resolveWeeklyReviewAnchor(plan.sessions);
-
     if (now < window.weekStart) {
       return {
-        weekStart: window.weekStart.toISOString(),
+        weekStart,
         state: 'not_started',
         anchor,
         review: null,
@@ -216,7 +215,6 @@ export class WeeklyReviewsService {
 
       if (pending.created) {
         this.scheduleGeneration({
-          review,
           plan,
           userId,
           window,
@@ -259,6 +257,26 @@ export class WeeklyReviewsService {
     return window;
   }
 
+  private async resolvePlan(
+    userId: string,
+    rawWeekStart: string | undefined,
+  ): Promise<{
+    window: WeeklyReviewWindow;
+    weekStart: string;
+    plan: TrainingPlan | null;
+    anchor: WeeklyReviewAnchor;
+  }> {
+    const window = this.resolveWindow(rawWeekStart);
+    const plan = await this.findPlan(userId, window);
+
+    return {
+      window,
+      weekStart: window.weekStart.toISOString(),
+      plan,
+      anchor: resolveWeeklyReviewAnchor(plan?.sessions),
+    };
+  }
+
   private findPlan(
     userId: string,
     window: WeeklyReviewWindow,
@@ -291,8 +309,20 @@ export class WeeklyReviewsService {
     return now.getTime() - updatedAt >= WEEKLY_REVIEW_STALE_MS;
   }
 
-  private isRetryAllowed(review: WeeklyReview, now: Date): boolean {
-    return this.isStale(review, now);
+  private async isRetryAllowed(
+    review: WeeklyReview,
+    planId: string,
+    now: Date,
+  ): Promise<boolean> {
+    if (!this.isStale(review, now)) return false;
+
+    try {
+      return (
+        (await this.redis.get(`${WEEKLY_REVIEW_LOCK_PREFIX}${planId}`)) === null
+      );
+    } catch {
+      return true;
+    }
   }
 
   private async createPendingReview(
@@ -350,7 +380,6 @@ export class WeeklyReviewsService {
 
     if (created) {
       this.scheduleGeneration({
-        review,
         plan,
         userId,
         window,
@@ -363,7 +392,6 @@ export class WeeklyReviewsService {
     if (review.status === 'pending') {
       if (this.isStale(review, now)) {
         this.scheduleGeneration({
-          review,
           plan,
           userId,
           window,
@@ -375,10 +403,9 @@ export class WeeklyReviewsService {
     }
 
     if (review.status === 'failed') {
-      if (this.isRetryAllowed(review, now)) {
+      if (await this.isRetryAllowed(review, plan.id, now)) {
         await this.markPending(review);
         this.scheduleGeneration({
-          review,
           plan,
           userId,
           window,
@@ -397,7 +424,6 @@ export class WeeklyReviewsService {
     if (finalize || review.inputHash !== hash) {
       await this.markPending(review);
       this.scheduleGeneration({
-        review,
         plan,
         userId,
         window,
@@ -418,12 +444,15 @@ export class WeeklyReviewsService {
     const { review, plan, userId, window, now, finalize } = input;
 
     if (review.status === 'final' || review.status === 'pending') return;
-    if (review.status === 'failed' && !this.isRetryAllowed(review, now)) {
+    if (
+      review.status === 'failed' &&
+      !(await this.isRetryAllowed(review, plan.id, now))
+    ) {
       return;
     }
 
     await this.markPending(review);
-    this.scheduleGeneration({ review, plan, userId, window, now, finalize });
+    this.scheduleGeneration({ plan, userId, window, now, finalize });
   }
 
   private async markPending(review: WeeklyReview): Promise<void> {
@@ -543,7 +572,7 @@ export class WeeklyReviewsService {
   }
 
   private async generate(input: WeeklyReviewGeneration): Promise<void> {
-    const { review, plan, userId, window, now, finalize } = input;
+    const { plan, userId, window, now, finalize } = input;
 
     if (!(await this.tryStartGeneration(plan.id))) return;
 
@@ -553,7 +582,10 @@ export class WeeklyReviewsService {
         window.weekStart,
         window.weekEnd,
       );
-      const inputData = await this.collectInput(userId, window);
+      const [inputData, healthAlerts] = await Promise.all([
+        this.collectInput(userId, window),
+        this.healthAlertsService.getAlerts(userId).catch(() => []),
+      ]);
       const metrics = buildWeeklyReviewMetrics({
         sessions: plan.sessions ?? [],
         activities,
@@ -577,24 +609,29 @@ export class WeeklyReviewsService {
         profile: inputData.profile,
         age,
         planAdjustment,
-        healthAlerts: await this.healthAlertsService
-          .getAlerts(userId)
-          .catch(() => []),
+        healthAlerts,
         achievements,
       });
 
       const content = await this.aiService.generateWeeklyReview(context);
 
+      const target = await this.findReview(plan.id, userId);
+      if (!target || target.status === 'final') return;
+
       if (!content) {
-        review.status = 'failed';
-        await this.reviewRepository.save(review);
+        target.status = 'failed';
+        await this.reviewRepository.save(target);
         return;
       }
 
-      review.status = finalize ? 'final' : 'partial';
-      review.content = { ...content, achievements };
-      review.generatedAt = now;
-      review.inputHash = this.currentInputHash(
+      const snapshot = finalize
+        ? await this.activitiesFor(userId, window.weekStart, window.weekEnd)
+        : activities;
+
+      target.status = finalize ? 'final' : 'partial';
+      target.content = { ...content, achievements };
+      target.generatedAt = now;
+      target.inputHash = this.currentInputHash(
         plan,
         window,
         activities,
@@ -602,17 +639,19 @@ export class WeeklyReviewsService {
       );
 
       if (finalize) {
-        review.finalizedAt = now;
-        review.includedActivityIds = activities.map(
+        target.finalizedAt = now;
+        target.includedActivityIds = snapshot.map(
           (includedActivity) => includedActivity.id,
         );
       }
 
-      await this.reviewRepository.save(review);
+      await this.reviewRepository.save(target);
     } catch (err) {
       console.error('Falha ao gerar balanço semanal:', (err as Error).message);
-      review.status = 'failed';
-      await this.reviewRepository.save(review);
+      const target = await this.findReview(plan.id, userId).catch(() => null);
+      if (!target || target.status === 'final') return;
+      target.status = 'failed';
+      await this.reviewRepository.save(target);
     }
   }
 
