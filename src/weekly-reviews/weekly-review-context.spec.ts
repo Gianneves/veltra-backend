@@ -400,6 +400,68 @@ describe('weekly-review-context', () => {
     expect(changed).not.toBe(first);
   });
 
+  it('muda o hash com sessão, meta, perfil ou semana seguinte', () => {
+    const nextWeeks = [
+      {
+        weekStart: new Date(2026, 11, 7).toISOString(),
+        sessions: [
+          session({
+            id: 'next-session',
+            planId: 'plan-2',
+            type: 'long_run',
+            plannedDistance: 12000,
+          }),
+        ],
+      },
+    ];
+    const base = {
+      weekStart: WEEK_START,
+      weekEnd: WEEK_END,
+      plan,
+      sessions: [session({ id: 'session-a' })],
+      activities: [activity({ id: 'activity-a' })],
+      goal,
+      profile,
+      achievements: [],
+      nextWeeks,
+    };
+
+    const baseHash = buildWeeklyReviewInputHash(base);
+
+    expect(
+      buildWeeklyReviewInputHash({
+        ...base,
+        sessions: [session({ id: 'session-a', plannedDistance: 6000 })],
+      }),
+    ).not.toBe(baseHash);
+
+    expect(
+      buildWeeklyReviewInputHash({
+        ...base,
+        goal: { ...goal, targetDistance: 42100 },
+      }),
+    ).not.toBe(baseHash);
+
+    expect(
+      buildWeeklyReviewInputHash({
+        ...base,
+        profile: { ...profile, recentWeeklyKm: 50 },
+      }),
+    ).not.toBe(baseHash);
+
+    expect(
+      buildWeeklyReviewInputHash({
+        ...base,
+        nextWeeks: [
+          {
+            ...nextWeeks[0],
+            sessions: [{ ...nextWeeks[0].sessions[0], plannedDistance: 14000 }],
+          },
+        ],
+      }),
+    ).not.toBe(baseHash);
+  });
+
   it('resolve a âncora com precedência da prova e a janela de segunda-feira', () => {
     const window = resolveWeeklyReviewWindow('2026-11-30');
 

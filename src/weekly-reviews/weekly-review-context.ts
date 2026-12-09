@@ -102,6 +102,11 @@ export interface WeeklyReviewContextInput {
   achievements: WeeklyReviewAchievement[];
 }
 
+export interface WeeklyReviewHashWeek {
+  weekStart: string;
+  sessions: TrainingSession[];
+}
+
 export interface WeeklyReviewHashInput {
   weekStart: Date;
   weekEnd: Date;
@@ -111,6 +116,12 @@ export interface WeeklyReviewHashInput {
   goal?: Goal | null;
   profile: AthleteProfile;
   achievements: WeeklyReviewAchievement[];
+  nextWeeks?: WeeklyReviewHashWeek[];
+}
+
+export interface WeeklyReviewLateActivities {
+  count: number;
+  note: string;
 }
 
 function isDateOnly(value: string): boolean {
@@ -312,6 +323,32 @@ export function buildWeeklyReviewMetrics(
   };
 }
 
+/**
+ * Corridas da semana que chegaram depois do retrato da finalização. Só existe
+ * quando o retrato foi gravado; a nota é em pt-BR.
+ */
+export function buildWeeklyReviewLateActivities(
+  activities: Array<Pick<Activity, 'id'>>,
+  includedActivityIds: string[] | null | undefined,
+): WeeklyReviewLateActivities | null {
+  if (!Array.isArray(includedActivityIds)) return null;
+
+  const included = new Set(includedActivityIds);
+  const count = activities.filter(
+    (activity) => !included.has(activity.id),
+  ).length;
+
+  if (count === 0) return null;
+
+  return {
+    count,
+    note:
+      count === 1
+        ? '1 atividade chegou depois da finalização e entrou nos números.'
+        : `${count} atividades chegaram depois da finalização e entraram nos números.`,
+  };
+}
+
 function inWindow(iso: string | null | undefined, window: WeeklyReviewWindow) {
   if (!iso) return false;
   const date = new Date(iso);
@@ -493,9 +530,25 @@ function canonicalize(value: unknown): unknown {
   return value;
 }
 
+function hashSession(session: TrainingSession) {
+  return {
+    id: session.id,
+    dia: session.day,
+    ordemDia: session.dayOrder,
+    tipo: session.type,
+    kmPlanejados: session.plannedDistance ?? 0,
+    pacePlanejado: session.plannedPace ?? 0,
+    concluida: Boolean(session.completed),
+    atividade: session.activityId ?? null,
+    kmRealizados: session.actualDistance ?? null,
+    paceRealizado: session.actualPace ?? null,
+  };
+}
+
 /**
  * Hash determinístico do insumo: a mesma entrada, em qualquer ordem, gera o
- * mesmo valor; mudança de plano, sessão, atividade, meta ou perfil muda o hash.
+ * mesmo valor; mudança de plano, sessão, atividade, meta, perfil ou semana
+ * seguinte muda o hash.
  */
 export function buildWeeklyReviewInputHash(
   input: WeeklyReviewHashInput,
@@ -529,18 +582,7 @@ export function buildWeeklyReviewInputHash(
       corridasPorSemana: input.profile.runsPerWeek,
       idade: input.profile.age ?? null,
     },
-    sessoes: input.sessions.map((session) => ({
-      id: session.id,
-      dia: session.day,
-      ordemDia: session.dayOrder,
-      tipo: session.type,
-      kmPlanejados: session.plannedDistance ?? 0,
-      pacePlanejado: session.plannedPace ?? 0,
-      concluida: Boolean(session.completed),
-      atividade: session.activityId ?? null,
-      kmRealizados: session.actualDistance ?? null,
-      paceRealizado: session.actualPace ?? null,
-    })),
+    sessoes: input.sessions.map(hashSession),
     atividades: input.activities.map((activity) => ({
       id: activity.id,
       data: activityDate(activity)?.toISOString() ?? null,
@@ -548,6 +590,10 @@ export function buildWeeklyReviewInputHash(
       nome: activity.name,
       km: activity.distance,
       tempo: activity.moving_time,
+    })),
+    proximasSemanas: (input.nextWeeks ?? []).map((week) => ({
+      inicio: week.weekStart,
+      sessoes: week.sessions.map(hashSession),
     })),
     conquistas: input.achievements,
   };

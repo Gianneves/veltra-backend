@@ -16,6 +16,7 @@ const NOW = new Date(2026, 11, 2, 12, 0, 0); // quarta-feira, 02/12/2026
 const WEEK_START = new Date(2026, 10, 30); // segunda-feira, 30/11/2026
 const WEEK_START_ISO = WEEK_START.toISOString();
 const NEXT_WEEK_START_ISO = new Date(2026, 11, 7).toISOString();
+const AFTER_WEEK = new Date(2026, 11, 8, 9, 0, 0); // terça seguinte, 08/12/2026
 
 const longRun = {
   id: 'session-long',
@@ -66,6 +67,18 @@ const activity = {
   start_date: new Date(2026, 11, 2, 7, 0, 0),
 } as Activity;
 
+const extraActivity = {
+  id: 'activity-extra',
+  activityStravaId: 2,
+  elapsed_time: 1600,
+  moving_time: 1500,
+  name: 'Corrida extra',
+  type: 'Run',
+  sport_type: 'Run',
+  distance: 5000,
+  start_date: new Date(2026, 11, 3, 8, 0, 0),
+} as Activity;
+
 const profile = {
   level: 'intermediate',
   hasData: true,
@@ -101,9 +114,11 @@ describe('WeeklyReviewsService', () => {
   let healthAlertsService: { getAlerts: jest.Mock };
   let redisService: { setNx: jest.Mock };
   let storedReview: WeeklyReview | null;
+  let reviewSequence: number;
 
   beforeEach(async () => {
     storedReview = null;
+    reviewSequence = 0;
 
     reviewRepository = {
       findOne: jest.fn(
@@ -117,7 +132,7 @@ describe('WeeklyReviewsService', () => {
       ),
       create: jest.fn((value: Partial<WeeklyReview>) => ({
         ...value,
-        id: value.id ?? 'review-1',
+        id: value.id ?? `review-${++reviewSequence}`,
       })),
       save: jest.fn((value: WeeklyReview) => {
         if (
@@ -141,6 +156,7 @@ describe('WeeklyReviewsService', () => {
         (options: { where: { userId: string; weekStart: string } }) =>
           Promise.resolve(options.where.userId === plan.userId ? plan : null),
       ),
+      find: jest.fn().mockResolvedValue([]),
     };
     activityRepository = { find: jest.fn().mockResolvedValue([activity]) };
     goalRepository = { findOne: jest.fn().mockResolvedValue(null) };
@@ -323,6 +339,286 @@ describe('WeeklyReviewsService', () => {
 
     expect(second.state).toBe('partial');
     expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(1);
+  });
+
+  it('não chama a IA de novo quando o insumo não mudou', async () => {
+    await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    await flush();
+
+    const second = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    const third = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+
+    expect(second.state).toBe('partial');
+    expect(third.state).toBe('partial');
+    expect(second.review?.id).toBe(third.review?.id);
+    expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(1);
+  });
+
+  it('regera a mesma revisão quando uma atividade nova muda o hash', async () => {
+    await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    await flush();
+    const firstId = storedReview?.id;
+
+    activityRepository.find.mockResolvedValue([activity, extraActivity]);
+
+    const regenerating = await service.getForWeek(
+      'user-1',
+      WEEK_START_ISO,
+      NOW,
+    );
+    expect(regenerating.state).toBe('pending');
+    expect(regenerating.review?.id).toBe(firstId);
+
+    await flush();
+
+    const second = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+
+    expect(second.state).toBe('partial');
+    expect(second.review?.id).toBe(firstId);
+    expect(second.review?.metrics.actualKm).toBe(23400);
+    expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(2);
+  });
+
+  it('pedido explícito antes da âncora cria a mesma revisão parcial', async () => {
+    const openPlan = {
+      ...plan,
+      sessions: [
+        {
+          ...longRun,
+          completed: false,
+          activityId: null,
+          actualDistance: null,
+          actualPace: null,
+        },
+        easy,
+      ],
+    } as TrainingPlan;
+    planRepository.findOne.mockResolvedValue(openPlan);
+
+    const first = await service.generateForWeek('user-1', WEEK_START_ISO, NOW);
+    expect(first.state).toBe('pending');
+
+    await flush();
+
+    const regenerating = await service.generateForWeek(
+      'user-1',
+      WEEK_START_ISO,
+      NOW,
+    );
+    expect(regenerating.state).toBe('pending');
+
+    await flush();
+    planRepository.findOne.mockResolvedValue(openPlan);
+
+    const partial = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+
+    expect(partial.state).toBe('partial');
+    expect(partial.review?.id).toBe(first.review?.id);
+    expect(partial.review?.metrics.longRun?.status).toBe('pending');
+    expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(2);
+  });
+
+  it('pedido explícito em semana futura devolve not_started sem chamar a IA', async () => {
+    planRepository.findOne.mockResolvedValueOnce({
+      ...plan,
+      weekStart: NEXT_WEEK_START_ISO,
+    });
+
+    const result = await service.generateForWeek(
+      'user-1',
+      NEXT_WEEK_START_ISO,
+      NOW,
+    );
+
+    expect(result.state).toBe('not_started');
+    expect(result.review).toBeNull();
+    expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
+    expect(redisService.setNx).not.toHaveBeenCalled();
+  });
+
+  it('pedido explícito sem plano devolve NO_PLAN', async () => {
+    planRepository.findOne.mockResolvedValueOnce(null);
+
+    await expect(
+      service.generateForWeek('user-1', WEEK_START_ISO, NOW),
+    ).rejects.toMatchObject({ response: { code: 'NO_PLAN' } });
+
+    expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
+  });
+
+  it('finaliza na primeira leitura depois do fim da semana e não chama a IA de novo', async () => {
+    storedReview = {
+      id: 'review-1',
+      userId: 'user-1',
+      planId: plan.id,
+      weekStart: WEEK_START_ISO,
+      status: 'partial',
+      inputHash: 'hash-antigo',
+      content: { ...aiContent, achievements: [] },
+      proposals: [],
+      decisions: [],
+      generatedAt: NOW,
+      updatedAt: NOW,
+    } as WeeklyReview;
+
+    const first = await service.getForWeek(
+      'user-1',
+      WEEK_START_ISO,
+      AFTER_WEEK,
+    );
+    expect(first.state).toBe('pending');
+
+    await flush();
+
+    const second = await service.getForWeek(
+      'user-1',
+      WEEK_START_ISO,
+      AFTER_WEEK,
+    );
+
+    expect(second.state).toBe('final');
+    expect(second.review?.status).toBe('final');
+    expect(second.review?.finalizedAt).not.toBeNull();
+    expect(storedReview?.includedActivityIds).toEqual(['activity-long']);
+    expect(second.review?.content?.overview).toBe(aiContent.overview);
+
+    const third = await service.getForWeek(
+      'user-1',
+      WEEK_START_ISO,
+      AFTER_WEEK,
+    );
+
+    expect(third.state).toBe('final');
+    expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(1);
+  });
+
+  it('atividade fora do retrato aparece em lateActivities sem reescrever o conteúdo', async () => {
+    const content = { ...aiContent, achievements: [] };
+    const proposals = [{ key: 'proposal-1' }];
+    const decisions = [{ proposalKey: 'proposal-1', decision: 'applied' }];
+
+    storedReview = {
+      id: 'review-1',
+      userId: 'user-1',
+      planId: plan.id,
+      weekStart: WEEK_START_ISO,
+      status: 'final',
+      inputHash: 'hash-final',
+      content,
+      proposals,
+      decisions,
+      includedActivityIds: ['activity-old'],
+      generatedAt: NOW,
+      finalizedAt: AFTER_WEEK,
+      updatedAt: NOW,
+    } as WeeklyReview;
+
+    const result = await service.getForWeek(
+      'user-1',
+      WEEK_START_ISO,
+      AFTER_WEEK,
+    );
+
+    expect(result.state).toBe('final');
+    expect(result.review?.lateActivities).toEqual({
+      count: 1,
+      note: '1 atividade chegou depois da finalização e entrou nos números.',
+    });
+    expect(result.review?.metrics.actualKm).toBe(18400);
+    expect(result.review?.content).toEqual(content);
+    expect(result.review?.proposals).toEqual(proposals);
+    expect(result.review?.decisions).toEqual(decisions);
+    expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
+  });
+
+  it('falha permite nova tentativa só depois da trava', async () => {
+    storedReview = {
+      id: 'review-1',
+      userId: 'user-1',
+      planId: plan.id,
+      weekStart: WEEK_START_ISO,
+      status: 'failed',
+      content: null,
+      inputHash: null,
+      updatedAt: new Date(NOW.getTime() - 30000),
+    } as WeeklyReview;
+
+    const before = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+
+    expect(before.state).toBe('failed');
+    expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
+    expect(redisService.setNx).not.toHaveBeenCalled();
+
+    storedReview.updatedAt = new Date(NOW.getTime() - 61000);
+
+    const retrying = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    expect(retrying.state).toBe('pending');
+
+    await flush();
+
+    expect(storedReview?.status).toBe('partial');
+    expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(1);
+  });
+
+  it('com Redis fora, duas leituras concorrentes mantêm uma revisão por plano', async () => {
+    redisService.setNx.mockRejectedValue(new Error('redis fora'));
+
+    const [first, second] = await Promise.all([
+      service.getForWeek('user-1', WEEK_START_ISO, NOW),
+      service.getForWeek('user-1', WEEK_START_ISO, NOW),
+    ]);
+
+    await flush();
+
+    expect(first.review?.id).toBe(second.review?.id);
+    expect(storedReview?.planId).toBe(plan.id);
+    expect(storedReview?.status).toBe('partial');
+  });
+
+  it('não regride de final para parcial quando a âncora é desfeita ou a semana é editada', async () => {
+    const content = { ...aiContent, achievements: [] };
+    storedReview = {
+      id: 'review-1',
+      userId: 'user-1',
+      planId: plan.id,
+      weekStart: WEEK_START_ISO,
+      status: 'final',
+      inputHash: 'hash-final',
+      content,
+      proposals: [],
+      decisions: [],
+      includedActivityIds: ['activity-long'],
+      generatedAt: NOW,
+      finalizedAt: AFTER_WEEK,
+      updatedAt: NOW,
+    } as WeeklyReview;
+
+    planRepository.findOne.mockResolvedValue({
+      ...plan,
+      sessions: [easy],
+      coachNotes: 'Semana editada',
+    });
+
+    const result = await service.getForWeek(
+      'user-1',
+      WEEK_START_ISO,
+      AFTER_WEEK,
+    );
+
+    expect(result.state).toBe('final');
+    expect(result.review?.content).toEqual(content);
+    expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
+  });
+
+  it('pedido explícito recusa weekStart ausente, inválido ou que não é segunda-feira sem chamar a IA', async () => {
+    for (const weekStart of [undefined, '2026-13-01', '2026-11-29']) {
+      await expect(
+        service.generateForWeek('user-1', weekStart, NOW),
+      ).rejects.toMatchObject({ response: { code: 'INVALID_WEEK' } });
+    }
+
+    expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
+    expect(planRepository.findOne).not.toHaveBeenCalled();
   });
 
   it('recusa weekStart ausente, inválido ou que não é segunda-feira sem chamar a IA', async () => {

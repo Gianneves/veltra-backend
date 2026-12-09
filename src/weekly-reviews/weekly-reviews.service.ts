@@ -9,7 +9,10 @@ import { Goal } from 'src/goals/entities/goal.entity';
 import { planAgeAdjustment } from 'src/health/age-policy';
 import { HealthAlertsService } from 'src/health/health-alerts.service';
 import { RedisService } from 'src/redis/redis.service';
-import { AthleteProfileService } from 'src/training-plans/athlete-profile.service';
+import {
+  AthleteProfile,
+  AthleteProfileService,
+} from 'src/training-plans/athlete-profile.service';
 import { TrainingPlan } from 'src/training-plans/entities/training-plan.entity';
 import {
   WeeklyReview,
@@ -18,12 +21,16 @@ import {
 import {
   buildWeeklyReviewContext,
   buildWeeklyReviewInputHash,
+  buildWeeklyReviewLateActivities,
   buildWeeklyReviewMetrics,
   resolveWeeklyReviewAchievements,
   resolveWeeklyReviewAnchor,
   resolveWeeklyReviewWindow,
+  type WeeklyReviewAchievement,
   type WeeklyReviewAnchor,
   type WeeklyReviewContent,
+  type WeeklyReviewHashWeek,
+  type WeeklyReviewLateActivities,
   type WeeklyReviewMetrics,
   type WeeklyReviewWindow,
 } from './weekly-review-context';
@@ -51,7 +58,7 @@ export interface WeeklyReviewView {
     metrics: WeeklyReviewMetrics;
     proposals: unknown[];
     decisions: unknown[];
-    lateActivities: null;
+    lateActivities: WeeklyReviewLateActivities | null;
   } | null;
 }
 
@@ -65,6 +72,24 @@ interface WeeklyReviewGeneration {
   userId: string;
   window: WeeklyReviewWindow;
   now: Date;
+  finalize: boolean;
+}
+
+interface WeeklyReviewInput {
+  goal: Goal | null;
+  profile: AthleteProfile;
+  achievements: WeeklyReviewAchievement[];
+  nextWeeks: WeeklyReviewHashWeek[];
+}
+
+interface WeeklyReviewRead {
+  review: WeeklyReview;
+  plan: TrainingPlan;
+  userId: string;
+  window: WeeklyReviewWindow;
+  now: Date;
+  activities: Activity[];
+  created: boolean;
 }
 
 @Injectable()
@@ -91,17 +116,11 @@ export class WeeklyReviewsService {
     now: Date = new Date(),
   ): Promise<WeeklyReviewView> {
     const window = this.resolveWindow(rawWeekStart);
-    const weekStart = window.weekStart.toISOString();
-
-    const plan = await this.planRepository.findOne({
-      where: { userId, weekStart },
-      relations: ['sessions'],
-      order: { sessions: { dayOrder: 'ASC' } },
-    });
+    const plan = await this.findPlan(userId, window);
 
     if (!plan) {
       return {
-        weekStart,
+        weekStart: window.weekStart.toISOString(),
         state: 'no_plan',
         anchor: { type: null, completed: false },
         review: null,
@@ -111,7 +130,12 @@ export class WeeklyReviewsService {
     const anchor = resolveWeeklyReviewAnchor(plan.sessions);
 
     if (now < window.weekStart) {
-      return { weekStart, state: 'not_started', anchor, review: null };
+      return {
+        weekStart: window.weekStart.toISOString(),
+        state: 'not_started',
+        anchor,
+        review: null,
+      };
     }
 
     let review = await this.findReview(plan.id, userId);
@@ -119,7 +143,12 @@ export class WeeklyReviewsService {
 
     if (!review) {
       if (!this.isEligible(anchor, now, window.weekEnd)) {
-        return { weekStart, state: 'waiting_anchor', anchor, review: null };
+        return {
+          weekStart: window.weekStart.toISOString(),
+          state: 'waiting_anchor',
+          anchor,
+          review: null,
+        };
       }
 
       const pending = await this.createPendingReview(userId, plan);
@@ -127,8 +156,49 @@ export class WeeklyReviewsService {
       created = pending.created;
     }
 
-    if (review.status === 'pending' && (created || this.isStale(review, now))) {
-      this.scheduleGeneration({ review, plan, userId, window, now });
+    const activities = await this.activitiesFor(
+      userId,
+      window.weekStart,
+      window.weekEnd,
+    );
+
+    await this.ensureGeneration({
+      review,
+      plan,
+      userId,
+      window,
+      now,
+      activities,
+      created,
+    });
+
+    return this.buildView(review, plan, window, anchor, activities, now);
+  }
+
+  async generateForWeek(
+    userId: string,
+    rawWeekStart: string | undefined,
+    now: Date = new Date(),
+  ): Promise<WeeklyReviewView> {
+    const window = this.resolveWindow(rawWeekStart);
+    const plan = await this.findPlan(userId, window);
+
+    if (!plan) {
+      throw new BadRequestException({
+        code: 'NO_PLAN',
+        message: 'Não há plano para a semana informada.',
+      });
+    }
+
+    const anchor = resolveWeeklyReviewAnchor(plan.sessions);
+
+    if (now < window.weekStart) {
+      return {
+        weekStart: window.weekStart.toISOString(),
+        state: 'not_started',
+        anchor,
+        review: null,
+      };
     }
 
     const activities = await this.activitiesFor(
@@ -136,31 +206,45 @@ export class WeeklyReviewsService {
       window.weekStart,
       window.weekEnd,
     );
-    const metrics = buildWeeklyReviewMetrics({
-      sessions: plan.sessions ?? [],
-      activities,
-      weekStart: window.weekStart,
-      weekEnd: window.weekEnd,
-      now,
-    });
+    const finalize = now >= window.weekEnd;
 
-    return {
-      weekStart,
-      state: review.status,
-      anchor,
-      review: {
-        id: review.id,
-        weekStart: review.weekStart,
-        status: review.status,
-        generatedAt: review.generatedAt?.toISOString() ?? null,
-        finalizedAt: review.finalizedAt?.toISOString() ?? null,
-        content: review.content ?? null,
-        metrics,
-        proposals: review.proposals ?? [],
-        decisions: review.decisions ?? [],
-        lateActivities: null,
-      },
-    };
+    let review = await this.findReview(plan.id, userId);
+
+    if (!review) {
+      const pending = await this.createPendingReview(userId, plan);
+      review = pending.review;
+
+      if (pending.created) {
+        this.scheduleGeneration({
+          review,
+          plan,
+          userId,
+          window,
+          now,
+          finalize,
+        });
+      } else {
+        await this.requestGeneration({
+          review,
+          plan,
+          userId,
+          window,
+          now,
+          finalize,
+        });
+      }
+    } else {
+      await this.requestGeneration({
+        review,
+        plan,
+        userId,
+        window,
+        now,
+        finalize,
+      });
+    }
+
+    return this.buildView(review, plan, window, anchor, activities, now);
   }
 
   private resolveWindow(rawWeekStart: string | undefined): WeeklyReviewWindow {
@@ -173,6 +257,17 @@ export class WeeklyReviewsService {
       });
     }
     return window;
+  }
+
+  private findPlan(
+    userId: string,
+    window: WeeklyReviewWindow,
+  ): Promise<TrainingPlan | null> {
+    return this.planRepository.findOne({
+      where: { userId, weekStart: window.weekStart.toISOString() },
+      relations: ['sessions'],
+      order: { sessions: { dayOrder: 'ASC' } },
+    });
   }
 
   private async findReview(
@@ -194,6 +289,10 @@ export class WeeklyReviewsService {
     const updatedAt = review.updatedAt?.getTime();
     if (!updatedAt) return true;
     return now.getTime() - updatedAt >= WEEKLY_REVIEW_STALE_MS;
+  }
+
+  private isRetryAllowed(review: WeeklyReview, now: Date): boolean {
+    return this.isStale(review, now);
   }
 
   private async createPendingReview(
@@ -245,6 +344,198 @@ export class WeeklyReviewsService {
     });
   }
 
+  private async ensureGeneration(input: WeeklyReviewRead): Promise<void> {
+    const { review, plan, userId, window, now, activities, created } = input;
+    const finalize = now >= window.weekEnd;
+
+    if (created) {
+      this.scheduleGeneration({
+        review,
+        plan,
+        userId,
+        window,
+        now,
+        finalize,
+      });
+      return;
+    }
+
+    if (review.status === 'pending') {
+      if (this.isStale(review, now)) {
+        this.scheduleGeneration({
+          review,
+          plan,
+          userId,
+          window,
+          now,
+          finalize,
+        });
+      }
+      return;
+    }
+
+    if (review.status === 'failed') {
+      if (this.isRetryAllowed(review, now)) {
+        await this.markPending(review);
+        this.scheduleGeneration({
+          review,
+          plan,
+          userId,
+          window,
+          now,
+          finalize,
+        });
+      }
+      return;
+    }
+
+    if (review.status !== 'partial') return;
+
+    const currentInput = await this.collectInput(userId, window);
+    const hash = this.currentInputHash(plan, window, activities, currentInput);
+
+    if (finalize || review.inputHash !== hash) {
+      await this.markPending(review);
+      this.scheduleGeneration({
+        review,
+        plan,
+        userId,
+        window,
+        now,
+        finalize,
+      });
+    }
+  }
+
+  private async requestGeneration(input: {
+    review: WeeklyReview;
+    plan: TrainingPlan;
+    userId: string;
+    window: WeeklyReviewWindow;
+    now: Date;
+    finalize: boolean;
+  }): Promise<void> {
+    const { review, plan, userId, window, now, finalize } = input;
+
+    if (review.status === 'final' || review.status === 'pending') return;
+    if (review.status === 'failed' && !this.isRetryAllowed(review, now)) {
+      return;
+    }
+
+    await this.markPending(review);
+    this.scheduleGeneration({ review, plan, userId, window, now, finalize });
+  }
+
+  private async markPending(review: WeeklyReview): Promise<void> {
+    review.status = 'pending';
+    await this.reviewRepository.save(review);
+  }
+
+  private async collectInput(
+    userId: string,
+    window: WeeklyReviewWindow,
+  ): Promise<WeeklyReviewInput> {
+    const goal = await this.findActiveGoal(userId);
+    const [profile, achievementResult, nextWeeks] = await Promise.all([
+      this.athleteProfileService.build(userId, goal ?? undefined),
+      this.achievementsService.getAchievements(userId),
+      this.nextWeeksFor(userId, window.weekStart),
+    ]);
+
+    return {
+      goal,
+      profile,
+      achievements: resolveWeeklyReviewAchievements(achievementResult, window),
+      nextWeeks,
+    };
+  }
+
+  private findActiveGoal(userId: string): Promise<Goal | null> {
+    return this.goalRepository.findOne({
+      where: { userId, status: 'active' },
+      order: { createdAt: 'DESC' },
+    });
+  }
+
+  private async nextWeeksFor(
+    userId: string,
+    weekStart: Date,
+  ): Promise<WeeklyReviewHashWeek[]> {
+    const starts = [1, 2, 3].map((offset) => {
+      const date = new Date(weekStart.getTime());
+      date.setDate(date.getDate() + 7 * offset);
+      return date.toISOString();
+    });
+
+    const plans = await this.planRepository.find({
+      where: { userId, weekStart: In(starts) },
+      relations: ['sessions'],
+      order: { sessions: { dayOrder: 'ASC' } },
+    });
+
+    return plans.map((nextPlan) => ({
+      weekStart: nextPlan.weekStart,
+      sessions: nextPlan.sessions ?? [],
+    }));
+  }
+
+  private currentInputHash(
+    plan: TrainingPlan,
+    window: WeeklyReviewWindow,
+    activities: Activity[],
+    input: WeeklyReviewInput,
+  ): string {
+    return buildWeeklyReviewInputHash({
+      weekStart: window.weekStart,
+      weekEnd: window.weekEnd,
+      plan,
+      sessions: plan.sessions ?? [],
+      activities,
+      goal: input.goal,
+      profile: input.profile,
+      achievements: input.achievements,
+      nextWeeks: input.nextWeeks,
+    });
+  }
+
+  private buildView(
+    review: WeeklyReview,
+    plan: TrainingPlan,
+    window: WeeklyReviewWindow,
+    anchor: WeeklyReviewAnchor,
+    activities: Activity[],
+    now: Date,
+  ): WeeklyReviewView {
+    const metrics = buildWeeklyReviewMetrics({
+      sessions: plan.sessions ?? [],
+      activities,
+      weekStart: window.weekStart,
+      weekEnd: window.weekEnd,
+      now,
+    });
+
+    return {
+      weekStart: window.weekStart.toISOString(),
+      state: review.status,
+      anchor,
+      review: {
+        id: review.id,
+        weekStart: review.weekStart,
+        status: review.status,
+        generatedAt: review.generatedAt?.toISOString() ?? null,
+        finalizedAt: review.finalizedAt?.toISOString() ?? null,
+        content: review.content ?? null,
+        metrics,
+        proposals: review.proposals ?? [],
+        decisions: review.decisions ?? [],
+        lateActivities: buildWeeklyReviewLateActivities(
+          activities,
+          review.includedActivityIds,
+        ),
+      },
+    };
+  }
+
   private scheduleGeneration(input: WeeklyReviewGeneration): void {
     this.generate(input).catch((err) =>
       console.error('Erro ao gerar balanço semanal:', (err as Error).message),
@@ -252,23 +543,17 @@ export class WeeklyReviewsService {
   }
 
   private async generate(input: WeeklyReviewGeneration): Promise<void> {
-    const { review, plan, userId, window, now } = input;
+    const { review, plan, userId, window, now, finalize } = input;
 
     if (!(await this.tryStartGeneration(plan.id))) return;
 
     try {
-      const goal = await this.goalRepository.findOne({
-        where: { userId, status: 'active' },
-        order: { createdAt: 'DESC' },
-      });
-      const [profile, healthAlerts, achievementResult, activities] =
-        await Promise.all([
-          this.athleteProfileService.build(userId, goal ?? undefined),
-          this.healthAlertsService.getAlerts(userId).catch(() => []),
-          this.achievementsService.getAchievements(userId),
-          this.activitiesFor(userId, window.weekStart, window.weekEnd),
-        ]);
-
+      const activities = await this.activitiesFor(
+        userId,
+        window.weekStart,
+        window.weekEnd,
+      );
+      const inputData = await this.collectInput(userId, window);
       const metrics = buildWeeklyReviewMetrics({
         sessions: plan.sessions ?? [],
         activities,
@@ -276,11 +561,8 @@ export class WeeklyReviewsService {
         weekEnd: window.weekEnd,
         now,
       });
-      const achievements = resolveWeeklyReviewAchievements(
-        achievementResult,
-        window,
-      );
-      const age = profile.age ?? null;
+      const achievements = inputData.achievements;
+      const age = inputData.profile.age ?? null;
       const planAdjustment = planAgeAdjustment(age ?? undefined);
 
       const context = buildWeeklyReviewContext({
@@ -291,11 +573,13 @@ export class WeeklyReviewsService {
         sessions: plan.sessions ?? [],
         activities,
         metrics,
-        goal,
-        profile,
+        goal: inputData.goal,
+        profile: inputData.profile,
         age,
         planAdjustment,
-        healthAlerts,
+        healthAlerts: await this.healthAlertsService
+          .getAlerts(userId)
+          .catch(() => []),
         achievements,
       });
 
@@ -307,19 +591,23 @@ export class WeeklyReviewsService {
         return;
       }
 
-      review.status = 'partial';
+      review.status = finalize ? 'final' : 'partial';
       review.content = { ...content, achievements };
       review.generatedAt = now;
-      review.inputHash = buildWeeklyReviewInputHash({
-        weekStart: window.weekStart,
-        weekEnd: window.weekEnd,
+      review.inputHash = this.currentInputHash(
         plan,
-        sessions: plan.sessions ?? [],
+        window,
         activities,
-        goal,
-        profile,
-        achievements,
-      });
+        inputData,
+      );
+
+      if (finalize) {
+        review.finalizedAt = now;
+        review.includedActivityIds = activities.map(
+          (includedActivity) => includedActivity.id,
+        );
+      }
+
       await this.reviewRepository.save(review);
     } catch (err) {
       console.error('Falha ao gerar balanço semanal:', (err as Error).message);
