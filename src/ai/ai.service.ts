@@ -1,13 +1,16 @@
 import { Injectable } from '@nestjs/common';
-import { OpenAIEmbeddings } from '@langchain/openai';
 import {
-  AIMessage,
-  HumanMessage,
-  SystemMessage,
-  type BaseMessage,
-} from '@langchain/core/messages';
+  AiProvider,
+  AiProviderUnavailableError,
+  type AiProviderMessage,
+  type AiProviderName,
+  type AiProviderRequest,
+} from './ai-provider';
+import { OpenAiProvider } from './openai-provider';
 import {
-  AiModelRouter,
+  MAX_TOKENS_BY_TASK,
+  hasHealthSignal,
+  hasPlanChangeIntent,
   type AiTask,
   type ModelDecision,
   type RoutingSignals,
@@ -38,6 +41,19 @@ export interface ActivityInsightContent {
   tips: string[];
 }
 
+export interface WeeklyReviewContent {
+  overview: string;
+  wentWell: string[];
+  toImprove: string[];
+  goalLink: string;
+}
+
+export interface WeeklyReviewResult {
+  content: WeeklyReviewContent;
+  proposals: CoachProposal[];
+  malformedProposals: boolean;
+}
+
 export interface CoachProposal {
   session: number;
   changes: {
@@ -55,11 +71,13 @@ export interface CoachReplyResult {
   proposal: CoachProposal | null;
   proposals: CoachProposal[];
   malformed: boolean;
+  provider?: AiProviderName;
 }
 
 export const MAX_COACH_PROPOSALS = 5;
 
 const PLAN_REVIEW_TIMEOUT_MS = 45000;
+const WEEKLY_REVIEW_TIMEOUT_MS = 45000;
 const ACTIVITY_MATCH_TIMEOUT_MS = 20000;
 const ACTIVITY_INSIGHT_TIMEOUT_MS = 30000;
 const COACH_REPLY_TIMEOUT_MS = 60000;
@@ -110,6 +128,41 @@ function cleanProposalBlock(block: string): string {
     .trim();
 }
 
+function parseProposalItems(
+  raw: unknown,
+  strict = true,
+): {
+  proposals: CoachProposal[];
+  malformed: boolean;
+} {
+  const items = Array.isArray(raw) ? raw : [raw];
+  const proposals: CoachProposal[] = [];
+  let discarded = 0;
+
+  for (const item of items.slice(0, MAX_COACH_PROPOSALS)) {
+    const parsed = parseProposalItem(item);
+    if (parsed) {
+      proposals.push(parsed);
+    } else {
+      discarded++;
+    }
+  }
+
+  if (Array.isArray(raw) && raw.length > MAX_COACH_PROPOSALS) {
+    discarded += raw.length - MAX_COACH_PROPOSALS;
+  }
+
+  if (!strict && discarded > 0) {
+    console.warn(`Balanço semanal: ${discarded} proposta(s) descartada(s).`);
+  }
+
+  const malformed = strict
+    ? discarded > 0
+    : proposals.length === 0 && discarded > 0;
+
+  return { proposals, malformed };
+}
+
 function parseProposalBlock(block: string): {
   proposals: CoachProposal[];
   malformed: boolean;
@@ -125,22 +178,7 @@ function parseProposalBlock(block: string): {
     return { proposals: [], malformed: true };
   }
 
-  const items = Array.isArray(raw) ? raw : [raw];
-  const proposals: CoachProposal[] = [];
-  let malformed = false;
-
-  for (const item of items.slice(0, MAX_COACH_PROPOSALS)) {
-    const parsed = parseProposalItem(item);
-    if (parsed) {
-      proposals.push(parsed);
-    } else {
-      malformed = true;
-    }
-  }
-
-  if (Array.isArray(raw) && raw.length > MAX_COACH_PROPOSALS) {
-    malformed = true;
-  }
+  const { proposals, malformed } = parseProposalItems(raw);
 
   if (proposals.length === 0 && malformed) {
     console.warn(
@@ -215,29 +253,30 @@ export function parseActivityInsight(
 
 @Injectable()
 export class AiService {
-  constructor(private readonly modelRouter: AiModelRouter) {}
+  constructor(
+    private readonly provider: AiProvider,
+    private readonly openAi: OpenAiProvider,
+  ) {}
 
   createEmbedding(text: string) {
-    const cleanSpaces = text.replace(/\s+/g, ' ').trim();
-
-    const embeddings = new OpenAIEmbeddings({
-      apiKey: process.env.OPENAI_API_KEY,
-      model: 'text-embedding-3-small',
-    });
-
-    const vector = embeddings.embedQuery(cleanSpaces);
-
-    return vector;
+    return this.openAi.createEmbedding(text);
   }
 
-  async generateInsight(data: string) {
-    const systemMsg = new SystemMessage(
-      "You're an experienced running coach, so you need to analyze user data and provide your feedback on it.",
-    );
-    const humanMsg = new HumanMessage(data);
+  isConfigured(): boolean {
+    return this.provider.isConfigured();
+  }
 
-    const messages = [systemMsg, humanMsg];
-    const { text } = await this.invokeRouted('generic', 0, messages);
+  async generateInsight(data: string): Promise<string | null> {
+    if (!this.isConfigured()) return null;
+
+    const { text } = await this.invokeRouted('generic', 0, [
+      {
+        role: 'system',
+        content:
+          "You're an experienced running coach, so you need to analyze user data and provide your feedback on it.",
+      },
+      { role: 'user', content: data },
+    ]);
 
     return text;
   }
@@ -248,137 +287,119 @@ export class AiService {
     userMessage: string,
     onToken: (token: string) => void,
   ): Promise<CoachReplyResult | null> {
-    if (!process.env.OPENAI_API_KEY) return null;
+    if (!this.isConfigured()) return null;
 
     const signals: RoutingSignals = {
       task: 'coach_reply',
       text: userMessage,
       contextLength: systemPrompt.length,
       historyLength: history.length,
-      wantsPlanChange: this.modelRouter.hasPlanChangeIntent(userMessage),
-      hasHealthSignal: this.modelRouter.hasHealthSignal(userMessage),
+      wantsPlanChange: hasPlanChangeIntent(userMessage),
+      hasHealthSignal: hasHealthSignal(userMessage),
     };
 
-    const messages: BaseMessage[] = [
-      new SystemMessage(systemPrompt),
-      ...history.map((message) =>
-        message.role === 'user'
-          ? new HumanMessage(message.content)
-          : new AIMessage(message.content),
-      ),
-      new HumanMessage(userMessage),
+    const messages: AiProviderMessage[] = [
+      { role: 'system', content: systemPrompt },
+      ...history.map((message) => ({
+        role:
+          message.role === 'user' ? ('user' as const) : ('assistant' as const),
+        content: message.content,
+      })),
+      { role: 'user', content: userMessage },
     ];
 
-    const { runnable, decision } = this.modelRouter.buildRoutedRunnable(
-      signals,
+    const request = this.buildRequest(
+      'coach_reply',
+      messages,
       0.3,
-    );
-
-    const controller = new AbortController();
-    const timeout = setTimeout(
-      () => controller.abort(),
       COACH_REPLY_TIMEOUT_MS,
+      signals,
     );
+    const decision = this.provider.decide(request);
 
     let full = '';
-    let usage: unknown;
+    const track = (token: string) => {
+      full += token;
+      onToken(token);
+    };
 
     try {
-      const stream = await runnable.stream(
-        { signals, messages },
-        { signal: controller.signal },
+      const result = await this.provider.stream(request, decision.tier, track);
+
+      this.logUsage(
+        'coach_reply',
+        result.decision,
+        result.usage,
+        result.provider,
       );
-
-      for await (const chunk of stream) {
-        const token = typeof chunk.content === 'string' ? chunk.content : '';
-        if (chunk.usage_metadata) usage = chunk.usage_metadata;
-        if (!token) continue;
-        full += token;
-        onToken(token);
-      }
-
-      this.logUsage('coach_reply', decision, usage);
-      return splitCoachReply(full);
+      return { ...splitCoachReply(result.text), provider: result.provider };
     } catch (err) {
       console.error('Erro ao gerar resposta do coach:', (err as Error).message);
 
+      const failed = this.providerOf(err);
       if (
         !full.trim() &&
         decision.tier === 'cheap' &&
-        this.modelRouter.escalationEnabled()
+        failed !== null &&
+        this.provider.canEscalate(failed)
       ) {
-        const retry = await this.streamPremiumFallback(messages, onToken);
+        const retry = await this.streamPremiumFallback(request, onToken);
         if (retry !== null) return retry;
       }
 
-      return full.trim() ? splitCoachReply(full) : null;
-    } finally {
-      clearTimeout(timeout);
+      return full.trim() ? this.partialReply(full, failed) : null;
     }
   }
 
   private async streamPremiumFallback(
-    messages: BaseMessage[],
+    request: AiProviderRequest,
     onToken: (token: string) => void,
   ): Promise<CoachReplyResult | null> {
-    const controller = new AbortController();
-    const timeout = setTimeout(
-      () => controller.abort(),
-      COACH_REPLY_TIMEOUT_MS,
-    );
-
     let full = '';
 
     try {
-      const llm = this.modelRouter.createModel('premium', 'coach_reply', 0.3);
-      const stream = await llm.stream(messages, {
-        signal: controller.signal,
-      });
-
-      for await (const chunk of stream) {
-        const token = typeof chunk.content === 'string' ? chunk.content : '';
-        if (!token) continue;
+      const result = await this.provider.stream(request, 'premium', (token) => {
         full += token;
         onToken(token);
-      }
+      });
 
       console.info('[ai] task=coach_reply tier=premium reason=fallback');
-      return splitCoachReply(full);
+      return { ...splitCoachReply(full), provider: result.provider };
     } catch (err) {
       console.error(
         'Erro ao gerar resposta do coach (fallback premium):',
         (err as Error).message,
       );
-      return full.trim() ? splitCoachReply(full) : null;
-    } finally {
-      clearTimeout(timeout);
+      return full.trim() ? this.partialReply(full, this.providerOf(err)) : null;
     }
   }
 
   async generateActivityInsight(
     context: string,
   ): Promise<ActivityInsightContent | null> {
-    if (!process.env.OPENAI_API_KEY) return null;
+    if (!this.isConfigured()) return null;
 
-    const systemMsg = new SystemMessage(
-      `Você é o Veltra Coach, treinador de corrida experiente. Analise a corrida realizada pelo atleta usando os dados fornecidos.
+    const messages: AiProviderMessage[] = [
+      {
+        role: 'system',
+        content: `Você é o Veltra Coach, treinador de corrida experiente. Analise a corrida realizada pelo atleta usando os dados fornecidos.
 Responda SOMENTE com JSON válido, sem markdown, no formato:
 {"summary":"...","performance":"...","workoutType":"...","plan":"..." ou null,"tips":["..."]}
 Regras: português do Brasil; "summary" com 2 frases resumindo a corrida; "performance" com 2-3 frases sobre pace, distância e esforço (cite frequência cardíaca, cadência ou elevação quando existirem), comparando com o perfil recente do atleta quando disponível; "workoutType" com 1-2 frases explicando o tipo de treino executado (intervalado, tempo run, fartlek, longão ou leve) e sua função no treinamento; "plan" com 2-3 frases avaliando o cumprimento do treino planejado e a aderência informada, ou null se não houver treino planejado vinculado; "tips" com 2 a 4 dicas curtas e práticas para as próximas corridas, cada uma com no máximo 160 caracteres. Seja honesto e construtivo, aponte o que melhorar com cautela e não invente dados que não estão no contexto. Nunca faça diagnóstico médico; se houver faixa etária ou alertas de saúde no contexto, seja cauteloso e recomende acompanhamento profissional quando fizer sentido.`,
-    );
-    const humanMsg = new HumanMessage(context);
+      },
+      { role: 'user', content: context },
+    ];
 
     const result = await this.invokeParsed(
       'activity_insight',
       0.3,
       {
         contextLength: context.length,
-        hasHealthSignal: this.modelRouter.hasHealthSignal(context),
+        hasHealthSignal: hasHealthSignal(context),
       },
-      [systemMsg, humanMsg],
+      messages,
       parseActivityInsight,
       ACTIVITY_INSIGHT_TIMEOUT_MS,
-      'Timeout ao gerar insight da corrida',
       'Erro ao gerar insight da corrida com IA',
     );
 
@@ -386,52 +407,87 @@ Regras: português do Brasil; "summary" com 2 frases resumindo a corrida; "perfo
   }
 
   async generatePlanReview(context: string): Promise<PlanReview | null> {
-    if (!process.env.OPENAI_API_KEY) return null;
+    if (!this.isConfigured()) return null;
 
-    const systemMsg = new SystemMessage(
-      `Você é o Veltra Coach, treinador de corrida experiente. Analise o plano gerado e os dados reais do atleta.
+    const messages: AiProviderMessage[] = [
+      {
+        role: 'system',
+        content: `Você é o Veltra Coach, treinador de corrida experiente. Analise o plano gerado e os dados reais do atleta.
 Responda SOMENTE com JSON válido, sem markdown, no formato:
 {"overview":"...","weeks":[{"weekStart":"YYYY-MM-DD","focus":"...","rationale":"...","tips":[{"dia":"Seg","dica":"..."}]}]}
 Regras: português do Brasil; "overview" com 2-3 frases resumindo a estratégia; "focus" com no máximo 8 palavras; "rationale" com 2-3 frases citando os dados do atleta (volume, longão, paces); se houver "tempoAlvo" nos dados, comente na "rationale" da primeira semana se a meta é conservadora, realista, agressiva ou improvável, citando o tempo projetado; se houver "historicoDoAtleta", use-o para citar a rotina real (dias de qualidade, longão, tipos de treino e paces que o atleta costuma fazer) e explique como o plano se aproxima dela; seja crítico e realista: se o volume ou a intensidade subirem rápido demais para o histórico, avise, e se houver "ajusteAplicado" comente o motivo; se houver "idade" e "limitePorIdade" nos dados, respeite e explique os limites de segurança; se houver "ultimas3Semanas" e "teste3Km", cite que o plano foi calibrado por eles (e por "baseDoPlano"), sem inventar dados; nunca faça diagnóstico médico; "tips" com uma dica prática para cada dia listado, usando exatamente a mesma abreviação de "dia" (Dom, Seg, Ter, Qua, Qui, Sex, Sáb), com no máximo 140 caracteres cada. Use exatamente os mesmos weekStart das semanas fornecidas.`,
-    );
-    const humanMsg = new HumanMessage(context);
+      },
+      { role: 'user', content: context },
+    ];
 
     return this.invokeParsed(
       'plan_review',
       0.2,
       {
         contextLength: context.length,
-        hasHealthSignal: this.modelRouter.hasHealthSignal(context),
+        hasHealthSignal: hasHealthSignal(context),
       },
-      [systemMsg, humanMsg],
+      messages,
       (text) => this.parsePlanReview(text),
       PLAN_REVIEW_TIMEOUT_MS,
-      'Timeout ao gerar análise do plano',
       'Erro ao gerar análise do plano com IA',
+    );
+  }
+
+  async generateWeeklyReview(
+    context: string,
+  ): Promise<WeeklyReviewResult | null> {
+    if (!this.isConfigured()) return null;
+
+    const messages: AiProviderMessage[] = [
+      {
+        role: 'system',
+        content: `Você é o Veltra Coach, treinador de corrida experiente. Analise a semana de treino do atleta e escreva o balanço semanal.
+Responda SOMENTE com JSON válido, sem markdown, no formato:
+{"overview":"...","wentWell":["..."],"toImprove":["..."],"goalLink":"...","proposals":[{"session":1,"changes":{"type":"easy","plannedDistance":5000,"plannedPace":380,"day":"Ter","notes":"..."},"reason":"..."}]}
+Regras: português do Brasil; "overview" com 2-3 frases resumindo a semana; "wentWell" com 2 a 4 itens curtos do que foi bem; "toImprove" com 1 a 3 itens práticos do que melhorar; "goalLink" com 1-2 frases ligando a semana à meta ativa, ou dizendo que não há meta ativa para comparar. Reconheça o que foi cumprido ou superado e seja honesto sobre o que faltou. Se "semCorrida" for true, diga que não houve corrida registrada na semana. Se "semSessaoDeCorrida" for true, diga que não havia o que comparar no plano. Cite a conquista da semana quando "conquistas" trouxer alguma. Respeite "limitePorIdade" e nunca proponha acima dele. Nunca faça diagnóstico médico; se houver "alertasDeSaude", seja cauteloso e recomende acompanhamento profissional quando indicado. Use apenas os dados do contexto e não invente números.
+Propostas: use "proximasSemanas" do contexto e proponha no máximo 5 mudanças, uma por sessão [N] futura; nunca numere a semana avaliada, semanas passadas ou dias passados. O descanso aparece numerado para ativação; para transformar um treino em descanso, use a sessão do treino. Cada item tem "session" (número [N]), "changes" (só "type", "plannedDistance" em metros, "plannedPace" em segundos por km, "day" ou "notes") e "reason" curto em português. Se não houver mudança útil e segura, use "proposals": [].`,
+      },
+      { role: 'user', content: context },
+    ];
+
+    return this.invokeParsed(
+      'weekly_review',
+      0.2,
+      {
+        contextLength: context.length,
+        hasHealthSignal: hasHealthSignal(context),
+      },
+      messages,
+      (text) => this.parseWeeklyReview(text),
+      WEEKLY_REVIEW_TIMEOUT_MS,
+      'Erro ao gerar balanço semanal com IA',
     );
   }
 
   async classifyActivityMatch(
     context: string,
   ): Promise<{ sessionId: string; reason?: string } | null> {
-    if (!process.env.OPENAI_API_KEY) return null;
+    if (!this.isConfigured()) return null;
 
-    const systemMsg = new SystemMessage(
-      `Você é o Veltra Coach. Dada uma atividade realizada e candidatos de treino planejado, decida qual treino a atividade representa.
+    const messages: AiProviderMessage[] = [
+      {
+        role: 'system',
+        content: `Você é o Veltra Coach. Dada uma atividade realizada e candidatos de treino planejado, decida qual treino a atividade representa.
 Responda SOMENTE com JSON válido, sem markdown, no formato:
 {"sessionId":"<id do candidato ou null>","confidence":0.0,"reason":"..."}
 Regras: escolha apenas ids presentes em "candidatos"; prefira o candidato com maior "score", só escolhendo outro com motivo claro; se nenhum candidato corresponder claramente, retorne "sessionId": null; "reason" com no máximo 120 caracteres em português do Brasil. Leve em conta formato do treino (intervalado, longão, tempo, leve), distância, pace, dia e nome da atividade.`,
-    );
-    const humanMsg = new HumanMessage(context);
+      },
+      { role: 'user', content: context },
+    ];
 
     return this.invokeParsed(
       'activity_match',
       0,
       { contextLength: context.length },
-      [systemMsg, humanMsg],
+      messages,
       (text) => this.parseActivityMatch(text),
       ACTIVITY_MATCH_TIMEOUT_MS,
-      'Timeout ao classificar atividade',
       'Erro ao classificar atividade com IA',
     );
   }
@@ -463,110 +519,151 @@ Regras: escolha apenas ids presentes em "candidatos"; prefira o candidato com ma
   private async invokeRouted(
     task: AiTask,
     temperature: number,
-    messages: BaseMessage[],
+    messages: AiProviderMessage[],
   ): Promise<{ text: string; decision: ModelDecision }> {
-    const signals: RoutingSignals = { task };
-    const { runnable, decision } = this.modelRouter.buildRoutedRunnable(
-      signals,
-      temperature,
-    );
+    const request = this.buildRequest(task, messages, temperature, 0);
+    const decision = this.provider.decide(request);
+    const response = await this.provider.complete(request, decision.tier);
 
-    const response = await runnable.invoke({ signals, messages });
-    this.logUsage(task, decision, response.usage_metadata);
+    this.logUsage(task, response.decision, response.usage, response.provider);
 
-    return { text: this.messageText(response), decision };
+    return { text: response.text, decision: response.decision };
   }
 
   private async invokeParsed<T>(
     task: AiTask,
     temperature: number,
     signals: Omit<RoutingSignals, 'task'>,
-    messages: BaseMessage[],
+    messages: AiProviderMessage[],
     parse: (text: string) => T | null,
     timeoutMs: number,
-    timeoutMessage: string,
     errorMessage: string,
   ): Promise<T | null> {
-    const routingSignals: RoutingSignals = { task, ...signals };
-    const { runnable, decision } = this.modelRouter.buildRoutedRunnable(
-      routingSignals,
-      temperature,
-    );
+    const request = this.buildRequest(task, messages, temperature, timeoutMs, {
+      task,
+      ...signals,
+    });
+    const decision = this.provider.decide(request);
 
     try {
-      const response = await this.withTimeout(
-        runnable.invoke({ signals: routingSignals, messages }),
-        timeoutMs,
-        timeoutMessage,
-      );
+      const response = await this.provider.complete(request, decision.tier);
 
-      this.logUsage(task, decision, response.usage_metadata);
-      const parsed = parse(this.messageText(response));
+      this.logUsage(task, response.decision, response.usage, response.provider);
+      const parsed = parse(response.text);
       if (parsed !== null) return parsed;
 
-      if (decision.tier !== 'cheap' || !this.modelRouter.escalationEnabled()) {
+      if (
+        decision.tier !== 'cheap' ||
+        !this.provider.canEscalate(response.provider)
+      ) {
         return null;
       }
 
       console.info(`[ai] task=${task} tier=premium reason=parse_escalation`);
-      const premium = this.modelRouter.createModel(
-        'premium',
-        task,
-        temperature,
-      );
-      const retry = await this.withTimeout(
-        premium.invoke(messages),
-        timeoutMs,
-        timeoutMessage,
-      );
+      const retry = await this.provider.complete(request, 'premium');
 
       this.logUsage(
         task,
         {
           tier: 'premium',
-          model: this.modelRouter.modelName('premium'),
+          model: retry.decision.model,
           reason: 'parse_escalation',
         },
-        retry.usage_metadata,
+        retry.usage,
+        retry.provider,
       );
 
-      return parse(this.messageText(retry));
+      return parse(retry.text);
     } catch (err) {
       console.error(`${errorMessage}:`, (err as Error).message);
       return null;
     }
   }
 
-  private withTimeout<T>(
-    promise: Promise<T>,
+  private buildRequest(
+    task: AiTask,
+    messages: AiProviderMessage[],
+    temperature: number,
     timeoutMs: number,
-    message: string,
-  ): Promise<T> {
-    if (timeoutMs <= 0) return promise;
-
-    return Promise.race([
-      promise,
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error(message)), timeoutMs),
-      ),
-    ]);
-  }
-
-  private messageText(response: { content: unknown }): string {
-    return typeof response.content === 'string'
-      ? response.content
-      : JSON.stringify(response.content);
+    routing: RoutingSignals = { task },
+  ): AiProviderRequest {
+    return {
+      task,
+      messages,
+      temperature,
+      maxTokens: MAX_TOKENS_BY_TASK[task],
+      timeoutMs,
+      routing,
+    };
   }
 
   private logUsage(
     task: AiTask,
     decision: ModelDecision,
     usage: unknown,
+    provider: AiProviderName,
   ): void {
     if (!usage) return;
     console.info(
-      `[ai] task=${task} tier=${decision.tier} model=${decision.model} usage=${JSON.stringify(usage)}`,
+      `[ai] task=${task} tier=${decision.tier} model=${decision.model} provider=${provider} usage=${JSON.stringify(usage)}`,
     );
+  }
+
+  private partialReply(
+    text: string,
+    provider: AiProviderName | null,
+  ): CoachReplyResult {
+    return { ...splitCoachReply(text), provider: provider ?? undefined };
+  }
+
+  private providerOf(err: unknown): AiProviderName | null {
+    return err instanceof AiProviderUnavailableError ? err.provider : null;
+  }
+
+  private parseWeeklyReview(text: string): WeeklyReviewResult | null {
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start < 0 || end <= start) return null;
+
+    try {
+      const parsed = JSON.parse(text.slice(start, end + 1)) as {
+        overview?: unknown;
+        wentWell?: unknown;
+        toImprove?: unknown;
+        goalLink?: unknown;
+        proposals?: unknown;
+      };
+
+      if (typeof parsed.overview !== 'string') return null;
+      if (typeof parsed.goalLink !== 'string') return null;
+      if (!Array.isArray(parsed.wentWell)) return null;
+      if (!Array.isArray(parsed.toImprove)) return null;
+
+      const { proposals, malformed } =
+        parsed.proposals === undefined || parsed.proposals === null
+          ? { proposals: [], malformed: false }
+          : parseProposalItems(parsed.proposals, false);
+
+      return {
+        content: {
+          overview: parsed.overview,
+          wentWell: this.parseStringList(parsed.wentWell),
+          toImprove: this.parseStringList(parsed.toImprove),
+          goalLink: parsed.goalLink,
+        },
+        proposals,
+        malformedProposals: malformed,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private parseStringList(raw: unknown[]): string[] {
+    return raw
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
   }
 
   private parsePlanReview(text: string): PlanReview | null {

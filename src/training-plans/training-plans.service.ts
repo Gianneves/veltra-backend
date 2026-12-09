@@ -18,6 +18,7 @@ import { Activity } from 'src/activities/entities/activity.entity';
 import { RUN_SPORTS } from 'src/activities/run-sports';
 import { Goal } from 'src/goals/entities/goal.entity';
 import { AiService } from 'src/ai/ai.service';
+import { AiProviderStateService } from 'src/ai/ai-provider-state.service';
 import {
   HEALTH_DISCLAIMER,
   assessDistanceForAge,
@@ -57,17 +58,21 @@ import {
   normalizePlanReadState,
   sumPlannedVolumeMeters,
 } from './training-session-state';
+import { buildPlanAnnotations } from './plan-annotations';
+import type { PlanAnnotations } from './plan-annotations';
+import {
+  PlanReviewPaces,
+  PlanReviewSession,
+  PlanReviewWeek,
+  buildPlanReviewContext,
+} from './plan-review-context';
 
 export interface generateFromGoalResult {
   plans: TrainingPlan[];
 }
 
-interface PaceSet {
-  interval: number;
-  threshold: number;
-  easy: number;
+interface PaceSet extends PlanReviewPaces {
   recovery: number;
-  goal: number;
 }
 
 type SessionRole =
@@ -81,14 +86,6 @@ type SessionRole =
 interface WeekLayout {
   day: string;
   role: SessionRole;
-}
-
-interface WeekSummary {
-  weekStart: string;
-  phase: PlanPhase;
-  weeklyKm: number;
-  longKm: number;
-  workouts: string[];
 }
 
 const DAY_ORDER: Record<string, number> = {
@@ -117,6 +114,7 @@ const MIN_PACE = 150;
 const MAX_PACE = 600;
 const MIN_EASY_KM = 3;
 const MAX_QUALITY_MAIN_RATIO = 0.2;
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
 const SESSIONS_ORDER = {
   sessions: { dayOrder: 'ASC' },
@@ -142,6 +140,7 @@ export class TrainingPlansService {
     private readonly activityRepository: Repository<Activity>,
     private readonly athleteProfileService: AthleteProfileService,
     private readonly aiService: AiService,
+    private readonly aiProviderState: AiProviderStateService,
     private readonly activityMatcher: ActivityMatcherService,
     private readonly dataSource: DataSource,
   ) {}
@@ -156,7 +155,11 @@ export class TrainingPlansService {
       order: SESSIONS_ORDER,
     });
 
-    return plan ? normalizePlanReadState(plan) : null;
+    if (!plan) return null;
+
+    const normalized = normalizePlanReadState(plan);
+    this.schedulePlanAnnotationBackfill(normalized);
+    return normalized;
   }
 
   async findAll(userId: string) {
@@ -166,7 +169,13 @@ export class TrainingPlansService {
       order: { weekStart: 'ASC', ...SESSIONS_ORDER },
     });
 
-    return plans.map((plan) => normalizePlanReadState(plan));
+    const normalized = plans.map((plan) => normalizePlanReadState(plan));
+    const weekStart = this.getWeekStart(new Date()).toISOString();
+    const current = normalized.find((plan) => plan.weekStart === weekStart);
+
+    if (current) this.schedulePlanAnnotationBackfill(current);
+
+    return normalized;
   }
 
   async findByWeek(userId: string, weekStart: string) {
@@ -380,7 +389,13 @@ export class TrainingPlansService {
     data: Partial<TrainingSession>,
   ): TrainingSession {
     const wasRest = session.type === 'rest';
-    const next = { ...session, ...data } as TrainingSession;
+    // O ValidationPipe com `whitelist` devolve os campos opcionais ausentes do
+    // DTO como `undefined`; um PUT parcial não pode apagar dia, tipo ou
+    // distância no estado final só porque o campo não foi enviado.
+    const changes = Object.fromEntries(
+      Object.entries(data).filter(([, value]) => value !== undefined),
+    ) as Partial<TrainingSession>;
+    const next = { ...session, ...changes } as TrainingSession;
 
     if (data.day && DAY_ORDER[data.day] !== undefined) {
       next.dayOrder = DAY_ORDER[data.day];
@@ -551,7 +566,7 @@ export class TrainingPlansService {
     const calibrationNote = this.describePlanBasis(profile);
 
     const plans: TrainingPlan[] = [];
-    const summaries: WeekSummary[] = [];
+    const summaries: PlanReviewWeek[] = [];
     const phaseWeekIndexes: Record<PlanPhase, number> = {
       base: 0,
       build: 0,
@@ -645,6 +660,9 @@ export class TrainingPlansService {
         longKm: Math.round(longKm * 10) / 10,
         workouts: [workouts.primary.label, workouts.secondary?.label].filter(
           (w): w is string => !!w,
+        ),
+        sessions: (savedPlan.sessions ?? []).map((session) =>
+          this.toPlanReviewSession(session),
         ),
       });
     }
@@ -1962,162 +1980,141 @@ export class TrainingPlansService {
     return `${min}:${sec.toString().padStart(2, '0')}`;
   }
 
+  private toPlanReviewSession(session: TrainingSession): PlanReviewSession {
+    return {
+      day: session.day,
+      type: session.type,
+      km: Math.round((session.plannedDistance / 1000) * 10) / 10,
+      paceSegKm: Math.round(session.plannedPace),
+    };
+  }
+
+  private schedulePlanAnnotationBackfill(plan: TrainingPlan): void {
+    if (!this.aiService.isConfigured()) return;
+    if (plan.focus || plan.coachNotes) return;
+
+    this.backfillPlanReview(plan).catch((err) =>
+      console.error('Erro ao completar anotação do plano com IA:', err),
+    );
+  }
+
+  private async backfillPlanReview(plan: TrainingPlan): Promise<void> {
+    if (!plan.goalId) return;
+    if (!(await this.aiProviderState.tryStartPlanReview(plan.id))) return;
+
+    const goal = await this.goalRepository.findOne({
+      where: { id: plan.goalId, userId: plan.userId },
+    });
+    if (!goal) return;
+
+    const profile = await this.athleteProfileService.build(
+      plan.userId,
+      goal,
+      new Date(),
+      { recentOnly: true },
+    );
+
+    const remainingWeeks = Math.max(
+      Math.ceil(
+        (new Date(goal.targetDate).getTime() -
+          new Date(plan.weekStart).getTime()) /
+          WEEK_MS,
+      ),
+      1,
+    );
+    const { paces, assessment } = this.buildPaces(
+      goal,
+      profile,
+      remainingWeeks,
+    );
+
+    const sessions = plan.sessions ?? [];
+    const week: PlanReviewWeek = {
+      weekStart: plan.weekStart,
+      phase: null,
+      weeklyKm: Math.round(sumPlannedVolumeMeters(sessions) / 1000),
+      longKm:
+        Math.round(
+          (sessions.reduce(
+            (longest, session) =>
+              session.type === 'rest'
+                ? longest
+                : Math.max(longest, session.plannedDistance ?? 0),
+            0,
+          ) /
+            1000) *
+            10,
+        ) / 10,
+      workouts: [],
+      sessions: sessions.map((session) => this.toPlanReviewSession(session)),
+    };
+
+    const context = buildPlanReviewContext(
+      goal,
+      profile,
+      paces,
+      assessment,
+      undefined,
+      [week],
+    );
+
+    const review = await this.aiService.generatePlanReview(context);
+    if (!review) return;
+
+    const annotations = buildPlanAnnotations({
+      review,
+      plans: [plan],
+      weekOneNotes: [],
+    });
+
+    await this.applyPlanAnnotations(annotations);
+  }
+
+  private async applyPlanAnnotations(
+    annotations: PlanAnnotations,
+  ): Promise<void> {
+    for (const annotation of annotations.plans) {
+      await this.planRepository.update(annotation.planId, annotation.patch);
+    }
+
+    for (const annotation of annotations.sessions) {
+      await this.sessionRepository.update(
+        annotation.sessionId,
+        annotation.patch,
+      );
+    }
+  }
+
   private async enrichPlanWithAi(
     goal: Goal,
     profile: AthleteProfile,
     paces: PaceSet,
     plans: TrainingPlan[],
-    summaries: WeekSummary[],
+    summaries: PlanReviewWeek[],
     assessment?: RaceTargetAssessment,
     targetNote?: string,
     patternNote?: string,
   ) {
-    if (!process.env.OPENAI_API_KEY || plans.length === 0) return;
+    if (!this.aiService.isConfigured() || plans.length === 0) return;
 
-    const pattern = profile.pattern;
-
-    const context = JSON.stringify({
-      atleta: {
-        nivel: profile.level,
-        temHistorico: profile.hasData,
-        volumeSemanalRecenteKm: profile.recentWeeklyKm,
-        longaoRecenteKm: profile.longestRunKm,
-        melhorPace5k: profile.bestShortPace,
-        melhorPace10k: profile.bestMediumPace,
-        corridasPorSemana: profile.runsPerWeek,
-        idade: profile.age ?? null,
-        fcMaximaPrevista: profile.predictedMaxHeartRate ?? null,
-        limitePorIdade: planAgeAdjustment(profile.age)?.reason ?? null,
-        ultimas3Semanas: profile.recentForm?.hasData
-          ? {
-              janelaInicio: profile.recentForm.windowStart.slice(0, 10),
-              janelaFim: profile.recentForm.windowEnd.slice(0, 10),
-              semanas: profile.recentForm.weeks,
-              corridas: profile.recentForm.runs,
-              kmPorSemana: profile.recentForm.weeklyKm,
-              corridasPorSemana: profile.recentForm.runsPerWeek,
-              longaoKm: profile.recentForm.longestKm,
-            }
-          : null,
-        teste3Km: profile.threeKm
-          ? {
-              tempoSegundos: profile.threeKm.time,
-              paceSegKm: profile.threeKm.pace,
-              nivelEstimado: profile.threeKm.level,
-            }
-          : null,
-        baseDoPlano: profile.recentForm?.hasData
-          ? 'ultimas3Semanas+teste3Km'
-          : profile.threeKm
-            ? 'teste3Km+preferencias'
-            : 'historico',
-      },
-      historicoDoAtleta: pattern?.hasData
-        ? {
-            amostraDeCorridas: pattern.sampleSize,
-            semanasAnalisadas: pattern.weeksAnalyzed,
-            confianca: pattern.confidence,
-            diasQueCostumaCorrer: pattern.preferredRunDays,
-            diasDeQualidade: pattern.preferredQualityDays,
-            diaDoLongao: pattern.preferredLongRunDay ?? null,
-            corridasPorSemana: pattern.runsPerWeek,
-            qualidadePorSemana: pattern.qualityPerWeek,
-            mixDeTreinos: pattern.typeMix,
-            paceLeveHabitualSegKm: pattern.easyPace ?? null,
-            longaoHabitual: pattern.longRun ?? null,
-            treinosTipicos: Object.fromEntries(
-              Object.entries(pattern.typicalQuality).map(([type, typical]) => [
-                type,
-                {
-                  km: typical?.km,
-                  paceSegKm: typical?.pace,
-                  paceDeTiroSegKm: typical?.repPace ?? null,
-                  repeticoes: typical?.reps,
-                },
-              ]),
-            ),
-            ajusteAplicado: patternNote ?? null,
-          }
-        : null,
-      meta: {
-        titulo: goal.title,
-        provaKm: goal.targetDistance / 1000,
-        dataAlvo: goal.targetDate,
-        paceObjetivo: this.formatPace(paces.goal),
-        diasPorSemana: goal.daysPerWeek,
-        diaLongao: goal.longRunDay,
-        tempoAlvo: goal.targetTime ? formatRaceTime(goal.targetTime) : null,
-        tempoProjetado: assessment
-          ? formatRaceTime(assessment.predictedTime)
-          : null,
-        melhoraNecessariaPct: assessment
-          ? Math.round(assessment.requiredImprovement * 100)
-          : null,
-        ganhoMaximoPct: assessment
-          ? Math.round(assessment.maxImprovement * 100)
-          : null,
-        vereditoMeta: assessment?.verdict ?? null,
-        paceRealista: assessment
-          ? this.formatPace(assessment.realisticPace)
-          : null,
-      },
-      paces: {
-        intervaloSegKm: paces.interval,
-        limiarSegKm: paces.threshold,
-        leveSegKm: paces.easy,
-      },
-      semanas: summaries.map((summary, index) => ({
-        semana: summary.weekStart.slice(0, 10),
-        fase: summary.phase,
-        volumeKm: summary.weeklyKm,
-        longaoKm: summary.longKm,
-        treinosDeQualidade: summary.workouts,
-        sessoes: (plans[index]?.sessions ?? []).map((s) => ({
-          dia: s.day,
-          tipo: s.type,
-          km: Math.round((s.plannedDistance / 1000) * 10) / 10,
-          paceSegKm: Math.round(s.plannedPace),
-        })),
-      })),
-    });
+    const context = buildPlanReviewContext(
+      goal,
+      profile,
+      paces,
+      assessment,
+      patternNote,
+      summaries,
+    );
 
     const review = await this.aiService.generatePlanReview(context);
     if (!review) return;
 
-    for (const week of review.weeks) {
-      const index = summaries.findIndex((s) =>
-        s.weekStart.startsWith(week.weekStart.slice(0, 10)),
-      );
-      if (index < 0) continue;
+    const annotations = buildPlanAnnotations({
+      review,
+      plans,
+      weekOneNotes: [patternNote, targetNote],
+    });
 
-      const plan = plans[index];
-
-      const coachNotes =
-        index === 0
-          ? [patternNote, targetNote, review.overview, week.rationale]
-              .filter((part): part is string => !!part)
-              .join('\n\n')
-          : week.rationale;
-
-      await this.planRepository.update(plan.id, {
-        focus: week.focus?.slice(0, 120),
-        coachNotes: coachNotes?.slice(0, 1200),
-      });
-
-      const sessions = (plan.sessions ?? []).sort(
-        (a, b) => a.dayOrder - b.dayOrder,
-      );
-
-      for (let i = 0; i < sessions.length; i++) {
-        const session = sessions[i];
-        const tip =
-          week.tips.find((t) => t.day === session.day) ?? week.tips[i];
-        if (!tip?.text) continue;
-        const base = session.notes ?? '';
-        await this.sessionRepository.update(session.id, {
-          notes: `${base} Dica do Coach: ${tip.text}`.slice(0, 500),
-        });
-      }
-    }
+    await this.applyPlanAnnotations(annotations);
   }
 }
