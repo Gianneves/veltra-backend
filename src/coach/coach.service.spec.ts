@@ -12,6 +12,7 @@ import { TrainingSession } from 'src/training-plans/entities/training-session.en
 import { CoachService } from './coach.service';
 import { CoachConversation } from './entities/coach-conversation.entity';
 import { CoachMessage } from './entities/coach-message.entity';
+import { ProposalValidationService } from './proposal-validation.service';
 
 function futureWeekStart(daysAhead = 7): string {
   const date = new Date();
@@ -181,6 +182,7 @@ describe('CoachService', () => {
       providers: [
         CoachService,
         AiProviderStateService,
+        ProposalValidationService,
         { provide: RedisService, useValue: redis },
         {
           provide: getRepositoryToken(CoachConversation),

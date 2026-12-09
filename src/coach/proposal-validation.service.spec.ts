@@ -1,0 +1,208 @@
+import { Test, TestingModule } from '@nestjs/testing';
+import { getRepositoryToken } from '@nestjs/typeorm';
+import { AthleteProfileService } from 'src/training-plans/athlete-profile.service';
+import { TrainingSession } from 'src/training-plans/entities/training-session.entity';
+import { ProposalValidationService } from './proposal-validation.service';
+
+function futureWeekStart(daysAhead = 7): string {
+  const date = new Date();
+  date.setDate(date.getDate() - ((date.getDay() + 6) % 7) + daysAhead);
+  date.setHours(0, 0, 0, 0);
+  return date.toISOString();
+}
+
+function buildSession(overrides: {
+  id: string;
+  day: string;
+  dayOrder: number;
+  type?: string;
+  plannedDistance?: number;
+  plannedPace?: number;
+  userId?: string;
+  weekStart?: string;
+}) {
+  return {
+    id: overrides.id,
+    planId: 'plan-1',
+    day: overrides.day,
+    dayOrder: overrides.dayOrder,
+    type: overrides.type ?? 'easy',
+    plannedDistance: overrides.plannedDistance ?? 10000,
+    plannedPace: overrides.plannedPace ?? 350,
+    plan: {
+      id: 'plan-1',
+      userId: overrides.userId ?? 'user-1',
+      weekStart: overrides.weekStart ?? futureWeekStart(7),
+    },
+  };
+}
+
+describe('ProposalValidationService', () => {
+  let service: ProposalValidationService;
+  let sessionRepository: { find: jest.Mock; findOne: jest.Mock };
+  let athleteProfileService: { getAge: jest.Mock };
+
+  beforeEach(async () => {
+    sessionRepository = {
+      find: jest.fn().mockResolvedValue([]),
+      findOne: jest.fn(),
+    };
+    athleteProfileService = { getAge: jest.fn().mockResolvedValue(undefined) };
+
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        ProposalValidationService,
+        {
+          provide: getRepositoryToken(TrainingSession),
+          useValue: sessionRepository,
+        },
+        { provide: AthleteProfileService, useValue: athleteProfileService },
+      ],
+    }).compile();
+
+    service = module.get<ProposalValidationService>(ProposalValidationService);
+  });
+
+  it('valida propostas com o mapa de sessões montado pelo contexto', async () => {
+    sessionRepository.findOne.mockResolvedValue(
+      buildSession({ id: 'session-1', day: 'Qua', dayOrder: 2 }),
+    );
+
+    const result = await service.validateProposals(
+      'user-1',
+      [
+        {
+          session: 1,
+          changes: { plannedDistance: 11500, plannedPace: 360 },
+          reason: 'Recuperação',
+        },
+      ],
+      new Map([[1, 'session-1']]),
+    );
+
+    expect(result.rejections).toEqual([]);
+    expect(result.proposals).toHaveLength(1);
+    expect(result.proposals[0]).toMatchObject({
+      session: 1,
+      sessionId: 'session-1',
+      planId: 'plan-1',
+      changes: { plannedDistance: 11500, plannedPace: 360 },
+      reason: 'Recuperação',
+    });
+  });
+
+  it('devolve cada código de rejeição com a mensagem do chat', async () => {
+    const future = () =>
+      buildSession({ id: 'session-1', day: 'Qua', dayOrder: 2 });
+
+    const invalid = await service.validateProposals(
+      'user-1',
+      [{ session: 9, changes: { notes: 'mais leve' }, reason: 'Recuperação' }],
+      new Map(),
+    );
+    expect(invalid.rejections).toEqual([
+      {
+        session: 9,
+        code: 'INVALID_SESSION',
+        message:
+          'Sessão [9] não existe nos treinos futuros listados (pode ser passada ou número errado). Confira os números [N] da semana e peça de novo. Nada foi alterado.',
+      },
+    ]);
+
+    sessionRepository.findOne.mockResolvedValue(
+      buildSession({
+        id: 'session-1',
+        day: 'Qua',
+        dayOrder: 2,
+        weekStart: futureWeekStart(-14),
+      }),
+    );
+    const past = await service.validateProposals(
+      'user-1',
+      [{ session: 1, changes: { notes: 'mais leve' }, reason: 'Recuperação' }],
+      new Map([[1, 'session-1']]),
+    );
+    expect(past.rejections).toEqual([
+      {
+        session: 1,
+        code: 'PAST_OR_REST',
+        message:
+          'Sessão [1] já passou e não pode ser alterada. Posso ajustar só treinos futuros. Nada foi alterado.',
+      },
+    ]);
+
+    sessionRepository.findOne.mockResolvedValue(future());
+    const outOfRange = await service.validateProposals(
+      'user-1',
+      [{ session: 1, changes: { plannedDistance: 20000 }, reason: 'Forte' }],
+      new Map([[1, 'session-1']]),
+    );
+    expect(outOfRange.rejections).toEqual([
+      {
+        session: 1,
+        code: 'OUT_OF_RANGE',
+        message:
+          'Sessão [1]: não propus porque passou do limite seguro (±25% distância, ±10% pace). Nada foi alterado — quer que eu proponha dentro do limite?',
+      },
+    ]);
+
+    const empty = await service.validateProposals(
+      'user-1',
+      [{ session: 1, changes: { type: 'descanso' }, reason: 'Trocar' }],
+      new Map([[1, 'session-1']]),
+    );
+    expect(empty.rejections).toEqual([
+      {
+        session: 1,
+        code: 'EMPTY_CHANGES',
+        message:
+          'Sessão [1]: não identifiquei mudança válida (tipo, distância, pace, dia ou observação). Nada foi alterado — pode detalhar o ajuste?',
+      },
+    ]);
+
+    const duplicated = await service.validateProposals(
+      'user-1',
+      [
+        { session: 1, changes: { notes: 'mais leve' }, reason: 'Recuperação' },
+        { session: 1, changes: { notes: 'mais leve' }, reason: 'Recuperação' },
+      ],
+      new Map([[1, 'session-1']]),
+    );
+    expect(duplicated.proposals).toHaveLength(1);
+    expect(duplicated.rejections).toEqual([
+      {
+        session: 1,
+        code: 'MALFORMED',
+        message:
+          'Sessão [1] repetida no mesmo pedido — considerei só a primeira. Nada foi alterado para a repetição.',
+      },
+    ]);
+
+    const session1 = buildSession({ id: 'session-1', day: 'Qua', dayOrder: 2 });
+    const session2 = buildSession({ id: 'session-2', day: 'Qui', dayOrder: 3 });
+    sessionRepository.findOne.mockImplementation(
+      ({ where }: { where: { id: string } }) =>
+        Promise.resolve(where.id === 'session-2' ? session2 : session1),
+    );
+    const collision = await service.validateProposals(
+      'user-1',
+      [
+        { session: 1, changes: { day: 'Sáb' }, reason: 'Mover' },
+        { session: 2, changes: { day: 'Sáb' }, reason: 'Mover' },
+      ],
+      new Map([
+        [1, 'session-1'],
+        [2, 'session-2'],
+      ]),
+    );
+    expect(collision.proposals).toHaveLength(1);
+    expect(collision.rejections).toEqual([
+      {
+        session: 2,
+        code: 'DAY_COLLISION',
+        message:
+          'Sessão [2]: não propus mover para Sáb porque outra mudança do mesmo pedido já ocupa esse dia. Escolha outro dia. Nada foi alterado.',
+      },
+    ]);
+  });
+});
