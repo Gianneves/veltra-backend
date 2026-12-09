@@ -16,6 +16,8 @@ import { WeeklyReviewsService } from './weekly-reviews.service';
 const NOW = new Date(2026, 11, 2, 12, 0, 0); // quarta-feira, 02/12/2026
 const WEEK_START = new Date(2026, 10, 30); // segunda-feira, 30/11/2026
 const WEEK_START_ISO = WEEK_START.toISOString();
+const PREV_WEEK_START = new Date(2026, 10, 23); // segunda-feira, 23/11/2026
+const PREV_WEEK_START_ISO = PREV_WEEK_START.toISOString();
 const NEXT_WEEK_START_ISO = new Date(2026, 11, 7).toISOString();
 const AFTER_WEEK = new Date(2026, 11, 8, 9, 0, 0); // terça seguinte, 08/12/2026
 const REVIEW_ID = '0190a000-0000-7000-8000-000000000001';
@@ -55,6 +57,15 @@ const plan = {
   focus: 'Base',
   coachNotes: 'Semana de base',
   sessions: [longRun, easy],
+} as TrainingPlan;
+
+const previousPlan = {
+  id: 'plan-prev',
+  userId: 'user-1',
+  weekStart: PREV_WEEK_START_ISO,
+  focus: 'Base',
+  coachNotes: null,
+  sessions: [{ ...longRun, id: 'session-prev-long', planId: 'plan-prev' }],
 } as TrainingPlan;
 
 const nextPlan = {
@@ -173,12 +184,27 @@ describe('WeeklyReviewsService', () => {
           where: { planId?: string; userId: string; id?: string };
         }) => {
           if (!storedReview) return Promise.resolve(null);
-          const match = options.where.id
-            ? storedReview.id === options.where.id &&
-              storedReview.userId === options.where.userId
-            : storedReview.planId === options.where.planId &&
-              storedReview.userId === options.where.userId;
-          return Promise.resolve(match ? storedReview : null);
+          const { where } = options;
+          if (where.id) {
+            return Promise.resolve(
+              storedReview.id === where.id &&
+                storedReview.userId === where.userId
+                ? storedReview
+                : null,
+            );
+          }
+          if (where.planId) {
+            return Promise.resolve(
+              storedReview.planId === where.planId &&
+                storedReview.userId === where.userId
+                ? storedReview
+                : null,
+            );
+          }
+          // Busca da revisão mais recente do atleta (sem plano nem id).
+          return Promise.resolve(
+            storedReview.userId === where.userId ? storedReview : null,
+          );
         },
       ),
       create: jest.fn((value: Partial<WeeklyReview>) => ({
@@ -218,11 +244,15 @@ describe('WeeklyReviewsService', () => {
         }) => {
           if (options.where.userId !== plan.userId)
             return Promise.resolve(null);
+          const plans = [plan, previousPlan];
           if (options.where.id) {
-            return Promise.resolve(options.where.id === plan.id ? plan : null);
+            return Promise.resolve(
+              plans.find((item) => item.id === options.where.id) ?? null,
+            );
           }
           return Promise.resolve(
-            options.where.weekStart === plan.weekStart ? plan : null,
+            plans.find((item) => item.weekStart === options.where.weekStart) ??
+              null,
           );
         },
       ),
@@ -369,6 +399,88 @@ describe('WeeklyReviewsService', () => {
 
     expect(result.state).toBe('no_plan');
     expect(result.review).toBeNull();
+  });
+
+  it('devolve a revisão da semana atual e dispara a geração quando elegível', async () => {
+    const first = await service.getLatest('user-1', NOW);
+
+    expect(first.weekStart).toBe(WEEK_START_ISO);
+    expect(first.review?.status).toBe('pending');
+    expect(first.currentWeek).toEqual({
+      weekStart: WEEK_START_ISO,
+      hasPlan: true,
+      state: 'pending',
+    });
+
+    await flush();
+
+    const second = await service.getLatest('user-1', NOW);
+
+    expect(second.review?.status).toBe('partial');
+    expect(second.currentWeek.state).toBe('partial');
+    expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(1);
+  });
+
+  it('sem revisão na semana atual devolve a mais recente e o estado da semana atual', async () => {
+    storedReview = {
+      id: 'review-prev',
+      userId: 'user-1',
+      planId: previousPlan.id,
+      weekStart: PREV_WEEK_START_ISO,
+      status: 'final',
+      content: { ...aiContent, achievements: [] },
+      proposals: [],
+      decisions: [],
+      generatedAt: PREV_WEEK_START,
+      finalizedAt: PREV_WEEK_START,
+      includedActivityIds: ['activity-long'],
+      updatedAt: PREV_WEEK_START,
+    } as WeeklyReview;
+    planRepository.findOne.mockResolvedValueOnce({
+      ...plan,
+      sessions: [easy],
+    });
+
+    const result = await service.getLatest('user-1', NOW);
+
+    expect(result.weekStart).toBe(PREV_WEEK_START_ISO);
+    expect(result.review?.id).toBe('review-prev');
+    expect(result.currentWeek).toEqual({
+      weekStart: WEEK_START_ISO,
+      hasPlan: true,
+      state: 'waiting_anchor',
+    });
+    expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
+  });
+
+  it('sem plano e sem revisão devolve review nulo e no_plan', async () => {
+    planRepository.findOne.mockResolvedValueOnce(null);
+
+    const result = await service.getLatest('user-1', NOW);
+
+    expect(result.review).toBeNull();
+    expect(result.weekStart).toBeNull();
+    expect(result.currentWeek).toEqual({
+      weekStart: WEEK_START_ISO,
+      hasPlan: false,
+      state: 'no_plan',
+    });
+    expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
+  });
+
+  it('a revisão mais recente respeita o escopo do atleta', async () => {
+    storedReview = {
+      id: 'review-1',
+      userId: 'user-1',
+      planId: plan.id,
+      weekStart: WEEK_START_ISO,
+      status: 'partial',
+    } as WeeklyReview;
+
+    const result = await service.getLatest('user-2', NOW);
+
+    expect(result.review).toBeNull();
+    expect(result.currentWeek.state).toBe('no_plan');
   });
 
   it('marca failed sem derrubar a leitura quando a IA falha', async () => {

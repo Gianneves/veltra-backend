@@ -79,6 +79,16 @@ export interface WeeklyReviewView {
   } | null;
 }
 
+export interface WeeklyReviewLatestView {
+  weekStart: string | null;
+  review: WeeklyReviewView['review'];
+  currentWeek: {
+    weekStart: string;
+    hasPlan: boolean;
+    state: WeeklyReviewState;
+  };
+}
+
 export const WEEKLY_REVIEW_LOCK_PREFIX = 'weekly-review:attempt:';
 export const WEEKLY_REVIEW_LOCK_TTL_SECONDS = 60;
 export const WEEKLY_REVIEW_STALE_MS = 60 * 1000;
@@ -190,6 +200,43 @@ export class WeeklyReviewsService {
     });
 
     return this.buildView(review, plan, window, anchor, activities, now);
+  }
+
+  async getLatest(
+    userId: string,
+    now: Date = new Date(),
+  ): Promise<WeeklyReviewLatestView> {
+    const current = await this.getForWeek(
+      userId,
+      startOfLocalWeek(now).toISOString(),
+      now,
+    );
+    const currentWeek = {
+      weekStart: current.weekStart,
+      hasPlan: current.state !== 'no_plan',
+      state: current.state,
+    };
+
+    if (current.review) {
+      return {
+        weekStart: current.review.weekStart,
+        review: current.review,
+        currentWeek,
+      };
+    }
+
+    const latest = await this.findLatestReview(userId);
+    if (!latest) {
+      return { weekStart: null, review: null, currentWeek };
+    }
+
+    const view = await this.buildViewForReview(latest, userId, now);
+
+    return {
+      weekStart: latest.weekStart,
+      review: view.review,
+      currentWeek,
+    };
   }
 
   async generateForWeek(
@@ -425,6 +472,13 @@ export class WeeklyReviewsService {
     userId: string,
   ): Promise<WeeklyReview | null> {
     return this.reviewRepository.findOne({ where: { planId, userId } });
+  }
+
+  private findLatestReview(userId: string): Promise<WeeklyReview | null> {
+    return this.reviewRepository.findOne({
+      where: { userId },
+      order: { weekStart: 'DESC' },
+    });
   }
 
   private isEligible(
@@ -868,4 +922,11 @@ function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
     value,
   );
+}
+
+function startOfLocalWeek(now: Date): Date {
+  const start = new Date(now.getTime());
+  start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+  start.setHours(0, 0, 0, 0);
+  return start;
 }

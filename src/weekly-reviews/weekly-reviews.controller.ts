@@ -22,6 +22,12 @@ export class WeeklyReviewsController {
     private readonly sessionService: AuthSessionService,
   ) {}
 
+  @Get('latest')
+  async getLatest(@Req() req: Request) {
+    const userId = await this.sessionService.resolveUserId(req);
+    return this.weeklyReviewsService.getLatest(userId);
+  }
+
   @Get()
   async getForWeek(@Query() query: GetWeeklyReviewDto, @Req() req: Request) {
     const userId = await this.sessionService.resolveUserId(req);
