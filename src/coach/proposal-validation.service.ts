@@ -86,12 +86,17 @@ export class ProposalValidationService {
     // Simulação do estado final por plano: rejeita o que criaria dia duplicado
     // com sessões existentes no plano (não só dentro do lote). Swaps passam,
     // porque o estado final não tem duplicata.
-    const accepted = await this.rejectDayCollisions(proposals, rejections);
+    const accepted = await this.rejectDayCollisions(
+      userId,
+      proposals,
+      rejections,
+    );
 
     return { proposals: accepted, rejections };
   }
 
   private async rejectDayCollisions(
+    userId: string,
     proposals: ValidatedProposal[],
     rejections: ProposalRejection[],
   ): Promise<ValidatedProposal[]> {
@@ -109,7 +114,9 @@ export class ProposalValidationService {
     for (const [planId, items] of byPlan) {
       let siblings: TrainingSession[] = [];
       try {
-        siblings = await this.sessionRepository.find({ where: { planId } });
+        siblings = await this.sessionRepository.find({
+          where: { planId, plan: { userId } },
+        });
       } catch {
         siblings = [];
       }
