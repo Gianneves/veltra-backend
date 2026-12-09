@@ -308,7 +308,7 @@ describe('AiService', () => {
     });
   });
 
-  it('lê até cinco propostas válidas e separa as malformadas do texto', async () => {
+  it('lê até cinco propostas válidas e descarta as malformadas por item', async () => {
     const proposals = Array.from({ length: 6 }, (_, index) => ({
       session: index + 1,
       changes: { plannedDistance: 5000 + index * 500 },
@@ -332,6 +332,23 @@ describe('AiService', () => {
       changes: { plannedDistance: 5000 },
       reason: 'Ajuste 1',
     });
+    expect(review?.malformedProposals).toBe(false);
+  });
+
+  it('marca o bloco como malformado quando nenhuma proposta é válida', async () => {
+    provider.complete.mockResolvedValueOnce(
+      result(
+        JSON.stringify({
+          ...JSON.parse(WEEKLY_REVIEW_JSON),
+          proposals: [{ changes: { notes: 'sem sessão' } }],
+        }),
+      ),
+    );
+
+    const review = await service.generateWeeklyReview('contexto');
+
+    expect(review?.content.overview).toBe('Semana bem conduzida.');
+    expect(review?.proposals).toEqual([]);
     expect(review?.malformedProposals).toBe(true);
   });
 

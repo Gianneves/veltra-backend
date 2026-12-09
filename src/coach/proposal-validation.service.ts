@@ -10,15 +10,17 @@ import {
 } from 'src/training-plans/dto/update-training-session.dto';
 import { TrainingSession } from 'src/training-plans/entities/training-session.entity';
 
+export interface ProposalSessionBefore {
+  day: string;
+  type: string;
+  plannedDistance: number;
+  plannedPace: number;
+}
+
 export interface ValidatedProposal extends CoachProposal {
   sessionId: string;
   planId: string;
-  before: {
-    day: string;
-    type: string;
-    plannedDistance: number;
-    plannedPace: number;
-  };
+  before: ProposalSessionBefore;
 }
 
 export type ProposalRejectionCode =

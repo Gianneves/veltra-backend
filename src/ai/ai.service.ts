@@ -128,30 +128,37 @@ function cleanProposalBlock(block: string): string {
     .trim();
 }
 
-function parseProposalItems(raw: unknown): {
+function parseProposalItems(
+  raw: unknown,
+  strict = true,
+): {
   proposals: CoachProposal[];
   malformed: boolean;
 } {
-  if (raw === undefined || raw === null) {
-    return { proposals: [], malformed: false };
-  }
-
   const items = Array.isArray(raw) ? raw : [raw];
   const proposals: CoachProposal[] = [];
-  let malformed = false;
+  let discarded = 0;
 
   for (const item of items.slice(0, MAX_COACH_PROPOSALS)) {
     const parsed = parseProposalItem(item);
     if (parsed) {
       proposals.push(parsed);
     } else {
-      malformed = true;
+      discarded++;
     }
   }
 
   if (Array.isArray(raw) && raw.length > MAX_COACH_PROPOSALS) {
-    malformed = true;
+    discarded += raw.length - MAX_COACH_PROPOSALS;
   }
+
+  if (!strict && discarded > 0) {
+    console.warn(`Balanço semanal: ${discarded} proposta(s) descartada(s).`);
+  }
+
+  const malformed = strict
+    ? discarded > 0
+    : proposals.length === 0 && discarded > 0;
 
   return { proposals, malformed };
 }
@@ -632,7 +639,10 @@ Regras: escolha apenas ids presentes em "candidatos"; prefira o candidato com ma
       if (!Array.isArray(parsed.wentWell)) return null;
       if (!Array.isArray(parsed.toImprove)) return null;
 
-      const { proposals, malformed } = parseProposalItems(parsed.proposals);
+      const { proposals, malformed } =
+        parsed.proposals === undefined || parsed.proposals === null
+          ? { proposals: [], malformed: false }
+          : parseProposalItems(parsed.proposals, false);
 
       return {
         content: {

@@ -3,6 +3,7 @@ import type { Activity } from 'src/activities/entities/activity.entity';
 import { RUN_SPORTS } from 'src/activities/run-sports';
 import type { BestEffort, Trophy } from 'src/achievements/achievement-rules';
 import type { CoachProposal } from 'src/ai/ai.service';
+import type { ProposalSessionBefore } from 'src/coach/proposal-validation.service';
 import type { Goal } from 'src/goals/entities/goal.entity';
 import type { AgePlanAdjustment } from 'src/health/age-policy';
 import type { HealthAlert } from 'src/health/health-alerts.service';
@@ -126,12 +127,7 @@ export interface WeeklyReviewProposal {
   sessionId: string;
   planId: string;
   weekStart: string;
-  before: {
-    day: string;
-    type: string;
-    plannedDistance: number;
-    plannedPace: number;
-  };
+  before: ProposalSessionBefore;
   changes: CoachProposal['changes'];
   reason: string;
 }

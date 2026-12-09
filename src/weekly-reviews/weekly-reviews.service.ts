@@ -271,57 +271,71 @@ export class WeeklyReviewsService {
     reason?: string,
     now: Date = new Date(),
   ): Promise<WeeklyReviewView> {
-    const review = isUuid(reviewId)
-      ? await this.reviewRepository.findOne({
-          where: { id: reviewId, userId },
-        })
-      : null;
-
-    if (!review) {
+    if (!isUuid(reviewId)) {
       throw new NotFoundException({
         code: 'REVIEW_NOT_FOUND',
         message: 'Balanço semanal não encontrado.',
       });
     }
 
-    const decisions = review.decisions ?? [];
-
-    if (decisions.some((item) => item.proposalKey === proposalKey)) {
-      throw new BadRequestException({
-        code: 'PROPOSAL_DECIDED',
-        message: 'Esta proposta já foi decidida. Atualize o balanço.',
-      });
-    }
-
-    const proposal = (review.proposals ?? []).find(
-      (item) => item.key === proposalKey,
-    );
-
-    if (!proposal) {
-      throw new BadRequestException({
-        code: 'PROPOSAL_NOT_FOUND',
-        message:
-          'Esta proposta não está mais disponível. Atualize o balanço e tente de novo.',
-      });
-    }
-
     const athleteReason = reason?.trim();
-    const entry: WeeklyReviewDecision = {
-      proposalKey: proposal.key,
-      sessionId: proposal.sessionId,
-      planId: proposal.planId,
-      weekStart: proposal.weekStart,
-      changes: proposal.changes,
-      decision,
-      reason: {
-        proposal: proposal.reason,
-        ...(athleteReason ? { athlete: athleteReason } : {}),
-      },
-      decidedAt: now.toISOString(),
-    };
 
-    review.decisions = [...decisions, entry];
-    await this.reviewRepository.save(review);
+    // Trava a linha e anexa a decisão dentro da transação: duas decisões
+    // simultâneas em propostas diferentes não podem sobrescrever o histórico.
+    const review = await this.reviewRepository.manager.transaction(
+      async (manager) => {
+        const repository = manager.getRepository(WeeklyReview);
+        const locked = await repository.findOne({
+          where: { id: reviewId, userId },
+          lock: { mode: 'pessimistic_write' },
+        });
+
+        if (!locked) {
+          throw new NotFoundException({
+            code: 'REVIEW_NOT_FOUND',
+            message: 'Balanço semanal não encontrado.',
+          });
+        }
+
+        const decisions = locked.decisions ?? [];
+
+        if (decisions.some((item) => item.proposalKey === proposalKey)) {
+          throw new BadRequestException({
+            code: 'PROPOSAL_DECIDED',
+            message: 'Esta proposta já foi decidida. Atualize o balanço.',
+          });
+        }
+
+        const proposal = (locked.proposals ?? []).find(
+          (item) => item.key === proposalKey,
+        );
+
+        if (!proposal) {
+          throw new BadRequestException({
+            code: 'PROPOSAL_NOT_FOUND',
+            message:
+              'Esta proposta não está mais disponível. Atualize o balanço e tente de novo.',
+          });
+        }
+
+        const entry: WeeklyReviewDecision = {
+          proposalKey: proposal.key,
+          sessionId: proposal.sessionId,
+          planId: proposal.planId,
+          weekStart: proposal.weekStart,
+          changes: proposal.changes,
+          decision,
+          reason: {
+            proposal: proposal.reason,
+            ...(athleteReason ? { athlete: athleteReason } : {}),
+          },
+          decidedAt: now.toISOString(),
+        };
+
+        locked.decisions = [...decisions, entry];
+        return repository.save(locked);
+      },
+    );
 
     return this.buildViewForReview(review, userId, now);
   }
@@ -795,6 +809,7 @@ export class WeeklyReviewsService {
         'Proposta malformada no balanço semanal:',
         MALFORMED_PROPOSAL_MESSAGE,
       );
+      return [];
     }
 
     const { proposals, rejections } =

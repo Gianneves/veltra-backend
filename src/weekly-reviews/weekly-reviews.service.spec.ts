@@ -149,6 +149,7 @@ describe('WeeklyReviewsService', () => {
     findOne: jest.Mock;
     create: jest.Mock;
     save: jest.Mock;
+    manager: { transaction: jest.Mock };
   };
   let planRepository: { findOne: jest.Mock; find: jest.Mock };
   let activityRepository: { find: jest.Mock };
@@ -200,6 +201,15 @@ describe('WeeklyReviewsService', () => {
         } as WeeklyReview;
         return Promise.resolve(storedReview);
       }),
+      manager: {
+        transaction: jest.fn(
+          (
+            callback: (manager: {
+              getRepository: () => unknown;
+            }) => Promise<unknown>,
+          ) => callback({ getRepository: () => reviewRepository }),
+        ),
+      },
     };
     planRepository = {
       findOne: jest.fn(
@@ -821,6 +831,22 @@ describe('WeeklyReviewsService', () => {
     });
   });
 
+  it('não persiste proposta alguma quando o parser marca o bloco malformado', async () => {
+    planRepository.find.mockResolvedValue([nextPlan]);
+    aiService.generateWeeklyReview.mockResolvedValue({
+      content: aiContent,
+      proposals: [],
+      malformedProposals: true,
+    });
+
+    await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    await flush();
+    await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+
+    expect(storedReview?.proposals).toEqual([]);
+    expect(proposalValidationService.validateProposals).not.toHaveBeenCalled();
+  });
+
   it('registra applied na proposta e devolve a revisão atualizada', async () => {
     storedReview = reviewWithProposal();
 
@@ -848,6 +874,38 @@ describe('WeeklyReviewsService', () => {
     expect(view.state).toBe('partial');
     expect(view.review?.decisions).toHaveLength(1);
     expect(view.review?.proposals).toEqual([proposal]);
+  });
+
+  it('preserva decisões de propostas diferentes na mesma revisão', async () => {
+    const second = {
+      ...proposal,
+      key: 'def456def456',
+      changes: { plannedPace: 370 },
+      reason: 'Ajuste de pace',
+    };
+    storedReview = reviewWithProposal({ proposals: [proposal, second] });
+
+    await service.decideProposal(
+      'user-1',
+      REVIEW_ID,
+      proposal.key,
+      'applied',
+      undefined,
+      NOW,
+    );
+    await service.decideProposal(
+      'user-1',
+      REVIEW_ID,
+      second.key,
+      'rejected',
+      'prefiro manter',
+      NOW,
+    );
+
+    expect(storedReview?.decisions?.map((item) => item.proposalKey)).toEqual([
+      proposal.key,
+      second.key,
+    ]);
   });
 
   it('rejeita com o motivo da proposta e o motivo do atleta sem tocar no plano', async () => {
