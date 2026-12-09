@@ -3,6 +3,7 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import { Activity } from 'src/activities/entities/activity.entity';
 import { AchievementsService } from 'src/achievements/achievements.service';
 import { AiService } from 'src/ai/ai.service';
+import { ProposalValidationService } from 'src/coach/proposal-validation.service';
 import { Goal } from 'src/goals/entities/goal.entity';
 import { HealthAlertsService } from 'src/health/health-alerts.service';
 import { RedisService } from 'src/redis/redis.service';
@@ -17,6 +18,7 @@ const WEEK_START = new Date(2026, 10, 30); // segunda-feira, 30/11/2026
 const WEEK_START_ISO = WEEK_START.toISOString();
 const NEXT_WEEK_START_ISO = new Date(2026, 11, 7).toISOString();
 const AFTER_WEEK = new Date(2026, 11, 8, 9, 0, 0); // terça seguinte, 08/12/2026
+const REVIEW_ID = '0190a000-0000-7000-8000-000000000001';
 
 const longRun = {
   id: 'session-long',
@@ -54,6 +56,49 @@ const plan = {
   coachNotes: 'Semana de base',
   sessions: [longRun, easy],
 } as TrainingPlan;
+
+const nextPlan = {
+  id: 'plan-2',
+  userId: 'user-1',
+  weekStart: NEXT_WEEK_START_ISO,
+  focus: 'Progressão',
+  coachNotes: null,
+  sessions: [
+    {
+      id: 'next-rest',
+      planId: 'plan-2',
+      day: 'Seg',
+      dayOrder: 0,
+      type: 'rest',
+      plannedDistance: 0,
+      plannedPace: 0,
+    },
+    {
+      id: 'next-easy',
+      planId: 'plan-2',
+      day: 'Ter',
+      dayOrder: 1,
+      type: 'easy',
+      plannedDistance: 5000,
+      plannedPace: 380,
+    },
+  ],
+} as TrainingPlan;
+
+const proposal = {
+  key: 'abc123abc123',
+  sessionId: 'next-easy',
+  planId: 'plan-2',
+  weekStart: NEXT_WEEK_START_ISO,
+  before: {
+    day: 'Ter',
+    type: 'easy',
+    plannedDistance: 5000,
+    plannedPace: 380,
+  },
+  changes: { plannedDistance: 6000 },
+  reason: 'Ajuste leve',
+};
 
 const activity = {
   id: 'activity-long',
@@ -105,11 +150,12 @@ describe('WeeklyReviewsService', () => {
     create: jest.Mock;
     save: jest.Mock;
   };
-  let planRepository: { findOne: jest.Mock };
+  let planRepository: { findOne: jest.Mock; find: jest.Mock };
   let activityRepository: { find: jest.Mock };
   let goalRepository: { findOne: jest.Mock };
   let athleteProfileService: { build: jest.Mock };
   let aiService: { generateWeeklyReview: jest.Mock };
+  let proposalValidationService: { validateProposals: jest.Mock };
   let achievementsService: { getAchievements: jest.Mock };
   let healthAlertsService: { getAlerts: jest.Mock };
   let redisService: { setNx: jest.Mock; get: jest.Mock };
@@ -122,11 +168,15 @@ describe('WeeklyReviewsService', () => {
 
     reviewRepository = {
       findOne: jest.fn(
-        (options: { where: { planId: string; userId: string } }) => {
+        (options: {
+          where: { planId?: string; userId: string; id?: string };
+        }) => {
           if (!storedReview) return Promise.resolve(null);
-          const match =
-            storedReview.planId === options.where.planId &&
-            storedReview.userId === options.where.userId;
+          const match = options.where.id
+            ? storedReview.id === options.where.id &&
+              storedReview.userId === options.where.userId
+            : storedReview.planId === options.where.planId &&
+              storedReview.userId === options.where.userId;
           return Promise.resolve(match ? storedReview : null);
         },
       ),
@@ -153,8 +203,18 @@ describe('WeeklyReviewsService', () => {
     };
     planRepository = {
       findOne: jest.fn(
-        (options: { where: { userId: string; weekStart: string } }) =>
-          Promise.resolve(options.where.userId === plan.userId ? plan : null),
+        (options: {
+          where: { id?: string; userId: string; weekStart?: string };
+        }) => {
+          if (options.where.userId !== plan.userId)
+            return Promise.resolve(null);
+          if (options.where.id) {
+            return Promise.resolve(options.where.id === plan.id ? plan : null);
+          }
+          return Promise.resolve(
+            options.where.weekStart === plan.weekStart ? plan : null,
+          );
+        },
       ),
       find: jest.fn().mockResolvedValue([]),
     };
@@ -164,7 +224,16 @@ describe('WeeklyReviewsService', () => {
       build: jest.fn().mockResolvedValue(profile),
     };
     aiService = {
-      generateWeeklyReview: jest.fn().mockResolvedValue(aiContent),
+      generateWeeklyReview: jest.fn().mockResolvedValue({
+        content: aiContent,
+        proposals: [],
+        malformedProposals: false,
+      }),
+    };
+    proposalValidationService = {
+      validateProposals: jest
+        .fn()
+        .mockResolvedValue({ proposals: [], rejections: [] }),
     };
     achievementsService = {
       getAchievements: jest.fn().mockResolvedValue({
@@ -194,6 +263,10 @@ describe('WeeklyReviewsService', () => {
         { provide: AchievementsService, useValue: achievementsService },
         { provide: HealthAlertsService, useValue: healthAlertsService },
         { provide: RedisService, useValue: redisService },
+        {
+          provide: ProposalValidationService,
+          useValue: proposalValidationService,
+        },
       ],
     }).compile();
 
@@ -645,5 +718,307 @@ describe('WeeklyReviewsService', () => {
 
     expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
     expect(planRepository.findOne).not.toHaveBeenCalled();
+  });
+
+  function reviewWithProposal(
+    overrides: Partial<WeeklyReview> = {},
+  ): WeeklyReview {
+    return {
+      id: REVIEW_ID,
+      userId: 'user-1',
+      planId: 'plan-1',
+      weekStart: WEEK_START_ISO,
+      status: 'partial',
+      content: { ...aiContent, achievements: [] },
+      proposals: [proposal],
+      decisions: [],
+      inputHash: 'hash-atual',
+      generatedAt: NOW,
+      updatedAt: NOW,
+      ...overrides,
+    } as WeeklyReview;
+  }
+
+  it('persiste no máximo cinco propostas validadas e descarta as demais', async () => {
+    planRepository.find.mockResolvedValue([nextPlan]);
+    const raw = Array.from({ length: 6 }, (_, index) => ({
+      session: index,
+      changes: { plannedDistance: 6000 + index * 100 },
+      reason: `Ajuste ${index + 1}`,
+    }));
+    aiService.generateWeeklyReview.mockResolvedValue({
+      content: aiContent,
+      proposals: raw,
+      malformedProposals: false,
+    });
+    proposalValidationService.validateProposals.mockResolvedValue({
+      proposals: raw.map((item) => ({
+        ...item,
+        sessionId: 'next-easy',
+        planId: 'plan-2',
+        before: proposal.before,
+      })),
+      rejections: [],
+    });
+
+    await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    await flush();
+    const view = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+
+    expect(view.state).toBe('partial');
+    expect(storedReview?.proposals).toHaveLength(5);
+    expect(storedReview?.proposals?.[0]?.key).toMatch(/^[0-9a-f]{12}$/);
+    expect(storedReview?.proposals?.[0]).toMatchObject({
+      sessionId: 'next-easy',
+      planId: 'plan-2',
+      weekStart: NEXT_WEEK_START_ISO,
+      reason: 'Ajuste 1',
+    });
+    expect(proposalValidationService.validateProposals).toHaveBeenCalledWith(
+      'user-1',
+      raw,
+      expect.any(Map),
+    );
+  });
+
+  it('não persiste a proposta recusada e mantém as válidas', async () => {
+    planRepository.find.mockResolvedValue([nextPlan]);
+    const raw = [
+      { session: 1, changes: { plannedDistance: 6000 }, reason: 'Ajuste' },
+      { session: 2, changes: { plannedDistance: 8000 }, reason: 'Recusada' },
+    ];
+    aiService.generateWeeklyReview.mockResolvedValue({
+      content: aiContent,
+      proposals: raw,
+      malformedProposals: false,
+    });
+    proposalValidationService.validateProposals.mockResolvedValue({
+      proposals: [
+        {
+          ...raw[0],
+          sessionId: 'next-easy',
+          planId: 'plan-2',
+          before: proposal.before,
+        },
+      ],
+      rejections: [
+        {
+          session: 2,
+          code: 'OUT_OF_RANGE',
+          message: 'Sessão [2]: fora da faixa. Nada foi alterado.',
+        },
+      ],
+    });
+
+    await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    await flush();
+    await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+
+    expect(storedReview?.proposals).toHaveLength(1);
+    expect(storedReview?.proposals?.[0]).toMatchObject({
+      sessionId: 'next-easy',
+      reason: 'Ajuste',
+    });
+  });
+
+  it('registra applied na proposta e devolve a revisão atualizada', async () => {
+    storedReview = reviewWithProposal();
+
+    const view = await service.decideProposal(
+      'user-1',
+      REVIEW_ID,
+      proposal.key,
+      'applied',
+      undefined,
+      NOW,
+    );
+
+    expect(storedReview?.decisions).toEqual([
+      {
+        proposalKey: proposal.key,
+        sessionId: proposal.sessionId,
+        planId: proposal.planId,
+        weekStart: proposal.weekStart,
+        changes: proposal.changes,
+        decision: 'applied',
+        reason: { proposal: proposal.reason },
+        decidedAt: NOW.toISOString(),
+      },
+    ]);
+    expect(view.state).toBe('partial');
+    expect(view.review?.decisions).toHaveLength(1);
+    expect(view.review?.proposals).toEqual([proposal]);
+  });
+
+  it('rejeita com o motivo da proposta e o motivo do atleta sem tocar no plano', async () => {
+    storedReview = reviewWithProposal();
+
+    await service.decideProposal(
+      'user-1',
+      REVIEW_ID,
+      proposal.key,
+      'rejected',
+      '  muito forte  ',
+      NOW,
+    );
+
+    expect(storedReview?.decisions?.[0]).toMatchObject({
+      decision: 'rejected',
+      reason: { proposal: 'Ajuste leve', athlete: 'muito forte' },
+    });
+    expect(storedReview?.proposals).toEqual([proposal]);
+
+    storedReview = reviewWithProposal();
+    await service.decideProposal(
+      'user-1',
+      REVIEW_ID,
+      proposal.key,
+      'rejected',
+      undefined,
+      NOW,
+    );
+    expect(storedReview?.decisions?.[0].reason).toEqual({
+      proposal: 'Ajuste leve',
+    });
+  });
+
+  it('decisão em revisão de outro atleta devolve 404', async () => {
+    storedReview = reviewWithProposal();
+
+    const error = await service
+      .decideProposal(
+        'user-2',
+        REVIEW_ID,
+        proposal.key,
+        'applied',
+        undefined,
+        NOW,
+      )
+      .catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({ response: { code: 'REVIEW_NOT_FOUND' } });
+    expect((error as { getStatus: () => number }).getStatus()).toBe(404);
+  });
+
+  it('chave inexistente ou já decidida devolve 400', async () => {
+    storedReview = reviewWithProposal();
+
+    const missing = await service
+      .decideProposal(
+        'user-1',
+        REVIEW_ID,
+        '000000000000',
+        'applied',
+        undefined,
+        NOW,
+      )
+      .catch((caught: unknown) => caught);
+    expect(missing).toMatchObject({
+      response: { code: 'PROPOSAL_NOT_FOUND' },
+    });
+    expect((missing as { getStatus: () => number }).getStatus()).toBe(400);
+
+    storedReview = reviewWithProposal({
+      decisions: [
+        {
+          proposalKey: proposal.key,
+          sessionId: proposal.sessionId,
+          planId: proposal.planId,
+          weekStart: proposal.weekStart,
+          changes: proposal.changes,
+          decision: 'rejected',
+          reason: { proposal: proposal.reason },
+          decidedAt: NOW.toISOString(),
+        },
+      ],
+    });
+
+    const decided = await service
+      .decideProposal(
+        'user-1',
+        REVIEW_ID,
+        proposal.key,
+        'applied',
+        undefined,
+        NOW,
+      )
+      .catch((caught: unknown) => caught);
+    expect(decided).toMatchObject({ response: { code: 'PROPOSAL_DECIDED' } });
+    expect((decided as { getStatus: () => number }).getStatus()).toBe(400);
+  });
+
+  it('revisão com id malformado devolve 404 sem consultar o banco', async () => {
+    const error = await service
+      .decideProposal(
+        'user-1',
+        'nao-e-uuid',
+        proposal.key,
+        'applied',
+        undefined,
+        NOW,
+      )
+      .catch((caught: unknown) => caught);
+
+    expect((error as { getStatus: () => number }).getStatus()).toBe(404);
+    expect(reviewRepository.findOne).not.toHaveBeenCalled();
+  });
+
+  it('atualizar as propostas não apaga decisões anteriores', async () => {
+    const decided = {
+      proposalKey: 'old-key-0000',
+      sessionId: 'next-easy',
+      planId: 'plan-2',
+      weekStart: NEXT_WEEK_START_ISO,
+      changes: { plannedDistance: 5500 },
+      decision: 'rejected' as const,
+      reason: { proposal: 'Antiga', athlete: 'Não quis' },
+      decidedAt: NOW.toISOString(),
+    };
+    storedReview = reviewWithProposal({
+      inputHash: 'hash-antigo',
+      proposals: [
+        {
+          ...proposal,
+          key: 'old-key-0000',
+          changes: { plannedDistance: 5500 },
+          reason: 'Antiga',
+        },
+      ],
+      decisions: [decided],
+    });
+
+    await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    await flush();
+    await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+
+    expect(storedReview?.decisions).toEqual([decided]);
+    expect(storedReview?.proposals).toEqual([]);
+    expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(1);
+  });
+
+  it('revisão final mantém as propostas congeladas e aceita decisão', async () => {
+    storedReview = reviewWithProposal({
+      status: 'final',
+      finalizedAt: AFTER_WEEK,
+    });
+
+    const read = await service.getForWeek('user-1', WEEK_START_ISO, AFTER_WEEK);
+
+    expect(read.state).toBe('final');
+    expect(read.review?.proposals).toEqual([proposal]);
+    expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
+
+    const decided = await service.decideProposal(
+      'user-1',
+      REVIEW_ID,
+      proposal.key,
+      'applied',
+      undefined,
+      AFTER_WEEK,
+    );
+
+    expect(decided.state).toBe('final');
+    expect(decided.review?.proposals).toEqual([proposal]);
+    expect(decided.review?.decisions).toHaveLength(1);
   });
 });

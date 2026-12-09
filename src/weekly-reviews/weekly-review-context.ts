@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import type { Activity } from 'src/activities/entities/activity.entity';
 import { RUN_SPORTS } from 'src/activities/run-sports';
 import type { BestEffort, Trophy } from 'src/achievements/achievement-rules';
+import type { CoachProposal } from 'src/ai/ai.service';
 import type { Goal } from 'src/goals/entities/goal.entity';
 import type { AgePlanAdjustment } from 'src/health/age-policy';
 import type { HealthAlert } from 'src/health/health-alerts.service';
@@ -100,6 +101,7 @@ export interface WeeklyReviewContextInput {
   planAdjustment?: AgePlanAdjustment | null;
   healthAlerts?: HealthAlert[];
   achievements: WeeklyReviewAchievement[];
+  proposalTargets?: WeeklyReviewProposalTargets;
 }
 
 export interface WeeklyReviewHashWeek {
@@ -117,6 +119,52 @@ export interface WeeklyReviewHashInput {
   profile: AthleteProfile;
   achievements: WeeklyReviewAchievement[];
   nextWeeks?: WeeklyReviewHashWeek[];
+}
+
+export interface WeeklyReviewProposal {
+  key: string;
+  sessionId: string;
+  planId: string;
+  weekStart: string;
+  before: {
+    day: string;
+    type: string;
+    plannedDistance: number;
+    plannedPace: number;
+  };
+  changes: CoachProposal['changes'];
+  reason: string;
+}
+
+export interface WeeklyReviewDecision {
+  proposalKey: string;
+  sessionId: string;
+  planId: string;
+  weekStart: string;
+  changes: CoachProposal['changes'];
+  decision: 'applied' | 'rejected';
+  reason: {
+    proposal: string;
+    athlete?: string;
+  };
+  decidedAt: string;
+}
+
+export interface WeeklyReviewProposalTarget {
+  number: number;
+  sessionId: string;
+  planId: string;
+  weekStart: string;
+  day: string;
+  type: string;
+  plannedDistance: number;
+  plannedPace: number;
+}
+
+export interface WeeklyReviewProposalTargets {
+  targets: WeeklyReviewProposalTarget[];
+  byNumber: Map<number, string>;
+  bySessionId: Map<string, WeeklyReviewProposalTarget>;
 }
 
 export interface WeeklyReviewLateActivities {
@@ -418,6 +466,60 @@ function dateOnly(date: Date | string | null | undefined): string | null {
   return parsed.toISOString().slice(0, 10);
 }
 
+function sessionDateFor(weekStart: Date, dayOrder: number): Date {
+  const date = new Date(weekStart.getTime());
+  date.setDate(date.getDate() + dayOrder);
+  date.setHours(0, 0, 0, 0);
+  return date;
+}
+
+/**
+ * Numera as sessões futuras das semanas seguintes na ordem de `weekStart` e
+ * `dayOrder`. Descanso entra numerado para ativação; a sessão de treino é o
+ * alvo quando a proposta a transforma em descanso. Dia passado fica fora.
+ */
+export function buildWeeklyReviewProposalTargets(
+  nextWeeks: WeeklyReviewHashWeek[],
+  now: Date = new Date(),
+): WeeklyReviewProposalTargets {
+  const today = new Date(now.getTime());
+  today.setHours(0, 0, 0, 0);
+
+  const targets: WeeklyReviewProposalTarget[] = [];
+  const byNumber = new Map<number, string>();
+  const bySessionId = new Map<string, WeeklyReviewProposalTarget>();
+  const weeks = [...nextWeeks].sort(
+    (a, b) => new Date(a.weekStart).getTime() - new Date(b.weekStart).getTime(),
+  );
+
+  for (const week of weeks) {
+    const weekStart = new Date(week.weekStart);
+    const sessions = [...(week.sessions ?? [])].sort(
+      (a, b) => a.dayOrder - b.dayOrder,
+    );
+
+    for (const session of sessions) {
+      if (sessionDateFor(weekStart, session.dayOrder) < today) continue;
+
+      const target: WeeklyReviewProposalTarget = {
+        number: targets.length + 1,
+        sessionId: session.id,
+        planId: session.planId,
+        weekStart: week.weekStart,
+        day: session.day,
+        type: session.type,
+        plannedDistance: session.plannedDistance ?? 0,
+        plannedPace: session.plannedPace ?? 0,
+      };
+      targets.push(target);
+      byNumber.set(target.number, target.sessionId);
+      bySessionId.set(target.sessionId, target);
+    }
+  }
+
+  return { targets, byNumber, bySessionId };
+}
+
 /**
  * Contexto JSON enviado ao modelo. Só dados reais do banco; a conquista entra
  * pelo campo determinístico montado pelo servidor.
@@ -426,6 +528,12 @@ export function buildWeeklyReviewContext(
   input: WeeklyReviewContextInput,
 ): string {
   const linkedIds = linkedActivityIds(input.sessions);
+  const proposalWeeks = new Map<string, WeeklyReviewProposalTarget[]>();
+  for (const target of input.proposalTargets?.targets ?? []) {
+    const list = proposalWeeks.get(target.weekStart) ?? [];
+    list.push(target);
+    proposalWeeks.set(target.weekStart, list);
+  }
 
   return JSON.stringify({
     semana: {
@@ -509,6 +617,18 @@ export function buildWeeklyReviewContext(
       recomendacao: alert.recommendation,
     })),
     conquistas: input.achievements,
+    proximasSemanas: [...proposalWeeks.entries()].map(
+      ([weekStart, targets]) => ({
+        inicio: dateOnly(weekStart),
+        sessoes: targets.map((target) => ({
+          numero: target.number,
+          dia: target.day,
+          tipo: target.type,
+          kmPlanejados: toKm(target.plannedDistance),
+          pacePlanejado: formatPace(target.plannedPace),
+        })),
+      }),
+    ),
   });
 }
 
@@ -528,6 +648,30 @@ function canonicalize(value: unknown): unknown {
       }, {});
   }
   return value;
+}
+
+/**
+ * Chave curta e segura para URL de uma proposta: SHA-256 canônico de sessão,
+ * mudanças e instante da geração, em 12 caracteres hexadecimais. Muda quando
+ * a proposta é regerada, porque `generatedAt` entra no hash.
+ */
+export function buildWeeklyReviewProposalKey(
+  sessionId: string,
+  changes: CoachProposal['changes'],
+  generatedAt: Date,
+): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify(
+        canonicalize({
+          sessionId,
+          changes,
+          generatedAt: generatedAt.toISOString(),
+        }),
+      ),
+    )
+    .digest('hex')
+    .slice(0, 12);
 }
 
 function hashSession(session: TrainingSession) {

@@ -1,10 +1,22 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { And, In, LessThan, MoreThanOrEqual, Repository } from 'typeorm';
 import { Activity } from 'src/activities/entities/activity.entity';
 import { RUN_SPORTS } from 'src/activities/run-sports';
 import { AchievementsService } from 'src/achievements/achievements.service';
-import { AiService } from 'src/ai/ai.service';
+import {
+  AiService,
+  MAX_COACH_PROPOSALS,
+  type WeeklyReviewResult,
+} from 'src/ai/ai.service';
+import {
+  MALFORMED_PROPOSAL_MESSAGE,
+  ProposalValidationService,
+} from 'src/coach/proposal-validation.service';
 import { Goal } from 'src/goals/entities/goal.entity';
 import { planAgeAdjustment } from 'src/health/age-policy';
 import { HealthAlertsService } from 'src/health/health-alerts.service';
@@ -23,15 +35,20 @@ import {
   buildWeeklyReviewInputHash,
   buildWeeklyReviewLateActivities,
   buildWeeklyReviewMetrics,
+  buildWeeklyReviewProposalKey,
+  buildWeeklyReviewProposalTargets,
   resolveWeeklyReviewAchievements,
   resolveWeeklyReviewAnchor,
   resolveWeeklyReviewWindow,
   type WeeklyReviewAchievement,
   type WeeklyReviewAnchor,
   type WeeklyReviewContent,
+  type WeeklyReviewDecision,
   type WeeklyReviewHashWeek,
   type WeeklyReviewLateActivities,
   type WeeklyReviewMetrics,
+  type WeeklyReviewProposal,
+  type WeeklyReviewProposalTargets,
   type WeeklyReviewWindow,
 } from './weekly-review-context';
 
@@ -56,8 +73,8 @@ export interface WeeklyReviewView {
     finalizedAt: string | null;
     content: WeeklyReviewContent | null;
     metrics: WeeklyReviewMetrics;
-    proposals: unknown[];
-    decisions: unknown[];
+    proposals: WeeklyReviewProposal[];
+    decisions: WeeklyReviewDecision[];
     lateActivities: WeeklyReviewLateActivities | null;
   } | null;
 }
@@ -107,6 +124,7 @@ export class WeeklyReviewsService {
     private readonly achievementsService: AchievementsService,
     private readonly healthAlertsService: HealthAlertsService,
     private readonly redis: RedisService,
+    private readonly proposalValidationService: ProposalValidationService,
   ) {}
 
   async getForWeek(
@@ -243,6 +261,106 @@ export class WeeklyReviewsService {
     }
 
     return this.buildView(review, plan, window, anchor, activities, now);
+  }
+
+  async decideProposal(
+    userId: string,
+    reviewId: string,
+    proposalKey: string,
+    decision: 'applied' | 'rejected',
+    reason?: string,
+    now: Date = new Date(),
+  ): Promise<WeeklyReviewView> {
+    const review = isUuid(reviewId)
+      ? await this.reviewRepository.findOne({
+          where: { id: reviewId, userId },
+        })
+      : null;
+
+    if (!review) {
+      throw new NotFoundException({
+        code: 'REVIEW_NOT_FOUND',
+        message: 'Balanço semanal não encontrado.',
+      });
+    }
+
+    const decisions = review.decisions ?? [];
+
+    if (decisions.some((item) => item.proposalKey === proposalKey)) {
+      throw new BadRequestException({
+        code: 'PROPOSAL_DECIDED',
+        message: 'Esta proposta já foi decidida. Atualize o balanço.',
+      });
+    }
+
+    const proposal = (review.proposals ?? []).find(
+      (item) => item.key === proposalKey,
+    );
+
+    if (!proposal) {
+      throw new BadRequestException({
+        code: 'PROPOSAL_NOT_FOUND',
+        message:
+          'Esta proposta não está mais disponível. Atualize o balanço e tente de novo.',
+      });
+    }
+
+    const athleteReason = reason?.trim();
+    const entry: WeeklyReviewDecision = {
+      proposalKey: proposal.key,
+      sessionId: proposal.sessionId,
+      planId: proposal.planId,
+      weekStart: proposal.weekStart,
+      changes: proposal.changes,
+      decision,
+      reason: {
+        proposal: proposal.reason,
+        ...(athleteReason ? { athlete: athleteReason } : {}),
+      },
+      decidedAt: now.toISOString(),
+    };
+
+    review.decisions = [...decisions, entry];
+    await this.reviewRepository.save(review);
+
+    return this.buildViewForReview(review, userId, now);
+  }
+
+  private async buildViewForReview(
+    review: WeeklyReview,
+    userId: string,
+    now: Date,
+  ): Promise<WeeklyReviewView> {
+    const window = resolveWeeklyReviewWindow(review.weekStart);
+    const plan = window
+      ? await this.planRepository.findOne({
+          where: { id: review.planId, userId },
+          relations: ['sessions'],
+          order: { sessions: { dayOrder: 'ASC' } },
+        })
+      : null;
+
+    if (!window || !plan) {
+      throw new NotFoundException({
+        code: 'REVIEW_NOT_FOUND',
+        message: 'Balanço semanal não encontrado.',
+      });
+    }
+
+    const activities = await this.activitiesFor(
+      userId,
+      window.weekStart,
+      window.weekEnd,
+    );
+
+    return this.buildView(
+      review,
+      plan,
+      window,
+      resolveWeeklyReviewAnchor(plan.sessions),
+      activities,
+      now,
+    );
   }
 
   private resolveWindow(rawWeekStart: string | undefined): WeeklyReviewWindow {
@@ -596,6 +714,10 @@ export class WeeklyReviewsService {
       const achievements = inputData.achievements;
       const age = inputData.profile.age ?? null;
       const planAdjustment = planAgeAdjustment(age ?? undefined);
+      const proposalTargets = buildWeeklyReviewProposalTargets(
+        inputData.nextWeeks,
+        now,
+      );
 
       const context = buildWeeklyReviewContext({
         weekStart: window.weekStart,
@@ -611,14 +733,15 @@ export class WeeklyReviewsService {
         planAdjustment,
         healthAlerts,
         achievements,
+        proposalTargets,
       });
 
-      const content = await this.aiService.generateWeeklyReview(context);
+      const result = await this.aiService.generateWeeklyReview(context);
 
       const target = await this.findReview(plan.id, userId);
       if (!target || target.status === 'final') return;
 
-      if (!content) {
+      if (!result) {
         target.status = 'failed';
         await this.reviewRepository.save(target);
         return;
@@ -629,7 +752,13 @@ export class WeeklyReviewsService {
         : activities;
 
       target.status = finalize ? 'final' : 'partial';
-      target.content = { ...content, achievements };
+      target.content = { ...result.content, achievements };
+      target.proposals = await this.buildProposals(
+        userId,
+        result,
+        proposalTargets,
+        now,
+      );
       target.generatedAt = now;
       target.inputHash = this.currentInputHash(
         plan,
@@ -655,6 +784,58 @@ export class WeeklyReviewsService {
     }
   }
 
+  private async buildProposals(
+    userId: string,
+    result: WeeklyReviewResult,
+    targets: WeeklyReviewProposalTargets,
+    generatedAt: Date,
+  ): Promise<WeeklyReviewProposal[]> {
+    if (result.malformedProposals) {
+      console.warn(
+        'Proposta malformada no balanço semanal:',
+        MALFORMED_PROPOSAL_MESSAGE,
+      );
+    }
+
+    const { proposals, rejections } =
+      await this.proposalValidationService.validateProposals(
+        userId,
+        result.proposals,
+        targets.byNumber,
+      );
+
+    for (const rejection of rejections) {
+      console.warn(
+        `Proposta recusada no balanço semanal: ${rejection.code} — ${rejection.message}`,
+      );
+    }
+
+    const persisted: WeeklyReviewProposal[] = [];
+
+    for (const proposal of proposals) {
+      if (persisted.length >= MAX_COACH_PROPOSALS) break;
+
+      const target = targets.bySessionId.get(proposal.sessionId);
+      if (!target) continue;
+
+      persisted.push({
+        key: buildWeeklyReviewProposalKey(
+          proposal.sessionId,
+          proposal.changes,
+          generatedAt,
+        ),
+        sessionId: proposal.sessionId,
+        planId: proposal.planId,
+        weekStart: target.weekStart,
+        before: proposal.before,
+        changes: proposal.changes,
+        reason: proposal.reason,
+      });
+    }
+
+    return persisted;
+  }
+
   private async tryStartGeneration(planId: string): Promise<boolean> {
     try {
       return await this.redis.setNx(
@@ -666,4 +847,10 @@ export class WeeklyReviewsService {
       return true;
     }
   }
+}
+
+function isUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+    value,
+  );
 }

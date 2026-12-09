@@ -40,6 +40,9 @@ const MAX_DISTANCE_CHANGE = 0.25;
 const MAX_PACE_CHANGE = 0.1;
 const MAX_NOTES_LENGTH = 300;
 
+export const MALFORMED_PROPOSAL_MESSAGE =
+  'Não entendi a mudança proposta (bloco inválido). Tente pedir de novo, ex.: "reduz o treino de Qua para 8 km". Nada foi alterado.';
+
 @Injectable()
 export class ProposalValidationService {
   constructor(

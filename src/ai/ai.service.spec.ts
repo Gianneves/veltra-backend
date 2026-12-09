@@ -297,11 +297,42 @@ describe('AiService', () => {
     const review = await service.generateWeeklyReview('contexto');
 
     expect(review).toEqual({
-      overview: 'Semana bem conduzida.',
-      wentWell: ['Longão cumprido'],
-      toImprove: ['Cuidar do descanso'],
-      goalLink: 'A base construída sustenta a meta.',
+      content: {
+        overview: 'Semana bem conduzida.',
+        wentWell: ['Longão cumprido'],
+        toImprove: ['Cuidar do descanso'],
+        goalLink: 'A base construída sustenta a meta.',
+      },
+      proposals: [],
+      malformedProposals: false,
     });
+  });
+
+  it('lê até cinco propostas válidas e separa as malformadas do texto', async () => {
+    const proposals = Array.from({ length: 6 }, (_, index) => ({
+      session: index + 1,
+      changes: { plannedDistance: 5000 + index * 500 },
+      reason: `Ajuste ${index + 1}`,
+    }));
+    provider.complete.mockResolvedValueOnce(
+      result(
+        JSON.stringify({
+          ...JSON.parse(WEEKLY_REVIEW_JSON),
+          proposals: [...proposals, { changes: { notes: 'sem sessão' } }],
+        }),
+      ),
+    );
+
+    const review = await service.generateWeeklyReview('contexto');
+
+    expect(review?.content.overview).toBe('Semana bem conduzida.');
+    expect(review?.proposals).toHaveLength(5);
+    expect(review?.proposals[0]).toMatchObject({
+      session: 1,
+      changes: { plannedDistance: 5000 },
+      reason: 'Ajuste 1',
+    });
+    expect(review?.malformedProposals).toBe(true);
   });
 
   it('escala para o premium quando o texto do cheap não passa no parser', async () => {

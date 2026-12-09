@@ -91,6 +91,38 @@ describe('ProposalValidationService', () => {
     });
   });
 
+  it('aceita mudança de dia/notas em descanso como o chat', async () => {
+    sessionRepository.findOne.mockResolvedValue(
+      buildSession({
+        id: 'rest-1',
+        day: 'Qua',
+        dayOrder: 2,
+        type: 'rest',
+        plannedDistance: 0,
+        plannedPace: 0,
+      }),
+    );
+
+    const result = await service.validateProposals(
+      'user-1',
+      [
+        {
+          session: 1,
+          changes: { day: 'Qui', notes: 'descanso movido' },
+          reason: 'Ajustar a semana',
+        },
+      ],
+      new Map([[1, 'rest-1']]),
+    );
+
+    expect(result.rejections).toEqual([]);
+    expect(result.proposals).toHaveLength(1);
+    expect(result.proposals[0].changes).toEqual({
+      day: 'Qui',
+      notes: 'descanso movido',
+    });
+  });
+
   it('devolve cada código de rejeição com a mensagem do chat', async () => {
     const future = () =>
       buildSession({ id: 'session-1', day: 'Qua', dayOrder: 2 });

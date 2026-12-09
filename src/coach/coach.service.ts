@@ -17,6 +17,7 @@ import { TrainingSession } from 'src/training-plans/entities/training-session.en
 import { CoachConversation } from './entities/coach-conversation.entity';
 import { CoachMessage } from './entities/coach-message.entity';
 import {
+  MALFORMED_PROPOSAL_MESSAGE,
   ProposalValidationService,
   type ProposalRejection,
   type ValidatedProposal,
@@ -282,8 +283,7 @@ export class CoachService {
       rejections.push({
         session: null,
         code: 'MALFORMED',
-        message:
-          'Não entendi a mudança proposta (bloco inválido). Tente pedir de novo, ex.: "reduz o treino de Qua para 8 km". Nada foi alterado.',
+        message: MALFORMED_PROPOSAL_MESSAGE,
       });
     }
 

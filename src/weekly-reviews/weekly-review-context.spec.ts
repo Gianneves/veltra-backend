@@ -5,8 +5,10 @@ import type { AthleteProfile } from 'src/training-plans/athlete-profile.service'
 import type { TrainingPlan } from 'src/training-plans/entities/training-plan.entity';
 import type { TrainingSession } from 'src/training-plans/entities/training-session.entity';
 import {
+  buildWeeklyReviewContext,
   buildWeeklyReviewInputHash,
   buildWeeklyReviewMetrics,
+  buildWeeklyReviewProposalTargets,
   resolveWeeklyReviewAchievements,
   resolveWeeklyReviewAnchor,
   resolveWeeklyReviewWindow,
@@ -481,6 +483,120 @@ describe('weekly-review-context', () => {
         ],
       }),
     ).not.toBe(baseHash);
+  });
+
+  it('numera só as sessões futuras das três semanas seguintes, com descanso para ativação e treino para desativação', () => {
+    const now = new Date(2026, 11, 9, 12, 0, 0); // quarta-feira, 09/12/2026
+    const nextWeeks = [
+      {
+        weekStart: new Date(2026, 11, 7).toISOString(),
+        sessions: [
+          session({ id: 'mon-past', day: 'Seg', dayOrder: 0 }),
+          session({ id: 'tue-past', day: 'Ter', dayOrder: 1 }),
+          session({ id: 'wed', day: 'Qua', dayOrder: 2 }),
+          session({
+            id: 'fri-rest',
+            day: 'Sex',
+            dayOrder: 4,
+            type: 'rest',
+            plannedDistance: 0,
+            plannedPace: 0,
+          }),
+        ],
+      },
+      {
+        weekStart: new Date(2026, 11, 14).toISOString(),
+        sessions: [
+          session({
+            id: 'next-tue-rest',
+            day: 'Ter',
+            dayOrder: 1,
+            type: 'rest',
+            plannedDistance: 0,
+            plannedPace: 0,
+          }),
+          session({
+            id: 'next-qua-long',
+            day: 'Qua',
+            dayOrder: 2,
+            type: 'long_run',
+            plannedDistance: 18000,
+            plannedPace: 360,
+          }),
+        ],
+      },
+    ];
+
+    const targets = buildWeeklyReviewProposalTargets(nextWeeks, now);
+
+    expect(targets.targets.map((target) => target.sessionId)).toEqual([
+      'wed',
+      'fri-rest',
+      'next-tue-rest',
+      'next-qua-long',
+    ]);
+    expect(targets.byNumber.get(1)).toBe('wed');
+    expect(targets.bySessionId.get('fri-rest')?.weekStart).toBe(
+      nextWeeks[0].weekStart,
+    );
+    expect(targets.bySessionId.has('mon-past')).toBe(false);
+    expect(targets.bySessionId.has('tue-past')).toBe(false);
+
+    const context = JSON.parse(
+      buildWeeklyReviewContext({
+        weekStart: WEEK_START,
+        weekEnd: WEEK_END,
+        now,
+        plan,
+        sessions: [],
+        activities: [],
+        metrics: metrics([], []),
+        profile,
+        achievements: [],
+        proposalTargets: targets,
+      }),
+    ) as { proximasSemanas: unknown };
+
+    expect(context.proximasSemanas).toEqual([
+      {
+        inicio: '2026-12-07',
+        sessoes: [
+          {
+            numero: 1,
+            dia: 'Qua',
+            tipo: 'easy',
+            kmPlanejados: 5,
+            pacePlanejado: '6:20',
+          },
+          {
+            numero: 2,
+            dia: 'Sex',
+            tipo: 'rest',
+            kmPlanejados: 0,
+            pacePlanejado: null,
+          },
+        ],
+      },
+      {
+        inicio: '2026-12-14',
+        sessoes: [
+          {
+            numero: 3,
+            dia: 'Ter',
+            tipo: 'rest',
+            kmPlanejados: 0,
+            pacePlanejado: null,
+          },
+          {
+            numero: 4,
+            dia: 'Qua',
+            tipo: 'long_run',
+            kmPlanejados: 18,
+            pacePlanejado: '6:00',
+          },
+        ],
+      },
+    ]);
   });
 
   it('resolve a âncora com precedência da prova e a janela de segunda-feira', () => {

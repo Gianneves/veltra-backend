@@ -11,7 +11,11 @@ import {
 } from 'typeorm';
 import { TrainingPlan } from 'src/training-plans/entities/training-plan.entity';
 import { v7 as uuidv7 } from 'uuid';
-import type { WeeklyReviewContent } from '../weekly-review-context';
+import type {
+  WeeklyReviewContent,
+  WeeklyReviewDecision,
+  WeeklyReviewProposal,
+} from '../weekly-review-context';
 
 export type WeeklyReviewStatus = 'pending' | 'partial' | 'final' | 'failed';
 
@@ -38,10 +42,10 @@ export class WeeklyReview {
   content?: WeeklyReviewContent | null;
 
   @Column({ type: 'jsonb', nullable: true })
-  proposals?: unknown[] | null;
+  proposals?: WeeklyReviewProposal[] | null;
 
   @Column({ type: 'jsonb', nullable: true })
-  decisions?: unknown[] | null;
+  decisions?: WeeklyReviewDecision[] | null;
 
   @Column({ type: 'jsonb', nullable: true })
   includedActivityIds?: string[] | null;
