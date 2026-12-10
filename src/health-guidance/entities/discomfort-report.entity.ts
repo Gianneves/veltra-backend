@@ -13,6 +13,7 @@ import { CoachConversation } from 'src/coach/entities/coach-conversation.entity'
 import { CoachMessage } from 'src/coach/entities/coach-message.entity';
 import { TrainingSession } from 'src/training-plans/entities/training-session.entity';
 import { v7 as uuidv7 } from 'uuid';
+import type { HealthRisk } from '../health-risk';
 
 export type DiscomfortReportStatus =
   | 'guidance'
@@ -37,7 +38,7 @@ export class DiscomfortReport {
   status!: DiscomfortReportStatus;
 
   @Column({ type: 'varchar', nullable: true })
-  risk?: string | null;
+  risk?: HealthRisk | null;
 
   @Column('uuid', { nullable: true })
   returnSessionId?: string | null;
