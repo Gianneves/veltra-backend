@@ -14,6 +14,7 @@ import { User } from 'src/users/entities/user.entity';
 import { AiModule } from 'src/ai/ai.module';
 import { AuthModule } from 'src/auth/auth.module';
 import { HealthModule } from 'src/health/health.module';
+import { HealthGuidanceModule } from 'src/health-guidance/health-guidance.module';
 
 @Module({
   imports: [
@@ -29,6 +30,7 @@ import { HealthModule } from 'src/health/health.module';
     AiModule,
     AuthModule,
     HealthModule,
+    HealthGuidanceModule,
   ],
   controllers: [CoachController],
   providers: [CoachService, ProposalValidationService, AthleteProfileService],

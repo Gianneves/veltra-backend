@@ -17,6 +17,7 @@ import { AnalyticsModule } from './analytics/analytics.module';
 import { AchievementsModule } from './achievements/achievements.module';
 import { StravaWebhookModule } from './strava-webhook/strava-webhook.module';
 import { HealthModule } from './health/health.module';
+import { HealthGuidanceModule } from './health-guidance/health-guidance.module';
 import { WeeklyReviewsModule } from './weekly-reviews/weekly-reviews.module';
 
 @Module({
@@ -52,6 +53,7 @@ import { WeeklyReviewsModule } from './weekly-reviews/weekly-reviews.module';
     GoalsModule,
     TrainingPlansModule,
     CoachModule,
+    HealthGuidanceModule,
     AnalyticsModule,
     AchievementsModule,
     StravaWebhookModule,
