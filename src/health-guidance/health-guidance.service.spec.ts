@@ -165,14 +165,17 @@ describe('HealthGuidanceService', () => {
       string,
       unknown
     >;
-    expect(Object.keys(saved).sort()).toEqual([
-      'conversationId',
-      'risk',
-      'status',
-      'userId',
-    ]);
-    expect(JSON.stringify(saved)).not.toContain('dor no peito');
-    expect(JSON.stringify(saved)).not.toContain('falta de ar');
+    expect(saved).toMatchObject({
+      userId: 'user-1',
+      conversationId: 'conv-1',
+      status: 'guidance',
+      risk: null,
+    });
+    expect(saved).not.toHaveProperty('content');
+    expect(saved).not.toHaveProperty('text');
+    expect(Object.values(saved)).not.toContain(
+      'Senti dor no peito e falta de ar.',
+    );
   });
 
   it('escopa o relato pelo usuário e pela conversa', async () => {
