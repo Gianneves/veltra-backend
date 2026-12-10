@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { ForbiddenException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Not, Repository } from 'typeorm';
 import { AiService } from 'src/ai/ai.service';
@@ -62,13 +62,20 @@ export class HealthGuidanceService {
     history: HealthRiskHistoryMessage[],
     session?: HealthRiskSessionReference | null,
   ): Promise<DiscomfortReport> {
+    if (report.userId !== userId) {
+      throw new ForbiddenException('Relato não pertence ao usuário.');
+    }
+
     const context = buildHealthRiskContext({ message, history, session });
     const assessed = await this.aiService.assessHealthRisk(context);
     const risk = maxRisk(report.risk ?? null, assessed ?? 'professional');
 
-    report.userId = userId;
     report.risk = risk;
-    if (risk !== 'self_care') report.status = 'closed';
+    // Fechar em T02 vale só para o relato em `guidance`; os estados da sessão
+    // de retorno e do acompanhamento são tratados nas T04–T05.
+    if (risk !== 'self_care' && report.status === 'guidance') {
+      report.status = 'closed';
+    }
 
     return this.reportRepository.save(report);
   }

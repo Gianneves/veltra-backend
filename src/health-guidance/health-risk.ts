@@ -12,10 +12,9 @@ export function isHealthRisk(value: unknown): value is HealthRisk {
   );
 }
 
-export function riskSeverity(risk: HealthRisk): number {
+function riskSeverity(risk: HealthRisk): number {
   return HEALTH_RISK_ORDER.indexOf(risk);
 }
-
 /**
  * Guarda o maior risco já observado no relato: uma mensagem nunca reduz a
  * gravidade classificada antes.

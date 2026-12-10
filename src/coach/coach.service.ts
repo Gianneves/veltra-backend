@@ -246,9 +246,7 @@ export class CoachService {
       : null;
     const allowProposals =
       this.healthGuidanceService.allowsPlanProposals(report);
-    const safety = report
-      ? safetyInstructions(report.risk ?? 'professional')
-      : null;
+    const safety = report?.risk ? safetyInstructions(report.risk) : null;
 
     const result = await this.aiService.generateCoachReplyStream(
       [COACH_SYSTEM_PROMPT, safety, context].filter(Boolean).join('\n\n'),

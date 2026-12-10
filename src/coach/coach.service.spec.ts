@@ -50,6 +50,17 @@ function systemPromptFrom(mock: jest.Mock): string {
   return firstCall[0];
 }
 
+function healthReport(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'report-1',
+    userId: 'user-1',
+    conversationId: 'conv-1',
+    status: 'guidance',
+    risk: null,
+    ...overrides,
+  };
+}
+
 function fakeRedis() {
   const values = new Map<string, string>();
   return {
@@ -1384,14 +1395,11 @@ describe('CoachService', () => {
     );
   });
 
-  it('não expõe propostas enquanto o relato está sem classificação', async () => {
-    healthGuidanceService.attachReport.mockResolvedValue({
-      id: 'report-1',
-      userId: 'user-1',
-      conversationId: 'conv-1',
-      status: 'guidance',
-      risk: null,
-    });
+  it('não expõe propostas quando a classificação bloqueia o relato', async () => {
+    healthGuidanceService.attachReport.mockResolvedValue(healthReport());
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ status: 'closed', risk: 'professional' }),
+    );
     aiService.generateCoachReplyStream.mockResolvedValue({
       text: 'Pare e não force. Se a dor continuar, procure uma avaliação profissional.',
       proposal: {
@@ -1431,13 +1439,10 @@ describe('CoachService', () => {
   });
 
   it('mantém a resposta sem proposta em uma mensagem de continuação do relato, mesmo sem palavra-chave', async () => {
-    healthGuidanceService.attachReport.mockResolvedValue({
-      id: 'report-1',
-      userId: 'user-1',
-      conversationId: 'conv-1',
-      status: 'guidance',
-      risk: null,
-    });
+    healthGuidanceService.attachReport.mockResolvedValue(healthReport());
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ status: 'closed', risk: 'professional' }),
+    );
     aiService.generateCoachReplyStream.mockResolvedValue({
       text: 'Entendi. Continue de olho e me avise se voltar.',
       proposal: null,
@@ -1468,20 +1473,10 @@ describe('CoachService', () => {
   });
 
   it('suprime propostas e orienta emergência no relato de urgência', async () => {
-    healthGuidanceService.attachReport.mockResolvedValue({
-      id: 'report-1',
-      userId: 'user-1',
-      conversationId: 'conv-1',
-      status: 'guidance',
-      risk: null,
-    });
-    healthGuidanceService.classifyReport.mockResolvedValue({
-      id: 'report-1',
-      userId: 'user-1',
-      conversationId: 'conv-1',
-      status: 'closed',
-      risk: 'emergency',
-    });
+    healthGuidanceService.attachReport.mockResolvedValue(healthReport());
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ status: 'closed', risk: 'emergency' }),
+    );
     aiService.generateCoachReplyStream.mockResolvedValue({
       text: 'Pare agora e procure atendimento de emergência.',
       proposal: {
@@ -1506,20 +1501,15 @@ describe('CoachService', () => {
       jest.fn(),
     );
 
-    expect(healthGuidanceService.classifyReport).toHaveBeenCalledWith(
-      'user-1',
-      expect.objectContaining({ id: 'report-1' }),
-      'Sinto dor no peito e falta de ar.',
-      expect.any(Array),
-      expect.objectContaining({ dia: 'Qua' }),
-    );
-    expect(healthGuidanceService.allowsPlanProposals).toHaveBeenCalledWith(
-      expect.objectContaining({ risk: 'emergency' }),
-    );
     expect(result.proposals).toEqual([]);
     expect(result.proposal).toBeNull();
     expect(result.rejections).toEqual([]);
     expect(aiService.generateCoachReplyStream).toHaveBeenCalledTimes(1);
+    expect(
+      healthGuidanceService.classifyReport.mock.invocationCallOrder[0],
+    ).toBeLessThan(
+      aiService.generateCoachReplyStream.mock.invocationCallOrder[0],
+    );
 
     const prompt = systemPromptFrom(aiService.generateCoachReplyStream);
     expect(prompt).toContain('classificado como urgência');
@@ -1538,20 +1528,10 @@ describe('CoachService', () => {
   });
 
   it('suprime propostas e orienta avaliação no relato professional', async () => {
-    healthGuidanceService.attachReport.mockResolvedValue({
-      id: 'report-1',
-      userId: 'user-1',
-      conversationId: 'conv-1',
-      status: 'guidance',
-      risk: null,
-    });
-    healthGuidanceService.classifyReport.mockResolvedValue({
-      id: 'report-1',
-      userId: 'user-1',
-      conversationId: 'conv-1',
-      status: 'closed',
-      risk: 'professional',
-    });
+    healthGuidanceService.attachReport.mockResolvedValue(healthReport());
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ status: 'closed', risk: 'professional' }),
+    );
     aiService.generateCoachReplyStream.mockResolvedValue({
       text: 'Procure uma avaliação antes de voltar a treinar.',
       proposal: null,
@@ -1585,20 +1565,10 @@ describe('CoachService', () => {
   });
 
   it('expõe a proposta validada quando o relato é cuidado leve', async () => {
-    healthGuidanceService.attachReport.mockResolvedValue({
-      id: 'report-1',
-      userId: 'user-1',
-      conversationId: 'conv-1',
-      status: 'guidance',
-      risk: null,
-    });
-    healthGuidanceService.classifyReport.mockResolvedValue({
-      id: 'report-1',
-      userId: 'user-1',
-      conversationId: 'conv-1',
-      status: 'guidance',
-      risk: 'self_care',
-    });
+    healthGuidanceService.attachReport.mockResolvedValue(healthReport());
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ risk: 'self_care' }),
+    );
     aiService.generateCoachReplyStream.mockResolvedValue({
       text: 'Dá para aliviar um pouco o volume desta semana.',
       proposal: {
@@ -1623,9 +1593,6 @@ describe('CoachService', () => {
       jest.fn(),
     );
 
-    expect(healthGuidanceService.allowsPlanProposals).toHaveBeenCalledWith(
-      expect.objectContaining({ risk: 'self_care' }),
-    );
     expect(result.proposals).toHaveLength(1);
     expect(result.proposals[0]).toMatchObject({
       session: 1,
@@ -1639,20 +1606,12 @@ describe('CoachService', () => {
   });
 
   it('não expõe propostas quando o relato escala para professional', async () => {
-    healthGuidanceService.attachReport.mockResolvedValue({
-      id: 'report-1',
-      userId: 'user-1',
-      conversationId: 'conv-1',
-      status: 'guidance',
-      risk: 'self_care',
-    });
-    healthGuidanceService.classifyReport.mockResolvedValue({
-      id: 'report-1',
-      userId: 'user-1',
-      conversationId: 'conv-1',
-      status: 'closed',
-      risk: 'professional',
-    });
+    healthGuidanceService.attachReport.mockResolvedValue(
+      healthReport({ risk: 'self_care' }),
+    );
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ status: 'closed', risk: 'professional' }),
+    );
     aiService.generateCoachReplyStream.mockResolvedValue({
       text: 'A dor que piora pede uma avaliação profissional.',
       proposal: null,

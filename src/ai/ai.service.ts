@@ -7,7 +7,7 @@ import {
   type AiProviderRequest,
 } from './ai-provider';
 import { OpenAiProvider } from './openai-provider';
-import { isHealthRisk, type HealthRisk } from 'src/health-guidance/health-risk';
+import type { HealthRisk } from 'src/health-guidance/health-risk';
 import {
   MAX_TOKENS_BY_TASK,
   hasHealthSignal,
@@ -519,16 +519,27 @@ Regras: escolha apenas ids presentes em "candidatos"; prefira o candidato com ma
   }
 
   private parseHealthRisk(text: string): HealthRisk | null {
+    const parsed = this.parseJsonObject(text) as { risk?: unknown } | null;
+    const risk = parsed?.risk;
+
+    if (
+      risk === 'self_care' ||
+      risk === 'professional' ||
+      risk === 'emergency'
+    ) {
+      return risk;
+    }
+
+    return null;
+  }
+
+  private parseJsonObject(text: string): unknown {
     const start = text.indexOf('{');
     const end = text.lastIndexOf('}');
     if (start < 0 || end <= start) return null;
 
     try {
-      const parsed = JSON.parse(text.slice(start, end + 1)) as {
-        risk?: unknown;
-      };
-
-      return isHealthRisk(parsed.risk) ? parsed.risk : null;
+      return JSON.parse(text.slice(start, end + 1)) as unknown;
     } catch {
       return null;
     }
@@ -537,25 +548,17 @@ Regras: escolha apenas ids presentes em "candidatos"; prefira o candidato com ma
   private parseActivityMatch(
     text: string,
   ): { sessionId: string; reason?: string } | null {
-    const start = text.indexOf('{');
-    const end = text.lastIndexOf('}');
-    if (start < 0 || end <= start) return null;
+    const parsed = this.parseJsonObject(text) as {
+      sessionId?: unknown;
+      reason?: unknown;
+    } | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (typeof parsed.sessionId !== 'string') return null;
 
-    try {
-      const parsed = JSON.parse(text.slice(start, end + 1)) as {
-        sessionId?: unknown;
-        reason?: unknown;
-      };
-
-      if (typeof parsed.sessionId !== 'string') return null;
-
-      return {
-        sessionId: parsed.sessionId,
-        reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
-      };
-    } catch {
-      return null;
-    }
+    return {
+      sessionId: parsed.sessionId,
+      reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
+    };
   }
 
   private async invokeRouted(
