@@ -8,6 +8,8 @@ import { Goal } from 'src/goals/entities/goal.entity';
 import { planAgeAdjustment } from 'src/health/age-policy';
 import { HealthAlertsService } from 'src/health/health-alerts.service';
 import { HealthGuidanceService } from 'src/health-guidance/health-guidance.service';
+import { safetyInstructions } from 'src/health-guidance/health-guidance-prompt';
+import type { HealthRiskSessionReference } from 'src/health-guidance/health-risk-context';
 import { assessAdherence, type AdherenceVerdict } from 'src/insights/adherence';
 import {
   AthleteProfileService,
@@ -227,12 +229,29 @@ export class CoachService {
       conv.id,
       content,
     );
-    const suppressProposals =
-      activeReport !== null && activeReport.risk === null;
 
-    const { context, proposalSessions } = await this.buildContext(userId);
+    const { context, proposalSessions, referenceSession } =
+      await this.buildContext(userId);
+
+    // A classificação rodada antes da resposta define a faixa de risco que
+    // entra no prompt e libera ou suprime as propostas de plano.
+    const report = activeReport
+      ? await this.healthGuidanceService.classifyReport(
+          userId,
+          activeReport,
+          content,
+          history,
+          referenceSession,
+        )
+      : null;
+    const allowProposals =
+      this.healthGuidanceService.allowsPlanProposals(report);
+    const safety = report
+      ? safetyInstructions(report.risk ?? 'professional')
+      : null;
+
     const result = await this.aiService.generateCoachReplyStream(
-      `${COACH_SYSTEM_PROMPT}\n\n${context}`,
+      [COACH_SYSTEM_PROMPT, safety, context].filter(Boolean).join('\n\n'),
       history,
       content,
       onToken,
@@ -250,9 +269,9 @@ export class CoachService {
     let proposals: ValidatedProposal[] = [];
     let rejections: ProposalRejection[] = [];
 
-    // Enquanto o relato ativo não tem classificação de risco, nenhuma
-    // proposta chega à tela nem é persistida; o texto da orientação continua.
-    if (!suppressProposals) {
+    // Fora de `self_care`, nenhuma proposta chega à tela nem é persistida; o
+    // texto da orientação continua.
+    if (allowProposals) {
       const validated = await this.proposalValidationService.validateProposals(
         userId,
         rawProposals,
@@ -310,6 +329,7 @@ export class CoachService {
     }
 
     if (
+      allowProposals &&
       proposals.length === 0 &&
       rejections.length === 0 &&
       (/aplicar/i.test(text) ||
@@ -333,7 +353,7 @@ export class CoachService {
       if (!episode) await this.aiProviderStateService.clearNotice(userId);
     }
 
-    if (rawProposals.length > 0 && !suppressProposals) {
+    if (rawProposals.length > 0 && allowProposals) {
       console.warn(
         'Propostas do coach validadas:',
         JSON.stringify({
@@ -379,6 +399,7 @@ export class CoachService {
   private async buildContext(userId: string): Promise<{
     context: string;
     proposalSessions: Map<number, string>;
+    referenceSession: HealthRiskSessionReference | null;
   }> {
     const lines: string[] = [];
     const proposalSessions = new Map<number, string>();
@@ -593,7 +614,43 @@ export class CoachService {
       }
     }
 
-    return { context: lines.join('\n'), proposalSessions };
+    return {
+      context: lines.join('\n'),
+      proposalSessions,
+      referenceSession: this.findReferenceSession(plans, today),
+    };
+  }
+
+  /**
+   * Próxima sessão de treino (não descanso) a partir de hoje: vai como
+   * `treinoDeReferencia` na classificação do relato.
+   */
+  private findReferenceSession(
+    plans: TrainingPlan[],
+    today: Date,
+  ): HealthRiskSessionReference | null {
+    for (const plan of plans) {
+      const sessions = [...(plan.sessions ?? [])].sort(
+        (a, b) => a.dayOrder - b.dayOrder,
+      );
+
+      for (const session of sessions) {
+        if (session.type === 'rest' || session.completed) continue;
+
+        const sessionDate = this.sessionDate(plan.weekStart, session.dayOrder);
+        if (sessionDate < today) continue;
+
+        return {
+          dia: session.day,
+          data: sessionDate.toLocaleDateString('pt-BR'),
+          tipo: session.type,
+          distanciaKm: Number((session.plannedDistance / 1000).toFixed(1)),
+          pace: this.formatPace(session.plannedPace),
+        };
+      }
+    }
+
+    return null;
   }
 
   private describeSession(

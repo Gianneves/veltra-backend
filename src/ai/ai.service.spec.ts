@@ -47,6 +47,8 @@ const PLAN_REVIEW_JSON = JSON.stringify({
 
 const MATCH_JSON = JSON.stringify({ sessionId: 'session-1', reason: 'ok' });
 
+const HEALTH_RISK_JSON = JSON.stringify({ risk: 'self_care' });
+
 const WEEKLY_REVIEW_JSON = JSON.stringify({
   overview: 'Semana bem conduzida.',
   wentWell: ['Longão cumprido'],
@@ -81,6 +83,8 @@ function textForTask(task: AiTask): string {
       return WEEKLY_REVIEW_JSON;
     case 'activity_match':
       return MATCH_JSON;
+    case 'health_guidance':
+      return HEALTH_RISK_JSON;
     case 'coach_reply':
       return 'Resposta do coach';
     default:
@@ -240,6 +244,17 @@ describe('AiService', () => {
       lastContent: 'contexto do pareamento',
     });
 
+    await service.assessHealthRisk('contexto do relato');
+    expectRequest(lastComplete(), {
+      task: 'health_guidance',
+      temperature: 0,
+      maxTokens: 300,
+      timeoutMs: 20000,
+      systemStartsWith:
+        'Você é o Veltra Coach, treinador de corrida experiente. Classifique o relato',
+      lastContent: 'contexto do relato',
+    });
+
     const systemPrompt = 'Prompt do coach';
     const history = [
       { role: 'user' as const, content: 'oi' },
@@ -289,6 +304,30 @@ describe('AiService', () => {
     provider.complete.mockResolvedValue(result('não é json'));
 
     await expect(service.generateWeeklyReview('contexto')).resolves.toBeNull();
+  });
+
+  it('devolve null quando a classificação não traz um risco conhecido', async () => {
+    provider.decide.mockReturnValue({
+      tier: 'premium',
+      model: 'gpt-4o',
+      reason: 'test',
+    });
+
+    provider.complete.mockResolvedValueOnce(
+      result('{"risk":"talvez"}', 'premium'),
+    );
+    await expect(service.assessHealthRisk('contexto')).resolves.toBeNull();
+
+    provider.complete.mockResolvedValueOnce(result('não é json', 'premium'));
+    await expect(service.assessHealthRisk('contexto')).resolves.toBeNull();
+
+    expect(provider.complete).toHaveBeenCalledTimes(2);
+  });
+
+  it('devolve null quando a classificação falha no fornecedor', async () => {
+    provider.complete.mockRejectedValue(new Error('timeout'));
+
+    await expect(service.assessHealthRisk('contexto')).resolves.toBeNull();
   });
 
   it('lê o balanço semanal com os campos de texto do contrato', async () => {
@@ -545,6 +584,7 @@ describe('AiService com failover', () => {
     expect((await service.classifyActivityMatch('pareamento'))?.sessionId).toBe(
       'session-1',
     );
+    await expect(service.assessHealthRisk('relato')).resolves.toBe('self_care');
     const reply = await service.generateCoachReplyStream(
       'Prompt',
       [],
@@ -554,7 +594,7 @@ describe('AiService com failover', () => {
 
     expect(reply?.text).toBe('Resposta do coach');
     expect(reply?.provider).toBe('deepseek');
-    expect(secondary.complete).toHaveBeenCalledTimes(4);
+    expect(secondary.complete).toHaveBeenCalledTimes(5);
     expect(secondary.stream).toHaveBeenCalledTimes(1);
   });
 
@@ -773,6 +813,7 @@ describe('AiService com failover', () => {
     await expect(
       service.classifyActivityMatch('pareamento'),
     ).resolves.toBeNull();
+    await expect(service.assessHealthRisk('relato')).resolves.toBeNull();
     await expect(
       service.generateCoachReplyStream('Prompt', [], 'oi', () => undefined),
     ).resolves.toBeNull();

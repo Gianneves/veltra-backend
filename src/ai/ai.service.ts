@@ -7,6 +7,7 @@ import {
   type AiProviderRequest,
 } from './ai-provider';
 import { OpenAiProvider } from './openai-provider';
+import { isHealthRisk, type HealthRisk } from 'src/health-guidance/health-risk';
 import {
   MAX_TOKENS_BY_TASK,
   hasHealthSignal,
@@ -81,6 +82,12 @@ const WEEKLY_REVIEW_TIMEOUT_MS = 45000;
 const ACTIVITY_MATCH_TIMEOUT_MS = 20000;
 const ACTIVITY_INSIGHT_TIMEOUT_MS = 30000;
 const COACH_REPLY_TIMEOUT_MS = 60000;
+const HEALTH_RISK_TIMEOUT_MS = 20000;
+
+const HEALTH_RISK_SYSTEM_PROMPT = `Você é o Veltra Coach, treinador de corrida experiente. Classifique o relato de desconforto do atleta em uma faixa de risco.
+Responda SOMENTE com JSON válido, sem markdown, no formato:
+{"risk":"emergency"|"professional"|"self_care"}
+Regras: "emergency" para sinal agudo (dor no peito, desmaio, falta de ar ou equivalente); "professional" para dor ou desconforto que persiste, piora, limita o movimento ou gera dúvida; "self_care" para desconforto leve ou sinal de excesso de treino, sem sinal de alerta. Na dúvida, use "professional"; nunca use "self_care" quando houver sinal de alerta. Considere a mensagem, as últimas mensagens e o treino de referência do contexto. Não faça diagnóstico nem prescreva tratamento; apenas classifique, em português do Brasil.`;
 
 const PROPOSAL_PATTERN = /<proposta>([\s\S]*?)<\/proposta>/i;
 
@@ -490,6 +497,41 @@ Regras: escolha apenas ids presentes em "candidatos"; prefira o candidato com ma
       ACTIVITY_MATCH_TIMEOUT_MS,
       'Erro ao classificar atividade com IA',
     );
+  }
+
+  async assessHealthRisk(context: string): Promise<HealthRisk | null> {
+    if (!this.isConfigured()) return null;
+
+    const messages: AiProviderMessage[] = [
+      { role: 'system', content: HEALTH_RISK_SYSTEM_PROMPT },
+      { role: 'user', content: context },
+    ];
+
+    return this.invokeParsed(
+      'health_guidance',
+      0,
+      { contextLength: context.length },
+      messages,
+      (text) => this.parseHealthRisk(text),
+      HEALTH_RISK_TIMEOUT_MS,
+      'Erro ao classificar o relato com IA',
+    );
+  }
+
+  private parseHealthRisk(text: string): HealthRisk | null {
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start < 0 || end <= start) return null;
+
+    try {
+      const parsed = JSON.parse(text.slice(start, end + 1)) as {
+        risk?: unknown;
+      };
+
+      return isHealthRisk(parsed.risk) ? parsed.risk : null;
+    } catch {
+      return null;
+    }
   }
 
   private parseActivityMatch(
