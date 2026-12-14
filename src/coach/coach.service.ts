@@ -274,6 +274,7 @@ export class CoachService {
         userId,
         rawProposals,
         proposalSessions,
+        { requireOpenSession: Boolean(report) },
       );
       proposals = validated.proposals;
       rejections = validated.rejections;
@@ -295,6 +296,7 @@ export class CoachService {
           context,
           proposalSessions,
           rejections,
+          Boolean(report),
         );
         proposals = [...proposals, ...retry.proposals];
         // Mesma validação pode repetir a rejeição (ex.: o retry insistiu no
@@ -362,6 +364,15 @@ export class CoachService {
       );
     }
 
+    // A proposta do relato ganha `kind`, `key` e `reportId` só depois da
+    // validação e da retentativa; o chat sem relato persiste a proposta atual.
+    const generatedAt = new Date();
+    proposals = this.healthGuidanceService.decorateProposals(
+      report,
+      proposals,
+      generatedAt,
+    );
+
     const coachMsg = this.messageRepository.create({
       conversationId: conv.id,
       role: 'coach',
@@ -370,6 +381,14 @@ export class CoachService {
       rejections: rejections.length > 0 ? rejections : null,
     });
     await this.messageRepository.save(coachMsg);
+
+    // O relato aponta para a última mensagem do coach com propostas vigentes.
+    if (report && proposals.length > 0) {
+      await this.healthGuidanceService.recordGuidanceMessage(
+        report,
+        coachMsg.id,
+      );
+    }
 
     await this.conversationRepository.update(conv.id, {
       updatedAt: new Date(),
@@ -696,6 +715,7 @@ export class CoachService {
     context: string,
     proposalSessions: Map<number, string>,
     rejectionsSoFar: ProposalRejection[],
+    requireOpenSession: boolean,
   ): Promise<{
     proposals: ValidatedProposal[];
     rejections: ProposalRejection[];
@@ -744,6 +764,7 @@ export class CoachService {
       userId,
       raw,
       proposalSessions,
+      { requireOpenSession },
     );
   }
 

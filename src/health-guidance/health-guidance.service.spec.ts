@@ -1,8 +1,14 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { FindOperator } from 'typeorm';
 import { AiService } from 'src/ai/ai.service';
+import { CoachMessage } from 'src/coach/entities/coach-message.entity';
+import { TrainingPlansService } from 'src/training-plans/training-plans.service';
 import { DiscomfortReport } from './entities/discomfort-report.entity';
+import type { ValidatedProposal } from 'src/coach/proposal-validation.service';
+import type { GuidanceProposal } from './guidance-proposal';
+import { decorateGuidanceProposals } from './guidance-proposal';
 import { HealthGuidanceService } from './health-guidance.service';
 
 type StoredReport = Partial<DiscomfortReport> &
@@ -32,9 +38,41 @@ function createReportRepository(initial: StoredReport[] = []) {
   let rows = initial.map((row) => ({ ...row }));
   let sequence = rows.length;
 
-  return {
-    rows: () => rows,
+  const manager: {
+    transaction: jest.Mock<
+      Promise<unknown>,
+      [(manager: unknown) => Promise<unknown>]
+    >;
+    getRepository: jest.Mock<unknown, [unknown]>;
+  } = {
+    transaction: jest.fn(
+      (run: (manager: unknown) => Promise<unknown>): Promise<unknown> =>
+        run(manager),
+    ),
+    getRepository: jest.fn((entity: unknown): unknown => {
+      if (entity === DiscomfortReport) return repository;
+      throw new Error('Repositório não suportado no dublê.');
+    }),
+  };
+
+  const repository = {
+    rows: (): StoredReport[] => rows,
     findOne: jest.fn(
+      (options: {
+        where: Record<string, unknown>;
+        order?: { createdAt?: 'ASC' | 'DESC' };
+        lock?: { mode: string };
+      }) => {
+        const found = rows.filter((row) => matchesWhere(row, options.where));
+        found.sort(
+          (a, b) =>
+            (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0),
+        );
+        if (options.order?.createdAt === 'DESC') found.reverse();
+        return Promise.resolve(found[0] ?? null);
+      },
+    ),
+    find: jest.fn(
       (options: {
         where: Record<string, unknown>;
         order?: { createdAt?: 'ASC' | 'DESC' };
@@ -45,7 +83,7 @@ function createReportRepository(initial: StoredReport[] = []) {
             (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0),
         );
         if (options.order?.createdAt === 'DESC') found.reverse();
-        return Promise.resolve(found[0] ?? null);
+        return Promise.resolve(found);
       },
     ),
     create: jest.fn((value: Partial<DiscomfortReport>) => ({ ...value })),
@@ -65,17 +103,50 @@ function createReportRepository(initial: StoredReport[] = []) {
       rows = rows.filter((row) => !matchesWhere(row, where));
       return Promise.resolve({ affected: before - rows.length });
     }),
+    manager,
+  };
+
+  return repository;
+}
+
+interface StoredMessage {
+  id: string;
+  conversationId: string;
+  role: string;
+  content: string;
+  proposals?: object[] | null;
+  createdAt?: Date;
+}
+
+function createMessageRepository(initial: StoredMessage[] = []) {
+  const rows = initial.map((row) => ({ ...row }));
+
+  return {
+    rows: () => rows,
+    findOne: jest.fn((options: { where: Record<string, unknown> }) => {
+      const found = rows.find((row) => matchesWhere(row, options.where));
+      return Promise.resolve(found ?? null);
+    }),
   };
 }
 
 describe('HealthGuidanceService', () => {
   let service: HealthGuidanceService;
   let reportRepository: ReturnType<typeof createReportRepository>;
+  let messageRepository: ReturnType<typeof createMessageRepository>;
   let aiService: { assessHealthRisk: jest.Mock };
+  let trainingPlansService: { updateSession: jest.Mock };
 
-  async function build(initial: StoredReport[] = []) {
+  async function build(
+    initial: StoredReport[] = [],
+    messages: StoredMessage[] = [],
+  ) {
     reportRepository = createReportRepository(initial);
+    messageRepository = createMessageRepository(messages);
     aiService = { assessHealthRisk: jest.fn().mockResolvedValue('self_care') };
+    trainingPlansService = {
+      updateSession: jest.fn().mockResolvedValue({ id: 'session-1' }),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -84,7 +155,12 @@ describe('HealthGuidanceService', () => {
           provide: getRepositoryToken(DiscomfortReport),
           useValue: reportRepository,
         },
+        {
+          provide: getRepositoryToken(CoachMessage),
+          useValue: messageRepository,
+        },
         { provide: AiService, useValue: aiService },
+        { provide: TrainingPlansService, useValue: trainingPlansService },
       ],
     }).compile();
 
@@ -398,5 +474,393 @@ describe('HealthGuidanceService', () => {
     expect(next?.id).not.toBe('report-1');
     expect(next).toMatchObject({ status: 'guidance', risk: null });
     expect(reportRepository.rows()).toHaveLength(2);
+  });
+
+  const CONVERSATION_ID = '0192b1c2-0000-7000-8000-0000000000c1';
+  const OTHER_CONVERSATION_ID = '0192b1c2-0000-7000-8000-0000000000c2';
+  const STRANGER_CONVERSATION_ID = '0192b1c2-0000-7000-8000-0000000000c3';
+  const REPORT_ID = '0192b1c2-0000-7000-8000-0000000000a1';
+  const SECOND_REPORT_ID = '0192b1c2-0000-7000-8000-0000000000a2';
+  const STRANGER_REPORT_ID = '0192b1c2-0000-7000-8000-0000000000a3';
+  const GENERATED_AT = new Date('2026-12-14T10:00:00Z');
+
+  function validatedProposal(
+    overrides: Partial<ValidatedProposal> = {},
+  ): ValidatedProposal {
+    return {
+      session: 2,
+      sessionId: 'session-1',
+      planId: 'plan-1',
+      before: {
+        day: 'Qua',
+        type: 'easy',
+        plannedDistance: 10000,
+        plannedPace: 350,
+      },
+      changes: { plannedDistance: 8000 },
+      reason: 'Aliviar o volume da semana',
+      ...overrides,
+    };
+  }
+
+  function decisionEntry(
+    proposalKey: string,
+    overrides: Partial<Record<string, unknown>> = {},
+  ) {
+    return {
+      proposalKey,
+      kind: 'session_change',
+      decision: 'applied',
+      changes: { plannedDistance: 8000 },
+      reason: { proposal: 'Aliviar o volume da semana' },
+      decidedAt: '2026-12-13T10:00:00.000Z',
+      ...overrides,
+    };
+  }
+
+  function pendingReport(overrides: StoredReport = {}): StoredReport {
+    return {
+      id: REPORT_ID,
+      userId: 'user-1',
+      conversationId: CONVERSATION_ID,
+      status: 'guidance',
+      risk: 'self_care',
+      guidanceMessageId: 'msg-1',
+      createdAt: new Date('2026-12-13T10:00:00Z'),
+      ...overrides,
+    };
+  }
+
+  async function buildPendingDecision(
+    proposal: ValidatedProposal = validatedProposal(),
+  ) {
+    const decorated = decorateGuidanceProposals(
+      REPORT_ID,
+      [proposal],
+      GENERATED_AT,
+    )[0];
+
+    await build(
+      [pendingReport()],
+      [
+        {
+          id: 'msg-1',
+          conversationId: CONVERSATION_ID,
+          role: 'coach',
+          content: 'Proponho aliviar o volume desta semana.',
+          proposals: [decorated],
+        },
+      ],
+    );
+
+    return decorated;
+  }
+
+  it('gera `key` estável e `reportId` para a proposta de sessão do relato', async () => {
+    await build();
+    const report = openReport({ risk: 'self_care' });
+
+    const [decorated] = service.decorateProposals(
+      report,
+      [validatedProposal()],
+      GENERATED_AT,
+    ) as GuidanceProposal[];
+
+    expect(decorated).toMatchObject({
+      kind: 'session_change',
+      reportId: 'report-1',
+      sessionId: 'session-1',
+    });
+    expect(decorated.key).toMatch(/^[0-9a-f]{12}$/);
+
+    const [again] = service.decorateProposals(
+      report,
+      [validatedProposal()],
+      GENERATED_AT,
+    ) as GuidanceProposal[];
+    expect(again.key).toBe(decorated.key);
+
+    const [nextGeneration] = service.decorateProposals(
+      report,
+      [validatedProposal()],
+      new Date('2026-12-14T10:05:00Z'),
+    ) as GuidanceProposal[];
+    expect(nextGeneration.key).not.toBe(decorated.key);
+
+    const chatWithoutReport = service.decorateProposals(
+      null,
+      [validatedProposal()],
+      GENERATED_AT,
+    );
+    expect(chatWithoutReport[0]).not.toHaveProperty('key');
+    expect(chatWithoutReport[0]).not.toHaveProperty('reportId');
+    expect(chatWithoutReport[0]).not.toHaveProperty('kind');
+  });
+
+  it('aplica a proposta de sessão, grava `applied` e devolve a decisão', async () => {
+    const decorated = await buildPendingDecision();
+
+    const view = await service.decideProposal(
+      'user-1',
+      REPORT_ID,
+      decorated.key,
+      'applied',
+    );
+
+    expect(trainingPlansService.updateSession).toHaveBeenCalledWith(
+      'plan-1',
+      'session-1',
+      'user-1',
+      { plannedDistance: 8000 },
+    );
+    expect(
+      trainingPlansService.updateSession.mock.invocationCallOrder[0],
+    ).toBeLessThan(reportRepository.save.mock.invocationCallOrder[0]);
+    expect(view.decisions).toHaveLength(1);
+    expect(view.decisions[0]).toMatchObject({
+      proposalKey: decorated.key,
+      kind: 'session_change',
+      decision: 'applied',
+      changes: { plannedDistance: 8000 },
+      reason: { proposal: 'Aliviar o volume da semana' },
+    });
+    expect(view.decisions[0].decidedAt).toEqual(expect.any(String));
+    expect(reportRepository.rows()[0].decisions).toHaveLength(1);
+  });
+
+  it('não grava decisão quando a edição de sessão recusa a proposta', async () => {
+    const decorated = await buildPendingDecision();
+    trainingPlansService.updateSession.mockRejectedValue(
+      new BadRequestException({
+        code: 'DAY_COLLISION',
+        message:
+          'O dia Qui já tem sessão neste plano. Para trocar dias, aplique as mudanças em lote (swap) ou transforme uma delas em descanso.',
+      }),
+    );
+
+    await expect(
+      service.decideProposal('user-1', REPORT_ID, decorated.key, 'applied'),
+    ).rejects.toMatchObject({
+      response: {
+        code: 'DAY_COLLISION',
+        message: expect.stringContaining('O dia Qui já tem sessão') as string,
+      },
+    });
+
+    expect(reportRepository.save).not.toHaveBeenCalled();
+    expect(reportRepository.rows()[0].decisions ?? []).toHaveLength(0);
+
+    const removed = await buildPendingDecision();
+    trainingPlansService.updateSession.mockResolvedValue(null);
+
+    await expect(
+      service.decideProposal('user-1', REPORT_ID, removed.key, 'applied'),
+    ).rejects.toMatchObject({
+      response: { code: 'PROPOSAL_NOT_FOUND' },
+    });
+    expect(reportRepository.save).not.toHaveBeenCalled();
+  });
+
+  it('rejeita a proposta com motivo e mantém o plano', async () => {
+    const decorated = await buildPendingDecision();
+
+    const view = await service.decideProposal(
+      'user-1',
+      REPORT_ID,
+      decorated.key,
+      'rejected',
+      'Prefiro manter o volume',
+    );
+
+    expect(trainingPlansService.updateSession).not.toHaveBeenCalled();
+    expect(view.decisions).toHaveLength(1);
+    expect(view.decisions[0]).toMatchObject({
+      proposalKey: decorated.key,
+      decision: 'rejected',
+      reason: {
+        proposal: 'Aliviar o volume da semana',
+        athlete: 'Prefiro manter o volume',
+      },
+    });
+    expect(reportRepository.rows()[0].decisions).toHaveLength(1);
+
+    const withoutReason = await buildPendingDecision(
+      validatedProposal({ changes: { plannedPace: 360 } }),
+    );
+    const other = await service.decideProposal(
+      'user-1',
+      REPORT_ID,
+      withoutReason.key,
+      'rejected',
+    );
+    expect(other.decisions[0].decision).toBe('rejected');
+    expect(other.decisions[0].reason).not.toHaveProperty('athlete');
+  });
+
+  it('mantém as decisões ao registrar uma nova mensagem de orientação', async () => {
+    const entry = decisionEntry('aaaaaaaaaaaa');
+    await build([pendingReport({ decisions: [entry] })]);
+
+    const updated = await service.recordGuidanceMessage(
+      reportRepository.rows()[0] as DiscomfortReport,
+      'msg-2',
+    );
+
+    expect(updated.guidanceMessageId).toBe('msg-2');
+    expect(updated.decisions).toEqual([entry]);
+
+    const [listed] = await service.listReports('user-1', CONVERSATION_ID);
+    expect(listed.decisions).toEqual([entry]);
+  });
+
+  it('recusa a chave já decidida com `PROPOSAL_DECIDED`', async () => {
+    const decorated = await buildPendingDecision();
+    reportRepository.rows()[0].decisions = [decisionEntry(decorated.key)];
+
+    await expect(
+      service.decideProposal('user-1', REPORT_ID, decorated.key, 'applied'),
+    ).rejects.toMatchObject({
+      response: { code: 'PROPOSAL_DECIDED' },
+    });
+
+    expect(trainingPlansService.updateSession).not.toHaveBeenCalled();
+    expect(reportRepository.save).not.toHaveBeenCalled();
+  });
+
+  it('devolve `PROPOSAL_NOT_FOUND` para chave fora da mensagem vigente', async () => {
+    await buildPendingDecision();
+
+    await expect(
+      service.decideProposal('user-1', REPORT_ID, 'bbbbbbbbbbbb', 'applied'),
+    ).rejects.toMatchObject({
+      response: { code: 'PROPOSAL_NOT_FOUND' },
+    });
+
+    expect(trainingPlansService.updateSession).not.toHaveBeenCalled();
+    expect(reportRepository.save).not.toHaveBeenCalled();
+  });
+
+  it('devolve só os relatos da conversa do atleta', async () => {
+    const entry = decisionEntry('aaaaaaaaaaaa');
+    await build([
+      {
+        id: REPORT_ID,
+        userId: 'user-1',
+        conversationId: CONVERSATION_ID,
+        status: 'guidance',
+        risk: 'self_care',
+        decisions: [entry],
+        createdAt: new Date('2026-12-12T10:00:00Z'),
+      },
+      {
+        id: SECOND_REPORT_ID,
+        userId: 'user-1',
+        conversationId: CONVERSATION_ID,
+        status: 'closed',
+        risk: 'professional',
+        createdAt: new Date('2026-12-13T10:00:00Z'),
+      },
+      {
+        id: STRANGER_REPORT_ID,
+        userId: 'user-1',
+        conversationId: OTHER_CONVERSATION_ID,
+        status: 'guidance',
+        risk: 'self_care',
+        createdAt: new Date('2026-12-11T10:00:00Z'),
+      },
+      {
+        id: 'report-do-outro',
+        userId: 'user-2',
+        conversationId: CONVERSATION_ID,
+        status: 'guidance',
+        risk: 'self_care',
+        createdAt: new Date('2026-12-10T10:00:00Z'),
+      },
+    ]);
+
+    const list = await service.listReports('user-1', CONVERSATION_ID);
+
+    expect(list.map((item) => item.id)).toEqual([REPORT_ID, SECOND_REPORT_ID]);
+    expect(list[0].decisions).toEqual([entry]);
+    expect(list[1].decisions).toEqual([]);
+  });
+
+  it('devolve lista vazia para conversa de outro atleta', async () => {
+    await build([
+      {
+        id: STRANGER_REPORT_ID,
+        userId: 'user-2',
+        conversationId: STRANGER_CONVERSATION_ID,
+        status: 'guidance',
+        risk: 'self_care',
+      },
+    ]);
+
+    await expect(
+      service.listReports('user-1', STRANGER_CONVERSATION_ID),
+    ).resolves.toEqual([]);
+    await expect(
+      service.listReports('user-1', OTHER_CONVERSATION_ID),
+    ).resolves.toEqual([]);
+  });
+
+  it('devolve `404` para relato de outro atleta', async () => {
+    await build(
+      [
+        {
+          id: STRANGER_REPORT_ID,
+          userId: 'user-2',
+          conversationId: CONVERSATION_ID,
+          status: 'guidance',
+          risk: 'self_care',
+          guidanceMessageId: 'msg-1',
+        },
+      ],
+      [
+        {
+          id: 'msg-1',
+          conversationId: CONVERSATION_ID,
+          role: 'coach',
+          content: 'Proposta',
+          proposals: [
+            decorateGuidanceProposals(
+              STRANGER_REPORT_ID,
+              [validatedProposal()],
+              GENERATED_AT,
+            )[0],
+          ],
+        },
+      ],
+    );
+
+    const proposalKey = (
+      messageRepository.rows()[0].proposals as { key: string }[]
+    )[0].key;
+
+    await expect(
+      service.decideProposal(
+        'user-1',
+        STRANGER_REPORT_ID,
+        proposalKey,
+        'applied',
+      ),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    await expect(
+      service.decideProposal('user-1', 'nao-e-um-uuid', proposalKey, 'applied'),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(trainingPlansService.updateSession).not.toHaveBeenCalled();
+    expect(reportRepository.save).not.toHaveBeenCalled();
+  });
+
+  it('devolve `INVALID_CONVERSATION` para conversa ausente ou inválida', async () => {
+    await build();
+
+    for (const conversationId of [undefined, 'conv-1']) {
+      await expect(
+        service.listReports('user-1', conversationId),
+      ).rejects.toMatchObject({
+        response: { code: 'INVALID_CONVERSATION' },
+      });
+    }
   });
 });

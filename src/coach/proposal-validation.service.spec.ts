@@ -237,4 +237,69 @@ describe('ProposalValidationService', () => {
       },
     ]);
   });
+
+  it('recusa sessão concluída hoje como `PAST_OR_REST` quando a validação vem do relato', async () => {
+    const todayOrder = (new Date().getDay() + 6) % 7;
+    sessionRepository.findOne.mockResolvedValue({
+      ...buildSession({
+        id: 'session-1',
+        day: 'Seg',
+        dayOrder: todayOrder,
+        weekStart: futureWeekStart(0),
+      }),
+      completed: true,
+    });
+
+    const result = await service.validateProposals(
+      'user-1',
+      [
+        {
+          session: 1,
+          changes: { plannedDistance: 8000 },
+          reason: 'Recuperação',
+        },
+      ],
+      new Map([[1, 'session-1']]),
+      { requireOpenSession: true },
+    );
+
+    expect(result.proposals).toEqual([]);
+    expect(result.rejections).toEqual([
+      {
+        session: 1,
+        code: 'PAST_OR_REST',
+        message:
+          'Sessão [1] já foi concluída e não pode ser alterada. Posso ajustar só treinos futuros e não concluídos. Nada foi alterado.',
+      },
+    ]);
+  });
+
+  it('mantém a sessão concluída de hoje alterável sem relato', async () => {
+    const todayOrder = (new Date().getDay() + 6) % 7;
+    sessionRepository.findOne.mockResolvedValue({
+      ...buildSession({
+        id: 'session-1',
+        day: 'Seg',
+        dayOrder: todayOrder,
+        weekStart: futureWeekStart(0),
+      }),
+      completed: true,
+    });
+
+    const result = await service.validateProposals(
+      'user-1',
+      [
+        {
+          session: 1,
+          changes: { plannedDistance: 8000 },
+          reason: 'Recuperação',
+        },
+      ],
+      new Map([[1, 'session-1']]),
+    );
+
+    expect(result.rejections).toEqual([]);
+    expect(result.proposals).toHaveLength(1);
+    expect(result.proposals[0].changes).toEqual({ plannedDistance: 8000 });
+  });
 });

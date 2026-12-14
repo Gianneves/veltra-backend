@@ -45,6 +45,15 @@ const MAX_NOTES_LENGTH = 300;
 export const MALFORMED_PROPOSAL_MESSAGE =
   'Não entendi a mudança proposta (bloco inválido). Tente pedir de novo, ex.: "reduz o treino de Qua para 8 km". Nada foi alterado.';
 
+export interface ProposalValidationContext {
+  /**
+   * Quando a validação vem do relato de orientação, sessão concluída — mesmo
+   * de hoje — não pode ser alterada. O chat sem relato e o balanço semanal
+   * continuam com o comportamento atual.
+   */
+  requireOpenSession?: boolean;
+}
+
 @Injectable()
 export class ProposalValidationService {
   constructor(
@@ -57,6 +66,7 @@ export class ProposalValidationService {
     userId: string,
     rawProposals: CoachProposal[],
     proposalSessions: Map<number, string>,
+    context: ProposalValidationContext = {},
   ): Promise<{
     proposals: ValidatedProposal[];
     rejections: ProposalRejection[];
@@ -80,6 +90,7 @@ export class ProposalValidationService {
         userId,
         item,
         proposalSessions,
+        context,
       );
       if (validated.rejection) {
         rejections.push(validated.rejection);
@@ -188,6 +199,7 @@ export class ProposalValidationService {
     userId: string,
     proposal: CoachProposal,
     proposalSessions: Map<number, string>,
+    context: ProposalValidationContext,
   ): Promise<{ proposal?: ValidatedProposal; rejection?: ProposalRejection }> {
     const fail = (
       code: ProposalRejectionCode,
@@ -227,6 +239,15 @@ export class ProposalValidationService {
       return fail(
         'PAST_OR_REST',
         `Sessão [${proposal.session}] já passou e não pode ser alterada. Posso ajustar só treinos futuros. Nada foi alterado.`,
+      );
+    }
+
+    // O relato só ajusta sessão futura e não concluída; sessão concluída hoje
+    // continua alterável pelo chat sem relato, que mantém o comportamento.
+    if (context.requireOpenSession && session.completed) {
+      return fail(
+        'PAST_OR_REST',
+        `Sessão [${proposal.session}] já foi concluída e não pode ser alterada. Posso ajustar só treinos futuros e não concluídos. Nada foi alterado.`,
       );
     }
 
