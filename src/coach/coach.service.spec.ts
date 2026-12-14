@@ -5,6 +5,7 @@ import { AiProviderStateService } from 'src/ai/ai-provider-state.service';
 import { AiService } from 'src/ai/ai.service';
 import { Goal } from 'src/goals/entities/goal.entity';
 import { HealthAlertsService } from 'src/health/health-alerts.service';
+import { decorateGuidanceProposals } from 'src/health-guidance/guidance-proposal';
 import { HealthGuidanceService } from 'src/health-guidance/health-guidance.service';
 import { RedisService } from 'src/redis/redis.service';
 import { AthleteProfileService } from 'src/training-plans/athlete-profile.service';
@@ -13,7 +14,10 @@ import { TrainingSession } from 'src/training-plans/entities/training-session.en
 import { CoachService } from './coach.service';
 import { CoachConversation } from './entities/coach-conversation.entity';
 import { CoachMessage } from './entities/coach-message.entity';
-import { ProposalValidationService } from './proposal-validation.service';
+import {
+  ProposalValidationService,
+  type ValidatedProposal,
+} from './proposal-validation.service';
 
 function futureWeekStart(daysAhead = 7): string {
   const date = new Date();
@@ -43,6 +47,10 @@ function buildSession(overrides: {
     actualDistance: null,
     actualPace: null,
   };
+}
+
+function todayOrder(): number {
+  return (new Date().getDay() + 6) % 7;
 }
 
 function systemPromptFrom(mock: jest.Mock): string {
@@ -137,13 +145,14 @@ describe('CoachService', () => {
     messageRepository = {
       find: jest.fn().mockResolvedValue([]),
       create: jest.fn((value: object) => ({ ...value })),
-      save: jest.fn((value: Record<string, unknown>) =>
-        Promise.resolve({
-          ...value,
+      save: jest.fn((value: Record<string, unknown>) => {
+        // Como o TypeORM, a gravação preenche o id na própria entidade.
+        const saved = Object.assign(value, {
           id: (value.id as string | undefined) ?? 'msg-1',
           createdAt: new Date('2026-05-01T10:00:00Z'),
-        }),
-      ),
+        });
+        return Promise.resolve(saved);
+      }),
       delete: jest.fn().mockResolvedValue(undefined),
     };
     const upcomingSession = {
@@ -189,6 +198,17 @@ describe('CoachService', () => {
         (report: { risk?: string | null } | null) =>
           !report || report.risk === 'self_care',
       ),
+      decorateProposals: jest.fn(
+        (
+          report: { id: string } | null,
+          proposals: ValidatedProposal[],
+          generatedAt: Date,
+        ) =>
+          report
+            ? decorateGuidanceProposals(report.id, proposals, generatedAt)
+            : proposals,
+      ),
+      recordGuidanceMessage: jest.fn().mockResolvedValue(undefined),
       deleteReportsForConversations: jest.fn().mockResolvedValue(undefined),
     };
     redis = fakeRedis();
@@ -519,6 +539,12 @@ describe('CoachService', () => {
     });
     expect(result.proposal?.changes.plannedDistance).toBe(11500);
     expect(result.proposal?.changes.plannedPace).toBe(360);
+    // Chat sem relato continua devolvendo a proposta sem os campos da
+    // orientação.
+    expect(result.proposal).not.toHaveProperty('key');
+    expect(result.proposal).not.toHaveProperty('reportId');
+    expect(result.proposal).not.toHaveProperty('kind');
+    expect(healthGuidanceService.recordGuidanceMessage).not.toHaveBeenCalled();
   });
 
   it('drops proposals with aggressive changes', async () => {
@@ -1564,7 +1590,7 @@ describe('CoachService', () => {
     expect(prompt).not.toContain('classificado como urgência');
   });
 
-  it('expõe a proposta validada quando o relato é cuidado leve', async () => {
+  it('expõe a proposta do relato com `kind`, `key` e `reportId`', async () => {
     healthGuidanceService.attachReport.mockResolvedValue(healthReport());
     healthGuidanceService.classifyReport.mockResolvedValue(
       healthReport({ risk: 'self_care' }),
@@ -1596,13 +1622,83 @@ describe('CoachService', () => {
     expect(result.proposals).toHaveLength(1);
     expect(result.proposals[0]).toMatchObject({
       session: 1,
+      kind: 'session_change',
+      reportId: 'report-1',
       changes: { plannedDistance: 8000 },
+    });
+    expect(result.proposals[0]).toMatchObject({
+      key: expect.stringMatching(/^[0-9a-f]{12}$/) as string,
+    });
+    expect(healthGuidanceService.recordGuidanceMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'report-1' }),
+      'msg-1',
+    );
+
+    const savedCoachMessage = (
+      messageRepository.save.mock.calls[1] as [
+        { proposals?: { key?: string; reportId?: string }[] },
+      ]
+    )[0];
+    expect(savedCoachMessage.proposals?.[0]).toMatchObject({
+      reportId: 'report-1',
+      kind: 'session_change',
     });
 
     const prompt = systemPromptFrom(aiService.generateCoachReplyStream);
     expect(prompt).toContain('classificado como cuidado leve');
     expect(prompt).toContain('pode propor ajuste no plano');
     expect(prompt).toContain('sem diagnóstico, prescrição ou tratamento');
+  });
+
+  it('recusa sessão concluída hoje na proposta do relato como `PAST_OR_REST`', async () => {
+    healthGuidanceService.attachReport.mockResolvedValue(healthReport());
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ risk: 'self_care' }),
+    );
+    sessionRepository.findOne.mockResolvedValue({
+      id: 'session-1',
+      planId: 'plan-1',
+      day: 'Seg',
+      dayOrder: todayOrder(),
+      type: 'easy',
+      plannedDistance: 10000,
+      plannedPace: 350,
+      completed: true,
+      plan: { id: 'plan-1', userId: 'user-1', weekStart: futureWeekStart(0) },
+    });
+    aiService.generateCoachReplyStream.mockResolvedValue({
+      text: 'Posso ajustar só treinos futuros e não concluídos.',
+      proposal: {
+        session: 1,
+        changes: { plannedDistance: 8000 },
+        reason: 'reduzir volume',
+      },
+      proposals: [
+        {
+          session: 1,
+          changes: { plannedDistance: 8000 },
+          reason: 'reduzir volume',
+        },
+      ],
+      malformed: false,
+    });
+
+    const result = await service.streamMessage(
+      'user-1',
+      'Senti um desconforto leve no fim da corrida.',
+      'conv-1',
+      jest.fn(),
+    );
+
+    expect(result.proposals).toEqual([]);
+    expect(result.rejections).toHaveLength(1);
+    expect(result.rejections[0]).toMatchObject({
+      session: 1,
+      code: 'PAST_OR_REST',
+      message:
+        'Sessão [1] já foi concluída e não pode ser alterada. Posso ajustar só treinos futuros e não concluídos. Nada foi alterado.',
+    });
+    expect(healthGuidanceService.recordGuidanceMessage).not.toHaveBeenCalled();
   });
 
   it('não expõe propostas quando o relato escala para professional', async () => {

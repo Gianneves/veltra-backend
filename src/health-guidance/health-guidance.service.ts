@@ -1,8 +1,16 @@
-import { ForbiddenException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Not, Repository } from 'typeorm';
 import { AiService } from 'src/ai/ai.service';
 import { hasHealthSignal } from 'src/ai/model-router';
+import { CoachMessage } from 'src/coach/entities/coach-message.entity';
+import type { ValidatedProposal } from 'src/coach/proposal-validation.service';
+import { TrainingPlansService } from 'src/training-plans/training-plans.service';
 import { DiscomfortReport } from './entities/discomfort-report.entity';
 import {
   buildHealthRiskContext,
@@ -10,13 +18,49 @@ import {
   type HealthRiskSessionReference,
 } from './health-risk-context';
 import { maxRisk, type HealthRisk } from './health-risk';
+import {
+  decorateGuidanceProposals,
+  type GuidanceProposal,
+  type GuidanceProposalKind,
+} from './guidance-proposal';
+
+export interface GuidanceDecision {
+  proposalKey: string;
+  kind: GuidanceProposalKind;
+  decision: 'applied' | 'rejected';
+  changes: ValidatedProposal['changes'];
+  reason: { proposal: string; athlete?: string };
+  decidedAt: string;
+}
+
+export interface GuidanceReportView {
+  id: string;
+  conversationId: string;
+  status: DiscomfortReport['status'];
+  risk: HealthRisk | null;
+  returnSessionId: string | null;
+  guidanceMessageId: string | null;
+  followUpMessageId: string | null;
+  question: string | null;
+  decisions: GuidanceDecision[];
+  followUpAskedAt: string | null;
+  followUpAnsweredAt: string | null;
+  createdAt: string | null;
+}
+
+const INVALID_CONVERSATION_MESSAGE =
+  'conversationId deve ser o identificador da conversa do relato.';
+const REPORT_NOT_FOUND_MESSAGE = 'Relato não encontrado.';
 
 @Injectable()
 export class HealthGuidanceService {
   constructor(
     @InjectRepository(DiscomfortReport)
     private readonly reportRepository: Repository<DiscomfortReport>,
+    @InjectRepository(CoachMessage)
+    private readonly messageRepository: Repository<CoachMessage>,
     private readonly aiService: AiService,
+    private readonly trainingPlansService: TrainingPlansService,
   ) {}
 
   /**
@@ -91,6 +135,154 @@ export class HealthGuidanceService {
     return risk === 'self_care';
   }
 
+  /**
+   * Decora as propostas validadas do relato com `kind`, `key` e `reportId`.
+   * Chat sem relato (ou fora de `self_care`) devolve a proposta do chat, sem
+   * esses campos.
+   */
+  decorateProposals(
+    report: DiscomfortReport | null | undefined,
+    proposals: ValidatedProposal[],
+    generatedAt: Date,
+  ): ValidatedProposal[] {
+    if (!report || proposals.length === 0) return proposals;
+    if (!this.allowsPlanProposals(report)) return proposals;
+    return decorateGuidanceProposals(report.id, proposals, generatedAt);
+  }
+
+  /**
+   * Guarda a última mensagem do coach com as propostas vigentes do relato.
+   * As decisões já registradas continuam na linha; a gravação só troca o
+   * vínculo da mensagem.
+   */
+  recordGuidanceMessage(
+    report: DiscomfortReport,
+    messageId: string,
+  ): Promise<DiscomfortReport> {
+    report.guidanceMessageId = messageId;
+    return this.reportRepository.save(report);
+  }
+
+  /**
+   * Lista os relatos da conversa, escopados pelo usuário. Conversa
+   * inexistente ou de outro atleta devolve lista vazia, sem revelar nada.
+   */
+  async listReports(
+    userId: string,
+    conversationId: string | undefined,
+  ): Promise<GuidanceReportView[]> {
+    if (!conversationId || !isUuid(conversationId)) {
+      throw new BadRequestException({
+        code: 'INVALID_CONVERSATION',
+        message: INVALID_CONVERSATION_MESSAGE,
+      });
+    }
+
+    const reports = await this.reportRepository.find({
+      where: { userId, conversationId },
+      order: { createdAt: 'ASC' },
+    });
+
+    return reports.map((report) => this.toView(report));
+  }
+
+  /**
+   * Aplica ou rejeita a proposta do relato. As decisões são append-only e a
+   * linha do relato é travada durante a escrita; aplicar chama a edição de
+   * sessão antes de anexar `applied`, e uma recusa de regra não grava nada.
+   */
+  async decideProposal(
+    userId: string,
+    reportId: string,
+    proposalKey: string,
+    decision: 'applied' | 'rejected',
+    reason?: string,
+  ): Promise<GuidanceReportView> {
+    if (!isUuid(reportId)) {
+      throw new NotFoundException(REPORT_NOT_FOUND_MESSAGE);
+    }
+
+    const athleteReason = reason?.trim();
+    const now = new Date();
+
+    const report = await this.reportRepository.manager.transaction(
+      async (manager) => {
+        const repository = manager.getRepository(DiscomfortReport);
+        const locked = await repository.findOne({
+          where: { id: reportId, userId },
+          lock: { mode: 'pessimistic_write' },
+        });
+
+        if (!locked) {
+          throw new NotFoundException(REPORT_NOT_FOUND_MESSAGE);
+        }
+
+        // Depois que uma mensagem escala o risco, o relato fecha e nenhuma
+        // proposta volta a valer: a mensagem antiga continua no histórico,
+        // mas a decisão não pode aplicá-la (§2.2 e §6.1 da spec).
+        if (!this.allowsPlanProposals(locked)) {
+          throw new BadRequestException({
+            code: 'PROPOSAL_NOT_FOUND',
+            message:
+              'O relato não permite mais ajustes no plano. Nada foi alterado.',
+          });
+        }
+
+        const decisions = (locked.decisions ?? []) as GuidanceDecision[];
+
+        if (decisions.some((item) => item.proposalKey === proposalKey)) {
+          throw new BadRequestException({
+            code: 'PROPOSAL_DECIDED',
+            message: 'Esta proposta já foi decidida. Recarregue a conversa.',
+          });
+        }
+
+        const proposal = await this.findProposal(locked, proposalKey);
+
+        if (!proposal) {
+          throw new BadRequestException({
+            code: 'PROPOSAL_NOT_FOUND',
+            message:
+              'Esta proposta não está mais disponível. Peça a orientação de novo.',
+          });
+        }
+
+        if (decision === 'applied') {
+          const updated = await this.trainingPlansService.updateSession(
+            proposal.planId,
+            proposal.sessionId,
+            userId,
+            proposal.changes,
+          );
+          if (!updated) {
+            throw new BadRequestException({
+              code: 'PROPOSAL_NOT_FOUND',
+              message:
+                'A sessão desta proposta não está mais no plano. Peça a orientação de novo.',
+            });
+          }
+        }
+
+        const entry: GuidanceDecision = {
+          proposalKey: proposal.key,
+          kind: proposal.kind ?? 'session_change',
+          decision,
+          changes: proposal.changes,
+          reason: {
+            proposal: proposal.reason,
+            ...(athleteReason ? { athlete: athleteReason } : {}),
+          },
+          decidedAt: now.toISOString(),
+        };
+
+        locked.decisions = [...decisions, entry];
+        return repository.save(locked);
+      },
+    );
+
+    return this.toView(report);
+  }
+
   async deleteReportsForConversations(
     userId: string,
     conversationIds: string[],
@@ -101,4 +293,53 @@ export class HealthGuidanceService {
       conversationId: In(conversationIds),
     });
   }
+
+  /**
+   * A proposta vigente mora na última mensagem do coach apontada por
+   * `guidanceMessageId`, que precisa pertencer à conversa do relato. Proposta
+   * de mensagem antiga devolve `null` (e a rota responde `PROPOSAL_NOT_FOUND`).
+   */
+  private async findProposal(
+    report: DiscomfortReport,
+    proposalKey: string,
+  ): Promise<GuidanceProposal | null> {
+    if (!report.guidanceMessageId) return null;
+
+    const message = await this.messageRepository.findOne({
+      where: {
+        id: report.guidanceMessageId,
+        conversationId: report.conversationId,
+      },
+    });
+    const proposals = (message?.proposals ?? []) as GuidanceProposal[];
+
+    return (
+      proposals.find(
+        (item) => item.key === proposalKey && item.reportId === report.id,
+      ) ?? null
+    );
+  }
+
+  private toView(report: DiscomfortReport): GuidanceReportView {
+    return {
+      id: report.id,
+      conversationId: report.conversationId,
+      status: report.status,
+      risk: report.risk ?? null,
+      returnSessionId: report.returnSessionId ?? null,
+      guidanceMessageId: report.guidanceMessageId ?? null,
+      followUpMessageId: report.followUpMessageId ?? null,
+      question: null,
+      decisions: (report.decisions ?? []) as GuidanceDecision[],
+      followUpAskedAt: report.followUpAskedAt?.toISOString() ?? null,
+      followUpAnsweredAt: report.followUpAnsweredAt?.toISOString() ?? null,
+      createdAt: report.createdAt?.toISOString() ?? null,
+    };
+  }
+}
+
+function isUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+    value,
+  );
 }
