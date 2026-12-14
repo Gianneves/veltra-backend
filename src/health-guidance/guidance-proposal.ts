@@ -2,11 +2,10 @@ import { createHash } from 'node:crypto';
 import type { ValidatedProposal } from 'src/coach/proposal-validation.service';
 
 /**
- * Tipo de proposta do relato de orientação. A T03 entrega só `session_change`;
- * `return_session` (T04) e `progression_freeze` (T06) entram depois, na mesma
- * forma.
+ * Tipo de proposta do relato de orientação. `progression_freeze` (T06) entra
+ * depois, na mesma forma.
  */
-export type GuidanceProposalKind = 'session_change';
+export type GuidanceProposalKind = 'session_change' | 'return_session';
 
 export interface GuidanceProposal extends ValidatedProposal {
   kind: GuidanceProposalKind;
@@ -65,18 +64,20 @@ export function decorateGuidanceProposals(
   proposals: ValidatedProposal[],
   generatedAt: Date,
 ): GuidanceProposal[] {
-  const kind: GuidanceProposalKind = 'session_change';
+  return proposals.map((proposal) => {
+    const kind: GuidanceProposalKind = proposal.kind ?? 'session_change';
 
-  return proposals.map((proposal) => ({
-    ...proposal,
-    kind,
-    reportId,
-    key: buildGuidanceProposalKey(
-      reportId,
+    return {
+      ...proposal,
       kind,
-      proposal.sessionId,
-      proposal.changes,
-      generatedAt,
-    ),
-  }));
+      reportId,
+      key: buildGuidanceProposalKey(
+        reportId,
+        kind,
+        proposal.sessionId,
+        proposal.changes,
+        generatedAt,
+      ),
+    };
+  });
 }
