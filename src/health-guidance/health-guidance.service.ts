@@ -197,13 +197,13 @@ export class HealthGuidanceService {
     proposalKey: string,
     decision: 'applied' | 'rejected',
     reason?: string,
-    now: Date = new Date(),
   ): Promise<GuidanceReportView> {
     if (!isUuid(reportId)) {
       throw new NotFoundException(REPORT_NOT_FOUND_MESSAGE);
     }
 
     const athleteReason = reason?.trim();
+    const now = new Date();
 
     const report = await this.reportRepository.manager.transaction(
       async (manager) => {
@@ -215,6 +215,17 @@ export class HealthGuidanceService {
 
         if (!locked) {
           throw new NotFoundException(REPORT_NOT_FOUND_MESSAGE);
+        }
+
+        // Depois que uma mensagem escala o risco, o relato fecha e nenhuma
+        // proposta volta a valer: a mensagem antiga continua no histórico,
+        // mas a decisão não pode aplicá-la (§2.2 e §6.1 da spec).
+        if (!this.allowsPlanProposals(locked)) {
+          throw new BadRequestException({
+            code: 'PROPOSAL_NOT_FOUND',
+            message:
+              'O relato não permite mais ajustes no plano. Nada foi alterado.',
+          });
         }
 
         const decisions = (locked.decisions ?? []) as GuidanceDecision[];

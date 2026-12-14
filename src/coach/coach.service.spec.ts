@@ -25,6 +25,7 @@ function futureWeekStart(daysAhead = 7): string {
   date.setHours(0, 0, 0, 0);
   return date.toISOString();
 }
+
 function buildSession(overrides: {
   id: string;
   day: string;

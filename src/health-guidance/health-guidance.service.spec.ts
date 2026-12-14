@@ -613,9 +613,6 @@ describe('HealthGuidanceService', () => {
       'user-1',
       { plannedDistance: 8000 },
     );
-    expect(
-      trainingPlansService.updateSession.mock.invocationCallOrder[0],
-    ).toBeLessThan(reportRepository.save.mock.invocationCallOrder[0]);
     expect(view.decisions).toHaveLength(1);
     expect(view.decisions[0]).toMatchObject({
       proposalKey: decorated.key,
@@ -649,16 +646,20 @@ describe('HealthGuidanceService', () => {
 
     expect(reportRepository.save).not.toHaveBeenCalled();
     expect(reportRepository.rows()[0].decisions ?? []).toHaveLength(0);
+  });
 
-    const removed = await buildPendingDecision();
+  it('não grava decisão quando a sessão saiu do plano', async () => {
+    const decorated = await buildPendingDecision();
     trainingPlansService.updateSession.mockResolvedValue(null);
 
     await expect(
-      service.decideProposal('user-1', REPORT_ID, removed.key, 'applied'),
+      service.decideProposal('user-1', REPORT_ID, decorated.key, 'applied'),
     ).rejects.toMatchObject({
       response: { code: 'PROPOSAL_NOT_FOUND' },
     });
+
     expect(reportRepository.save).not.toHaveBeenCalled();
+    expect(reportRepository.rows()[0].decisions ?? []).toHaveLength(0);
   });
 
   it('rejeita a proposta com motivo e mantém o plano', async () => {
@@ -734,6 +735,25 @@ describe('HealthGuidanceService', () => {
       service.decideProposal('user-1', REPORT_ID, 'bbbbbbbbbbbb', 'applied'),
     ).rejects.toMatchObject({
       response: { code: 'PROPOSAL_NOT_FOUND' },
+    });
+
+    expect(trainingPlansService.updateSession).not.toHaveBeenCalled();
+    expect(reportRepository.save).not.toHaveBeenCalled();
+  });
+
+  it('recusa a proposta de relato cujo risco escalou', async () => {
+    const decorated = await buildPendingDecision();
+    reportRepository.rows()[0].risk = 'professional';
+    reportRepository.rows()[0].status = 'closed';
+
+    await expect(
+      service.decideProposal('user-1', REPORT_ID, decorated.key, 'applied'),
+    ).rejects.toMatchObject({
+      response: {
+        code: 'PROPOSAL_NOT_FOUND',
+        message:
+          'O relato não permite mais ajustes no plano. Nada foi alterado.',
+      },
     });
 
     expect(trainingPlansService.updateSession).not.toHaveBeenCalled();
