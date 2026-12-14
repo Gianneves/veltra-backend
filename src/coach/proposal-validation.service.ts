@@ -238,16 +238,11 @@ export class ProposalValidationService {
         );
 
       if (!result.proposal) {
-        const rejection = result.rejection ?? {
-          code: 'NO_REST_DAY' as const,
-          message:
-            'Não encontrei um dia de descanso futuro para a sessão de retorno. Nada foi alterado.',
-        };
         return {
           rejection: {
             session: null,
-            code: rejection.code,
-            message: rejection.message,
+            code: result.rejection.code,
+            message: result.rejection.message,
           },
         };
       }

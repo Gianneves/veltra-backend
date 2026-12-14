@@ -151,12 +151,37 @@ function createSessionRepository(initial: StoredSession[] = []) {
 
   return {
     rows: () => rows,
-    find: jest.fn((options?: { where?: { plan?: { userId?: string } } }) => {
-      const userId = options?.where?.plan?.userId;
-      return Promise.resolve(
-        rows.filter((row) => !userId || row.plan.userId === userId),
-      );
-    }),
+    find: jest.fn(
+      (options?: {
+        where?: {
+          plan?: { userId?: string; weekStart?: unknown };
+        };
+      }) => {
+        const planWhere = options?.where?.plan;
+        const userId = planWhere?.userId;
+        const weekStart = planWhere?.weekStart;
+        return Promise.resolve(
+          rows.filter((row) => {
+            if (userId && row.plan.userId !== userId) return false;
+            if (weekStart instanceof FindOperator) {
+              const type =
+                (weekStart as unknown as { _type?: string })._type ??
+                (weekStart as unknown as { type?: string }).type;
+              if (type === 'in') {
+                const values = weekStart.value as unknown[];
+                return values.includes(row.plan.weekStart);
+              }
+            } else if (
+              typeof weekStart === 'string' &&
+              row.plan.weekStart !== weekStart
+            ) {
+              return false;
+            }
+            return true;
+          }),
+        );
+      },
+    ),
     findOne: jest.fn(
       (options?: { where?: { id?: string; plan?: { userId?: string } } }) => {
         const id = options?.where?.id;
@@ -1190,6 +1215,14 @@ describe('HealthGuidanceService', () => {
           dayOrder: todayOrder(),
           type: 'rest',
           weekOffset: 0,
+        }),
+        sessionRow({
+          id: 'rest-later-week',
+          planId: 'plan-later',
+          day: 'Seg',
+          dayOrder: 0,
+          type: 'rest',
+          weekOffset: 2,
         }),
       ],
     );

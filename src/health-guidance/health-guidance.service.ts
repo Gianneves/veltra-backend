@@ -10,7 +10,7 @@ import { AiService } from 'src/ai/ai.service';
 import { hasHealthSignal } from 'src/ai/model-router';
 import { CoachMessage } from 'src/coach/entities/coach-message.entity';
 import type { ValidatedProposal } from 'src/coach/proposal-validation.service';
-import { assessDistanceForAge, planAgeAdjustment } from 'src/health/age-policy';
+import { assessDistanceForAge } from 'src/health/age-policy';
 import { AthleteProfileService } from 'src/training-plans/athlete-profile.service';
 import { TrainingSession } from 'src/training-plans/entities/training-session.entity';
 import { TrainingPlansService } from 'src/training-plans/training-plans.service';
@@ -55,9 +55,8 @@ const INVALID_CONVERSATION_MESSAGE =
   'conversationId deve ser o identificador da conversa do relato.';
 const REPORT_NOT_FOUND_MESSAGE = 'Relato não encontrado.';
 
+// Distância fixa de 3 km, dentro do clamp de 2 a 5 km da spec (§2.6).
 const RETURN_SESSION_DISTANCE_METERS = 3000;
-const RETURN_SESSION_MIN_METERS = 2000;
-const RETURN_SESSION_MAX_METERS = 5000;
 const RETURN_SESSION_MIN_PACE = 320;
 const RETURN_SESSION_MAX_PACE = 540;
 const RETURN_SESSION_FALLBACK_PACE = 420;
@@ -73,10 +72,9 @@ export interface ReturnSessionRejection {
   message: string;
 }
 
-export interface ReturnSessionProposalResult {
-  proposal?: ValidatedProposal;
-  rejection?: ReturnSessionRejection;
-}
+export type ReturnSessionProposalResult =
+  | { proposal: ValidatedProposal; rejection?: undefined }
+  | { proposal?: undefined; rejection: ReturnSessionRejection };
 
 @Injectable()
 export class HealthGuidanceService {
@@ -241,11 +239,7 @@ export class HealthGuidanceService {
     if (age !== undefined) {
       const distanceKm = RETURN_SESSION_DISTANCE_METERS / 1000;
       const assessment = assessDistanceForAge(distanceKm, age);
-      const adjustment = planAgeAdjustment(age);
-      const exceedsAgeCap =
-        adjustment?.maxLongRunKm !== undefined &&
-        distanceKm > adjustment.maxLongRunKm;
-      if (!assessment.allowed || exceedsAgeCap) {
+      if (!assessment.allowed) {
         return {
           rejection: {
             code: 'AGE_CAP',
@@ -256,11 +250,6 @@ export class HealthGuidanceService {
     }
 
     const rest = chosen.session;
-    const plannedDistance = clampMeters(
-      RETURN_SESSION_DISTANCE_METERS,
-      RETURN_SESSION_MIN_METERS,
-      RETURN_SESSION_MAX_METERS,
-    );
     const plannedPace = this.resolveReturnSessionPace(inRange, rest.planId);
 
     return {
@@ -276,7 +265,7 @@ export class HealthGuidanceService {
         },
         changes: {
           type: 'recovery',
-          plannedDistance,
+          plannedDistance: RETURN_SESSION_DISTANCE_METERS,
           plannedPace,
           notes: RETURN_SESSION_NOTE,
         },
@@ -558,10 +547,6 @@ function sessionDate(weekStart: string, dayOrder: number): Date {
 
 function clampNumber(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
-}
-
-function clampMeters(value: number, min: number, max: number): number {
-  return clampNumber(value, min, max);
 }
 
 function isUuid(value: string): boolean {
