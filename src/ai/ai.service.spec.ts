@@ -374,6 +374,27 @@ describe('AiService', () => {
     expect(review?.malformedProposals).toBe(false);
   });
 
+  it('recusa return_session no parser do balanço semanal', async () => {
+    provider.complete.mockResolvedValueOnce(
+      result(
+        JSON.stringify({
+          ...JSON.parse(WEEKLY_REVIEW_JSON),
+          proposals: [
+            {
+              kind: 'return_session',
+              reason: 'Voltar leve depois do desconforto',
+            },
+          ],
+        }),
+      ),
+    );
+
+    const review = await service.generateWeeklyReview('contexto');
+
+    expect(review?.proposals).toEqual([]);
+    expect(review?.malformedProposals).toBe(true);
+  });
+
   it('marca o bloco como malformado quando nenhuma proposta é válida', async () => {
     provider.complete.mockResolvedValueOnce(
       result(
@@ -900,6 +921,21 @@ describe('splitCoachReply', () => {
 
     expect(result.proposals).toHaveLength(5);
     expect(result.malformed).toBe(true);
+  });
+
+  it('interpreta return_session sem sessão e mantém kind e motivo', () => {
+    const result = splitCoachReply(
+      'Vamos voltar com calma.\n<proposta>{"kind":"return_session","reason":"Voltar leve depois do desconforto","session":2,"changes":{"type":"recovery","plannedDistance":9000,"plannedPace":300,"day":"Qua"}}</proposta>',
+    );
+
+    expect(result.text).toBe('Vamos voltar com calma.');
+    expect(result.malformed).toBe(false);
+    expect(result.proposal).toEqual({
+      kind: 'return_session',
+      changes: {},
+      reason: 'Voltar leve depois do desconforto',
+    });
+    expect(result.proposal).not.toHaveProperty('session');
   });
 
   it('tolerates code fences and trailing commas in the block', () => {

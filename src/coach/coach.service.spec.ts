@@ -120,7 +120,10 @@ describe('CoachService', () => {
     attachReport: jest.Mock;
     classifyReport: jest.Mock;
     allowsPlanProposals: jest.Mock;
+    decorateProposals: jest.Mock;
+    recordGuidanceMessage: jest.Mock;
     deleteReportsForConversations: jest.Mock;
+    buildReturnSessionProposal: jest.Mock;
   };
   let redis: ReturnType<typeof fakeRedis>;
 
@@ -210,6 +213,7 @@ describe('CoachService', () => {
       ),
       recordGuidanceMessage: jest.fn().mockResolvedValue(undefined),
       deleteReportsForConversations: jest.fn().mockResolvedValue(undefined),
+      buildReturnSessionProposal: jest.fn(),
     };
     redis = fakeRedis();
     aiService = {
@@ -1358,6 +1362,44 @@ describe('CoachService', () => {
     expect(result.proposals).toHaveLength(1);
     expect(result.proposals[0].changes.plannedDistance).toBe(11000);
     expect(result.message.content).not.toContain('não gerei nenhuma mudança');
+    const retryPrompt = (
+      aiService.generateCoachReplyStream.mock.calls[1] as [string, ...unknown[]]
+    )[0];
+    expect(retryPrompt).not.toContain('"kind":"return_session"');
+  });
+
+  it('instrui return_session na retentativa só dentro do relato', async () => {
+    healthGuidanceService.attachReport.mockResolvedValue(healthReport());
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ risk: 'self_care' }),
+    );
+    aiService.generateCoachReplyStream
+      .mockResolvedValueOnce({
+        text: 'Vou ajustar com calma. Clique em Aplicar para salvar.',
+        proposal: null,
+        proposals: [],
+        malformed: false,
+      })
+      .mockResolvedValueOnce({
+        text: '',
+        proposal: null,
+        proposals: [],
+        malformed: false,
+      });
+
+    await service.streamMessage(
+      'user-1',
+      'Senti um desconforto leve no fim da corrida.',
+      'conv-1',
+      jest.fn(),
+    );
+
+    expect(aiService.generateCoachReplyStream).toHaveBeenCalledTimes(2);
+    const retryPrompt = (
+      aiService.generateCoachReplyStream.mock.calls[1] as [string, ...unknown[]]
+    )[0];
+    expect(retryPrompt).toContain('"kind":"return_session"');
+    expect(retryPrompt).toContain('sem session, dia, distância ou pace');
   });
 
   it('keeps the fallback note when the retry also yields nothing', async () => {
@@ -1648,6 +1690,80 @@ describe('CoachService', () => {
     expect(prompt).toContain('classificado como cuidado leve');
     expect(prompt).toContain('pode propor ajuste no plano');
     expect(prompt).toContain('sem diagnóstico, prescrição ou tratamento');
+    expect(prompt).toContain(
+      '{"kind":"return_session","reason":"motivo curto"}',
+    );
+    expect(prompt).toContain('sem dia, distância ou pace');
+  });
+
+  it('expõe a proposta de retorno do relato com `kind`, `key` e `reportId`', async () => {
+    healthGuidanceService.attachReport.mockResolvedValue(healthReport());
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ risk: 'self_care' }),
+    );
+    healthGuidanceService.buildReturnSessionProposal.mockResolvedValue({
+      proposal: {
+        kind: 'return_session',
+        sessionId: 'rest-1',
+        planId: 'plan-1',
+        before: {
+          day: 'Qua',
+          type: 'rest',
+          plannedDistance: 0,
+          plannedPace: 0,
+        },
+        changes: {
+          type: 'recovery',
+          plannedDistance: 3000,
+          plannedPace: 420,
+          notes:
+            'Sessão de retorno: corra leve para sentir como o corpo responde antes de retomar o plano.',
+        },
+        reason: 'Voltar leve',
+      },
+    });
+    aiService.generateCoachReplyStream.mockResolvedValue({
+      text: 'Podemos voltar com uma sessão leve.',
+      proposal: {
+        kind: 'return_session',
+        changes: {},
+        reason: 'Voltar leve',
+      },
+      proposals: [
+        {
+          kind: 'return_session',
+          changes: {},
+          reason: 'Voltar leve',
+        },
+      ],
+      malformed: false,
+    });
+
+    const result = await service.streamMessage(
+      'user-1',
+      'Senti um desconforto leve no fim da corrida.',
+      'conv-1',
+      jest.fn(),
+    );
+
+    expect(result.proposals).toHaveLength(1);
+    expect(result.proposals[0]).toMatchObject({
+      kind: 'return_session',
+      sessionId: 'rest-1',
+      planId: 'plan-1',
+      reportId: 'report-1',
+      before: { day: 'Qua', type: 'rest' },
+      changes: {
+        type: 'recovery',
+        plannedDistance: 3000,
+        plannedPace: 420,
+      },
+      reason: 'Voltar leve',
+    });
+    expect(result.proposals[0]).toMatchObject({
+      key: expect.stringMatching(/^[0-9a-f]{12}$/) as string,
+    });
+    expect(result.proposals[0]).not.toHaveProperty('session');
   });
 
   it('recusa sessão concluída hoje na proposta do relato como `PAST_OR_REST`', async () => {

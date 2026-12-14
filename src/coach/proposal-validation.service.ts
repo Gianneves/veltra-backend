@@ -3,6 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import type { CoachProposal } from 'src/ai/ai.service';
 import { assessDistanceForAge, planAgeAdjustment } from 'src/health/age-policy';
+import { HealthGuidanceService } from 'src/health-guidance/health-guidance.service';
 import { AthleteProfileService } from 'src/training-plans/athlete-profile.service';
 import {
   TRAINING_SESSION_DAYS,
@@ -30,7 +31,8 @@ export type ProposalRejectionCode =
   | 'AGE_CAP'
   | 'EMPTY_CHANGES'
   | 'MALFORMED'
-  | 'DAY_COLLISION';
+  | 'DAY_COLLISION'
+  | 'NO_REST_DAY';
 
 export interface ProposalRejection {
   session: number | null;
@@ -45,6 +47,12 @@ const MAX_NOTES_LENGTH = 300;
 export const MALFORMED_PROPOSAL_MESSAGE =
   'Não entendi a mudança proposta (bloco inválido). Tente pedir de novo, ex.: "reduz o treino de Qua para 8 km". Nada foi alterado.';
 
+const RETURN_SESSION_OUTSIDE_REPORT_MESSAGE =
+  'A sessão de retorno só pode ser proposta no relato de orientação. Nada foi alterado.';
+
+const DUPLICATE_RETURN_SESSION_MESSAGE =
+  'Só posso propor uma sessão de retorno por resposta — considerei só a primeira. Nada foi alterado para a repetição.';
+
 export interface ProposalValidationContext {
   /**
    * Quando a validação vem do relato de orientação, sessão concluída — mesmo
@@ -52,6 +60,8 @@ export interface ProposalValidationContext {
    * continuam com o comportamento atual.
    */
   requireOpenSession?: boolean;
+  /** Só o relato de orientação aceita a proposta de sessão de retorno. */
+  allowReturnSession?: boolean;
 }
 
 @Injectable()
@@ -60,6 +70,7 @@ export class ProposalValidationService {
     @InjectRepository(TrainingSession)
     private readonly sessionRepository: Repository<TrainingSession>,
     private readonly athleteProfileService: AthleteProfileService,
+    private readonly healthGuidanceService: HealthGuidanceService,
   ) {}
 
   async validateProposals(
@@ -73,18 +84,25 @@ export class ProposalValidationService {
   }> {
     const proposals: ValidatedProposal[] = [];
     const rejections: ProposalRejection[] = [];
-    const seenSessions = new Set<number>();
+    const seenSessions = new Set<number | 'return_session'>();
 
     for (const item of rawProposals) {
-      if (seenSessions.has(item.session)) {
+      const isReturnSession = item.kind === 'return_session';
+      const sessionKey: number | 'return_session' = isReturnSession
+        ? 'return_session'
+        : (item.session as number);
+
+      if (seenSessions.has(sessionKey)) {
         rejections.push({
-          session: item.session,
+          session: isReturnSession ? null : (item.session ?? null),
           code: 'MALFORMED',
-          message: `Sessão [${item.session}] repetida no mesmo pedido — considerei só a primeira. Nada foi alterado para a repetição.`,
+          message: isReturnSession
+            ? DUPLICATE_RETURN_SESSION_MESSAGE
+            : `Sessão [${item.session}] repetida no mesmo pedido — considerei só a primeira. Nada foi alterado para a repetição.`,
         });
         continue;
       }
-      seenSessions.add(item.session);
+      seenSessions.add(sessionKey);
 
       const validated = await this.validateSingleProposal(
         userId,
@@ -179,7 +197,7 @@ export class ProposalValidationService {
               !items.some((other) => other.sessionId === s.id),
           );
           rejections.push({
-            session: item.session,
+            session: item.session ?? null,
             code: 'DAY_COLLISION',
             message: occupant
               ? `Sessão [${item.session}]: não propus mover para ${day} porque esse dia já tem treino no plano. Para trocar, preciso mover a outra sessão junto (swap) ou transformar um dos dois em descanso. Nada foi alterado.`
@@ -205,10 +223,34 @@ export class ProposalValidationService {
       code: ProposalRejectionCode,
       message: string,
     ): { rejection: ProposalRejection } => ({
-      rejection: { session: proposal.session, code, message },
+      rejection: { session: proposal.session ?? null, code, message },
     });
 
-    const sessionId = proposalSessions.get(proposal.session);
+    if (proposal.kind === 'return_session') {
+      if (!context.allowReturnSession) {
+        return fail('MALFORMED', RETURN_SESSION_OUTSIDE_REPORT_MESSAGE);
+      }
+
+      const result =
+        await this.healthGuidanceService.buildReturnSessionProposal(
+          userId,
+          proposal.reason,
+        );
+
+      if (!result.proposal) {
+        return {
+          rejection: {
+            session: null,
+            code: result.rejection.code,
+            message: result.rejection.message,
+          },
+        };
+      }
+
+      return { proposal: result.proposal };
+    }
+
+    const sessionId = proposalSessions.get(proposal.session as number);
     if (!sessionId) {
       return fail(
         'INVALID_SESSION',

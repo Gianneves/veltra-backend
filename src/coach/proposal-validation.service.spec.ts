@@ -1,5 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { HealthGuidanceService } from 'src/health-guidance/health-guidance.service';
 import { AthleteProfileService } from 'src/training-plans/athlete-profile.service';
 import { TrainingSession } from 'src/training-plans/entities/training-session.entity';
 import { ProposalValidationService } from './proposal-validation.service';
@@ -41,6 +42,7 @@ describe('ProposalValidationService', () => {
   let service: ProposalValidationService;
   let sessionRepository: { find: jest.Mock; findOne: jest.Mock };
   let athleteProfileService: { getAge: jest.Mock };
+  let healthGuidanceService: { buildReturnSessionProposal: jest.Mock };
 
   beforeEach(async () => {
     sessionRepository = {
@@ -48,6 +50,29 @@ describe('ProposalValidationService', () => {
       findOne: jest.fn(),
     };
     athleteProfileService = { getAge: jest.fn().mockResolvedValue(undefined) };
+    healthGuidanceService = {
+      buildReturnSessionProposal: jest.fn().mockResolvedValue({
+        proposal: {
+          kind: 'return_session',
+          sessionId: 'rest-1',
+          planId: 'plan-1',
+          before: {
+            day: 'Qua',
+            type: 'rest',
+            plannedDistance: 0,
+            plannedPace: 0,
+          },
+          changes: {
+            type: 'recovery',
+            plannedDistance: 3000,
+            plannedPace: 420,
+            notes:
+              'Sessão de retorno: corra leve para sentir como o corpo responde antes de retomar o plano.',
+          },
+          reason: 'Voltar leve',
+        },
+      }),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -57,6 +82,7 @@ describe('ProposalValidationService', () => {
           useValue: sessionRepository,
         },
         { provide: AthleteProfileService, useValue: athleteProfileService },
+        { provide: HealthGuidanceService, useValue: healthGuidanceService },
       ],
     }).compile();
 
@@ -272,6 +298,82 @@ describe('ProposalValidationService', () => {
           'Sessão [1] já foi concluída e não pode ser alterada. Posso ajustar só treinos futuros e não concluídos. Nada foi alterado.',
       },
     ]);
+  });
+
+  it('aceita uma return_session no relato e recusa a segunda ou fora do contexto', async () => {
+    const allowed = await service.validateProposals(
+      'user-1',
+      [
+        {
+          kind: 'return_session',
+          changes: {},
+          reason: 'Voltar leve',
+        },
+        {
+          kind: 'return_session',
+          changes: {},
+          reason: 'Outra tentativa',
+        },
+      ],
+      new Map(),
+      { allowReturnSession: true },
+    );
+
+    expect(allowed.proposals).toHaveLength(1);
+    expect(allowed.proposals[0]).toMatchObject({
+      kind: 'return_session',
+      sessionId: 'rest-1',
+      planId: 'plan-1',
+      before: { day: 'Qua', type: 'rest' },
+      changes: { type: 'recovery', plannedDistance: 3000 },
+      reason: 'Voltar leve',
+    });
+    expect(allowed.rejections).toHaveLength(1);
+    expect(allowed.rejections[0]).toMatchObject({
+      session: null,
+      code: 'MALFORMED',
+    });
+    expect(
+      healthGuidanceService.buildReturnSessionProposal,
+    ).toHaveBeenCalledTimes(1);
+
+    healthGuidanceService.buildReturnSessionProposal.mockClear();
+    const outside = await service.validateProposals(
+      'user-1',
+      [{ kind: 'return_session', changes: {}, reason: 'Voltar leve' }],
+      new Map(),
+    );
+
+    expect(outside.proposals).toEqual([]);
+    expect(outside.rejections).toEqual([
+      {
+        session: null,
+        code: 'MALFORMED',
+        message: expect.stringContaining('relato de orientação') as string,
+      },
+    ]);
+    expect(
+      healthGuidanceService.buildReturnSessionProposal,
+    ).not.toHaveBeenCalled();
+  });
+
+  it('devolve a rejeição do resolvedor sem chamar a edição de sessão', async () => {
+    for (const code of ['NO_REST_DAY', 'AGE_CAP']) {
+      const message = `Recusa específica de ${code}`;
+      healthGuidanceService.buildReturnSessionProposal.mockResolvedValueOnce({
+        rejection: { code, message },
+      });
+
+      const result = await service.validateProposals(
+        'user-1',
+        [{ kind: 'return_session', changes: {}, reason: 'Voltar leve' }],
+        new Map(),
+        { allowReturnSession: true },
+      );
+
+      expect(result.proposals).toEqual([]);
+      expect(result.rejections).toEqual([{ session: null, code, message }]);
+    }
   });
 
   it('mantém a sessão concluída de hoje alterável sem relato', async () => {

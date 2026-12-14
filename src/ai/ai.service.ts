@@ -56,7 +56,8 @@ export interface WeeklyReviewResult {
 }
 
 export interface CoachProposal {
-  session: number;
+  kind?: 'session_change' | 'return_session';
+  session?: number;
   changes: {
     type?: string;
     plannedDistance?: number;
@@ -110,20 +111,41 @@ function sanitizeChanges(raw: unknown): CoachProposal['changes'] {
   return changes;
 }
 
-function parseProposalItem(raw: unknown): CoachProposal | null {
+function parseProposalItem(
+  raw: unknown,
+  allowReturnSession: boolean,
+): CoachProposal | null {
   if (!raw || typeof raw !== 'object') return null;
   const parsed = raw as {
+    kind?: unknown;
     session?: unknown;
     changes?: unknown;
     reason?: unknown;
   };
+  const reason = typeof parsed.reason === 'string' ? parsed.reason : '';
+
+  if (parsed.kind === 'return_session') {
+    if (!allowReturnSession) return null;
+    // O servidor escolhe o descanso, a distância e o pace: campos que o
+    // modelo tenha enviado junto são descartados.
+    return {
+      kind: 'return_session',
+      changes: {},
+      reason,
+    };
+  }
+
+  if (parsed.kind !== undefined && parsed.kind !== 'session_change') {
+    return null;
+  }
+
   if (typeof parsed.session !== 'number' || !Number.isFinite(parsed.session)) {
     return null;
   }
   return {
     session: parsed.session,
     changes: sanitizeChanges(parsed.changes),
-    reason: typeof parsed.reason === 'string' ? parsed.reason : '',
+    reason,
   };
 }
 
@@ -138,6 +160,7 @@ function cleanProposalBlock(block: string): string {
 function parseProposalItems(
   raw: unknown,
   strict = true,
+  allowReturnSession = true,
 ): {
   proposals: CoachProposal[];
   malformed: boolean;
@@ -147,7 +170,7 @@ function parseProposalItems(
   let discarded = 0;
 
   for (const item of items.slice(0, MAX_COACH_PROPOSALS)) {
-    const parsed = parseProposalItem(item);
+    const parsed = parseProposalItem(item, allowReturnSession);
     if (parsed) {
       proposals.push(parsed);
     } else {
@@ -687,7 +710,7 @@ Regras: escolha apenas ids presentes em "candidatos"; prefira o candidato com ma
       const { proposals, malformed } =
         parsed.proposals === undefined || parsed.proposals === null
           ? { proposals: [], malformed: false }
-          : parseProposalItems(parsed.proposals, false);
+          : parseProposalItems(parsed.proposals, false, false);
 
       return {
         content: {
