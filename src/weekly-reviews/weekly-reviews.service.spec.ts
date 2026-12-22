@@ -53,6 +53,7 @@ const easy = {
 const plan = {
   id: 'plan-1',
   userId: 'user-1',
+  goalId: 'goal-1',
   weekStart: WEEK_START_ISO,
   focus: 'Base',
   coachNotes: 'Semana de base',
@@ -62,6 +63,7 @@ const plan = {
 const previousPlan = {
   id: 'plan-prev',
   userId: 'user-1',
+  goalId: 'goal-1',
   weekStart: PREV_WEEK_START_ISO,
   focus: 'Base',
   coachNotes: null,
@@ -71,6 +73,7 @@ const previousPlan = {
 const nextPlan = {
   id: 'plan-2',
   userId: 'user-1',
+  goalId: 'goal-1',
   weekStart: NEXT_WEEK_START_ISO,
   focus: 'Progressão',
   coachNotes: null,
@@ -154,6 +157,20 @@ const aiContent = {
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
+const activeGoal = {
+  id: 'goal-1',
+  userId: 'user-1',
+  title: 'Meta de teste',
+  targetDistance: 10000,
+  targetDate: '2026-12-20',
+  discipline: 'Corrida de rua',
+  currentProgress: 0,
+  status: 'active',
+  daysPerWeek: 4,
+  longRunDay: 'Sáb',
+  threeKmTime: 0,
+} as Goal;
+
 describe('WeeklyReviewsService', () => {
   let service: WeeklyReviewsService;
   let reviewRepository: {
@@ -181,7 +198,13 @@ describe('WeeklyReviewsService', () => {
     reviewRepository = {
       findOne: jest.fn(
         (options: {
-          where: { planId?: string; userId: string; id?: string };
+          where: {
+            planId?: string;
+            userId: string;
+            id?: string;
+            plan?: { goalId: string };
+          };
+          order?: { weekStart: string };
         }) => {
           if (!storedReview) return Promise.resolve(null);
           const { where } = options;
@@ -197,6 +220,17 @@ describe('WeeklyReviewsService', () => {
             return Promise.resolve(
               storedReview.planId === where.planId &&
                 storedReview.userId === where.userId
+                ? storedReview
+                : null,
+            );
+          }
+          if (where.plan?.goalId) {
+            const reviewPlan = [plan, previousPlan, nextPlan].find(
+              (item) => item.id === storedReview?.planId,
+            );
+            return Promise.resolve(
+              storedReview.userId === where.userId &&
+                reviewPlan?.goalId === where.plan.goalId
                 ? storedReview
                 : null,
             );
@@ -240,26 +274,41 @@ describe('WeeklyReviewsService', () => {
     planRepository = {
       findOne: jest.fn(
         (options: {
-          where: { id?: string; userId: string; weekStart?: string };
+          where: {
+            id?: string;
+            userId: string;
+            weekStart?: string;
+            goalId?: string;
+          };
         }) => {
-          if (options.where.userId !== plan.userId)
-            return Promise.resolve(null);
+          const { where } = options;
           const plans = [plan, previousPlan];
-          if (options.where.id) {
-            return Promise.resolve(
-              plans.find((item) => item.id === options.where.id) ?? null,
-            );
-          }
           return Promise.resolve(
-            plans.find((item) => item.weekStart === options.where.weekStart) ??
-              null,
+            plans.find(
+              (item) =>
+                item.userId === where.userId &&
+                (where.id === undefined || item.id === where.id) &&
+                (where.weekStart === undefined ||
+                  item.weekStart === where.weekStart) &&
+                (where.goalId === undefined || item.goalId === where.goalId),
+            ) ?? null,
           );
         },
       ),
       find: jest.fn().mockResolvedValue([]),
     };
     activityRepository = { find: jest.fn().mockResolvedValue([activity]) };
-    goalRepository = { findOne: jest.fn().mockResolvedValue(null) };
+    goalRepository = {
+      findOne: jest.fn(
+        (options: { where: { userId: string; status: string } }) =>
+          Promise.resolve(
+            options.where?.userId === 'user-1' &&
+              options.where?.status === 'active'
+              ? activeGoal
+              : null,
+          ),
+      ),
+    };
     athleteProfileService = {
       build: jest.fn().mockResolvedValue(profile),
     };
@@ -1263,5 +1312,302 @@ describe('WeeklyReviewsService', () => {
     const after = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
     expect(after.state).toBe('no_plan');
     expect(after.review).toBeNull();
+  });
+
+  it('semana fora do plano vigente devolve no_plan no GET e NO_PLAN no POST sem chamar a IA', async () => {
+    const outsidePlans = [
+      { ...plan, id: 'plan-old-goal', goalId: 'goal-old' },
+      { ...plan, id: 'plan-null-goal', goalId: null },
+      {
+        ...plan,
+        id: 'plan-future-old-goal',
+        goalId: 'goal-inactive',
+        weekStart: NEXT_WEEK_START_ISO,
+      },
+    ] as TrainingPlan[];
+
+    for (const outside of outsidePlans) {
+      planRepository.findOne.mockResolvedValue(outside);
+
+      const read = await service.getForWeek('user-1', outside.weekStart, NOW);
+      expect(read.state).toBe('no_plan');
+      expect(read.review).toBeNull();
+
+      await expect(
+        service.generateForWeek('user-1', outside.weekStart, NOW),
+      ).rejects.toMatchObject({ response: { code: 'NO_PLAN' } });
+    }
+
+    expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
+    expect(redisService.setNx).not.toHaveBeenCalled();
+  });
+
+  it('sem meta ativa, leitura e pedido não usam plano órfão nem chamam a IA', async () => {
+    goalRepository.findOne.mockResolvedValue(null);
+
+    const read = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    expect(read.state).toBe('no_plan');
+    expect(read.review).toBeNull();
+
+    await expect(
+      service.generateForWeek('user-1', WEEK_START_ISO, NOW),
+    ).rejects.toMatchObject({ response: { code: 'NO_PLAN' } });
+
+    const latest = await service.getLatest('user-1', NOW);
+    expect(latest.review).toBeNull();
+    expect(latest.weekStart).toBeNull();
+    expect(latest.currentWeek).toEqual({
+      weekStart: WEEK_START_ISO,
+      hasPlan: false,
+      state: 'no_plan',
+    });
+
+    expect(planRepository.findOne).not.toHaveBeenCalled();
+    expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
+    expect(redisService.setNx).not.toHaveBeenCalled();
+  });
+
+  it('latest ignora revisões de planos fora do plano vigente e escolhe a mais recente do plano vigente', async () => {
+    const olderWeekStart = new Date(2026, 10, 16).toISOString();
+    const olderPlan = {
+      ...previousPlan,
+      id: 'plan-active-older',
+      weekStart: olderWeekStart,
+    } as TrainingPlan;
+    const newerPlan = {
+      ...previousPlan,
+      id: 'plan-active-newer',
+      weekStart: PREV_WEEK_START_ISO,
+    } as TrainingPlan;
+    const orphanPlan = {
+      ...plan,
+      id: 'plan-orphan-newest',
+      goalId: 'goal-old',
+      weekStart: WEEK_START_ISO,
+    } as TrainingPlan;
+    const plansById = new Map(
+      [olderPlan, newerPlan, orphanPlan].map((item) => [item.id, item]),
+    );
+    const reviews = [
+      {
+        id: 'review-active-older',
+        userId: 'user-1',
+        planId: olderPlan.id,
+        weekStart: olderWeekStart,
+        status: 'final',
+        content: { ...aiContent, achievements: [] },
+        proposals: [],
+        decisions: [],
+        generatedAt: NOW,
+        finalizedAt: AFTER_WEEK,
+        updatedAt: NOW,
+      },
+      {
+        id: 'review-active-newer',
+        userId: 'user-1',
+        planId: newerPlan.id,
+        weekStart: PREV_WEEK_START_ISO,
+        status: 'final',
+        content: { ...aiContent, achievements: [] },
+        proposals: [],
+        decisions: [],
+        generatedAt: NOW,
+        finalizedAt: AFTER_WEEK,
+        updatedAt: NOW,
+      },
+      {
+        id: 'review-orphan-newest',
+        userId: 'user-1',
+        planId: orphanPlan.id,
+        weekStart: WEEK_START_ISO,
+        status: 'final',
+        content: { ...aiContent, achievements: [] },
+        proposals: [],
+        decisions: [],
+        generatedAt: NOW,
+        finalizedAt: AFTER_WEEK,
+        updatedAt: NOW,
+      },
+    ] as WeeklyReview[];
+    planRepository.findOne.mockImplementation(
+      (options: { where: { id?: string } }) => {
+        if (options.where.id) {
+          return Promise.resolve(plansById.get(options.where.id) ?? null);
+        }
+        return Promise.resolve(null);
+      },
+    );
+    reviewRepository.findOne.mockImplementation(
+      (options: {
+        where: { userId: string; plan?: { goalId: string } };
+        order?: { weekStart: string };
+      }) => {
+        const { where, order } = options;
+        if (where.plan?.goalId) {
+          const active = reviews
+            .filter(
+              (item) =>
+                item.userId === where.userId &&
+                plansById.get(item.planId)?.goalId === where.plan?.goalId,
+            )
+            .sort((a, b) =>
+              order?.weekStart === 'DESC'
+                ? b.weekStart.localeCompare(a.weekStart)
+                : a.weekStart.localeCompare(b.weekStart),
+            );
+          return Promise.resolve(active[0] ?? null);
+        }
+        return Promise.resolve(null);
+      },
+    );
+
+    const result = await service.getLatest('user-1', NOW);
+
+    expect(result.weekStart).toBe(PREV_WEEK_START_ISO);
+    expect(result.review?.id).toBe('review-active-newer');
+    expect(result.currentWeek).toEqual({
+      weekStart: WEEK_START_ISO,
+      hasPlan: false,
+      state: 'no_plan',
+    });
+    expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
+  });
+
+  it('currentWeek.hasPlan reflete o plano vigente', async () => {
+    const offPlan = { ...plan, id: 'plan-off', goalId: 'goal-old' };
+    planRepository.findOne.mockResolvedValueOnce(offPlan);
+
+    const off = await service.getLatest('user-1', NOW);
+
+    expect(off.currentWeek).toEqual({
+      weekStart: WEEK_START_ISO,
+      hasPlan: false,
+      state: 'no_plan',
+    });
+    expect(off.review).toBeNull();
+    expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
+
+    planRepository.findOne.mockResolvedValueOnce(plan);
+    const on = await service.getLatest('user-1', NOW);
+
+    expect(on.currentWeek).toEqual({
+      weekStart: WEEK_START_ISO,
+      hasPlan: true,
+      state: 'pending',
+    });
+    await flush();
+  });
+
+  it('semana passada do plano vigente continua acessível com seu balanço sem vazar outro atleta ou meta', async () => {
+    storedReview = {
+      id: 'review-prev',
+      userId: 'user-1',
+      planId: previousPlan.id,
+      weekStart: PREV_WEEK_START_ISO,
+      status: 'final',
+      content: { ...aiContent, achievements: [] },
+      proposals: [],
+      decisions: [],
+      generatedAt: NOW,
+      finalizedAt: AFTER_WEEK,
+      includedActivityIds: ['activity-long'],
+      updatedAt: NOW,
+    } as WeeklyReview;
+
+    const past = await service.getForWeek('user-1', PREV_WEEK_START_ISO, NOW);
+    expect(past.state).toBe('final');
+    expect(past.review?.id).toBe('review-prev');
+    expect(past.review?.content?.overview).toBe(aiContent.overview);
+
+    const otherAthlete = await service.getForWeek(
+      'user-2',
+      PREV_WEEK_START_ISO,
+      NOW,
+    );
+    expect(otherAthlete.state).toBe('no_plan');
+    expect(otherAthlete.review).toBeNull();
+
+    planRepository.findOne.mockResolvedValueOnce({
+      ...previousPlan,
+      id: 'plan-other-goal',
+      goalId: 'goal-2',
+      sessions: [],
+    });
+    const otherGoal = await service.getForWeek(
+      'user-1',
+      PREV_WEEK_START_ISO,
+      NOW,
+    );
+    expect(otherGoal.state).toBe('no_plan');
+    expect(otherGoal.review).toBeNull();
+    expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
+  });
+
+  it('propostas e hash usam só planos da meta ativa nas semanas seguintes', async () => {
+    const orphanNext = {
+      id: 'plan-next-orphan',
+      userId: 'user-1',
+      goalId: 'goal-old',
+      weekStart: NEXT_WEEK_START_ISO,
+      focus: 'Antigo',
+      coachNotes: null,
+      sessions: [
+        {
+          id: 'orphan-tempo',
+          planId: 'plan-next-orphan',
+          day: 'Qua',
+          dayOrder: 2,
+          type: 'tempo',
+          plannedDistance: 9000,
+          plannedPace: 340,
+        },
+      ],
+    } as TrainingPlan;
+    planRepository.find.mockImplementation(
+      (options: { where: { userId: string; goalId?: string } }) =>
+        Promise.resolve(
+          [nextPlan, orphanNext].filter(
+            (item) =>
+              item.userId === options.where.userId &&
+              (options.where.goalId === undefined ||
+                item.goalId === options.where.goalId),
+          ),
+        ),
+    );
+
+    await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    await flush();
+
+    expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(1);
+    const [contextArg] = aiService.generateWeeklyReview.mock.calls[0] as [
+      string,
+    ];
+    const context = JSON.parse(contextArg) as {
+      proximasSemanas: Array<{
+        sessoes: Array<{ tipo: string; kmPlanejados: number }>;
+      }>;
+    };
+    const nextSessionTypes = context.proximasSemanas.flatMap((week) =>
+      week.sessoes.map((session) => session.tipo),
+    );
+    expect(nextSessionTypes).toContain('easy');
+    expect(nextSessionTypes).not.toContain('tempo');
+
+    const validateArgs = proposalValidationService.validateProposals.mock
+      .calls[0] as [string, unknown, Map<number, string>];
+    const targets = validateArgs[2];
+    expect([...targets.values()]).toEqual(
+      expect.arrayContaining(['next-easy', 'next-rest']),
+    );
+    expect([...targets.values()]).not.toContain('orphan-tempo');
+
+    const hashBefore = storedReview?.inputHash;
+    expect(hashBefore).toBeDefined();
+    orphanNext.sessions[0].plannedDistance = 12000;
+
+    const unchanged = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+
+    expect(unchanged.state).toBe('partial');
+    expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(1);
   });
 });

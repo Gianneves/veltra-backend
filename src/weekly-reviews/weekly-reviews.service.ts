@@ -22,6 +22,10 @@ import { planAgeAdjustment } from 'src/health/age-policy';
 import { HealthAlertsService } from 'src/health/health-alerts.service';
 import { RedisService } from 'src/redis/redis.service';
 import {
+  findActiveGoal,
+  planBelongsToActiveGoal,
+} from 'src/training-plans/active-plan';
+import {
   AthleteProfile,
   AthleteProfileService,
 } from 'src/training-plans/athlete-profile.service';
@@ -456,15 +460,24 @@ export class WeeklyReviewsService {
     };
   }
 
-  private findPlan(
+  private async findPlan(
     userId: string,
     window: WeeklyReviewWindow,
   ): Promise<TrainingPlan | null> {
-    return this.planRepository.findOne({
-      where: { userId, weekStart: window.weekStart.toISOString() },
+    const activeGoal = await findActiveGoal(this.goalRepository, userId);
+    if (!activeGoal) return null;
+
+    const plan = await this.planRepository.findOne({
+      where: {
+        userId,
+        weekStart: window.weekStart.toISOString(),
+        goalId: activeGoal.id,
+      },
       relations: ['sessions'],
       order: { sessions: { dayOrder: 'ASC' } },
     });
+
+    return plan && planBelongsToActiveGoal(plan, activeGoal) ? plan : null;
   }
 
   private async findReview(
@@ -474,9 +487,12 @@ export class WeeklyReviewsService {
     return this.reviewRepository.findOne({ where: { planId, userId } });
   }
 
-  private findLatestReview(userId: string): Promise<WeeklyReview | null> {
+  private async findLatestReview(userId: string): Promise<WeeklyReview | null> {
+    const activeGoal = await findActiveGoal(this.goalRepository, userId);
+    if (!activeGoal) return null;
+
     return this.reviewRepository.findOne({
-      where: { userId },
+      where: { userId, plan: { goalId: activeGoal.id } },
       order: { weekStart: 'DESC' },
     });
   }
@@ -650,11 +666,11 @@ export class WeeklyReviewsService {
     userId: string,
     window: WeeklyReviewWindow,
   ): Promise<WeeklyReviewInput> {
-    const goal = await this.findActiveGoal(userId);
+    const goal = await findActiveGoal(this.goalRepository, userId);
     const [profile, achievementResult, nextWeeks] = await Promise.all([
       this.athleteProfileService.build(userId, goal ?? undefined),
       this.achievementsService.getAchievements(userId),
-      this.nextWeeksFor(userId, window.weekStart),
+      this.nextWeeksFor(userId, window.weekStart, goal),
     ]);
 
     return {
@@ -665,17 +681,13 @@ export class WeeklyReviewsService {
     };
   }
 
-  private findActiveGoal(userId: string): Promise<Goal | null> {
-    return this.goalRepository.findOne({
-      where: { userId, status: 'active' },
-      order: { createdAt: 'DESC' },
-    });
-  }
-
   private async nextWeeksFor(
     userId: string,
     weekStart: Date,
+    activeGoal: Goal | null,
   ): Promise<WeeklyReviewHashWeek[]> {
+    if (!activeGoal) return [];
+
     const starts = [1, 2, 3].map((offset) => {
       const date = new Date(weekStart.getTime());
       date.setDate(date.getDate() + 7 * offset);
@@ -683,15 +695,17 @@ export class WeeklyReviewsService {
     });
 
     const plans = await this.planRepository.find({
-      where: { userId, weekStart: In(starts) },
+      where: { userId, goalId: activeGoal.id, weekStart: In(starts) },
       relations: ['sessions'],
       order: { sessions: { dayOrder: 'ASC' } },
     });
 
-    return plans.map((nextPlan) => ({
-      weekStart: nextPlan.weekStart,
-      sessions: nextPlan.sessions ?? [],
-    }));
+    return plans
+      .filter((plan) => planBelongsToActiveGoal(plan, activeGoal))
+      .map((nextPlan) => ({
+        weekStart: nextPlan.weekStart,
+        sessions: nextPlan.sessions ?? [],
+      }));
   }
 
   private currentInputHash(
