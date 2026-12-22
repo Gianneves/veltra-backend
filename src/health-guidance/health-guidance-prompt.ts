@@ -19,3 +19,22 @@ export function safetyInstructions(risk: HealthRisk): string {
 
   return 'O relato desta conversa foi classificado como cuidado leve ou excesso de treino; você pode propor ajuste no plano, sempre em pt-BR e sem diagnóstico, prescrição ou tratamento, mantendo os limites de volume, pace e idade do contexto. Para propor uma sessão de retorno no próximo dia de descanso, use no bloco <proposta> somente {"kind":"return_session","reason":"motivo curto"}, sem dia, distância ou pace — o servidor escolhe o descanso e calcula a sessão.';
 }
+
+/**
+ * Instrução da resposta do atleta ao follow-up da sessão de retorno. Não
+ * repete a pergunta e orienta o próximo passo conforme a faixa de risco.
+ */
+export function followUpAnswerInstructions(risk: HealthRisk): string {
+  const base =
+    'Esta mensagem é a resposta do atleta à pergunta sobre como se sentiu na sessão de retorno. Não repita a pergunta; diga como seguir a partir de agora.';
+
+  if (risk === 'emergency') {
+    return `${base} O relato indica urgência: oriente parar e procurar atendimento de emergência (SAMU 192), sem propor novo treino.`;
+  }
+
+  if (risk === 'professional') {
+    return `${base} O relato pede avaliação profissional: oriente procurar ajuda profissional antes de voltar a treinar, sem propor novo treino.`;
+  }
+
+  return `${base} Se o relato indicar melhora, recomende retomar o plano ou ajustar de novo; para propor um ajuste agora, use apenas {"kind":"session_change","reason":"motivo curto"} — não proponha return_session nesta resposta.`;
+}

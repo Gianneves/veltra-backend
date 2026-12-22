@@ -30,6 +30,12 @@ export class HealthGuidanceController {
     return this.healthGuidanceService.listReports(userId, query.conversationId);
   }
 
+  @Get('reports/active')
+  async activeReport(@Req() req: Request) {
+    const userId = await this.sessionService.resolveUserId(req);
+    return this.healthGuidanceService.getActiveReport(userId);
+  }
+
   @Post('reports/:reportId/proposals/:proposalKey/decision')
   @HttpCode(200)
   async decide(

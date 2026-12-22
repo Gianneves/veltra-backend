@@ -4,6 +4,7 @@ import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { FindOperator } from 'typeorm';
 import { AiService } from 'src/ai/ai.service';
 import { CoachMessage } from 'src/coach/entities/coach-message.entity';
+import { RedisService } from 'src/redis/redis.service';
 import { AthleteProfileService } from 'src/training-plans/athlete-profile.service';
 import { TrainingSession } from 'src/training-plans/entities/training-session.entity';
 import { TrainingPlansService } from 'src/training-plans/training-plans.service';
@@ -122,12 +123,28 @@ interface StoredMessage {
 
 function createMessageRepository(initial: StoredMessage[] = []) {
   const rows = initial.map((row) => ({ ...row }));
+  let sequence = 0;
 
   return {
     rows: () => rows,
     findOne: jest.fn((options: { where: Record<string, unknown> }) => {
       const found = rows.find((row) => matchesWhere(row, options.where));
       return Promise.resolve(found ?? null);
+    }),
+    create: jest.fn((value: Partial<StoredMessage>) => ({ ...value })),
+    save: jest.fn((value: Partial<StoredMessage>) => {
+      const row: StoredMessage = {
+        ...value,
+        id: value.id ?? `msg-${++sequence}`,
+        conversationId: value.conversationId ?? '',
+        role: value.role ?? 'coach',
+        content: value.content ?? '',
+        createdAt: value.createdAt ?? new Date('2026-12-14T10:00:00Z'),
+      };
+      const index = rows.findIndex((item) => item.id === row.id);
+      if (index >= 0) rows[index] = row;
+      else rows.push(row);
+      return Promise.resolve(row);
     }),
   };
 }
@@ -237,6 +254,8 @@ function sessionRow(
 
 const RETURN_SESSION_NOTE =
   'Sessão de retorno: corra leve para sentir como o corpo responde antes de retomar o plano.';
+const FOLLOW_UP_QUESTION =
+  'Como você se sentiu na sessão de retorno? A dor voltou, aumentou ou passou?';
 
 describe('HealthGuidanceService', () => {
   let service: HealthGuidanceService;
@@ -246,6 +265,7 @@ describe('HealthGuidanceService', () => {
   let athleteProfileService: { getAge: jest.Mock };
   let aiService: { assessHealthRisk: jest.Mock };
   let trainingPlansService: { updateSession: jest.Mock };
+  let redisService: { setNx: jest.Mock };
 
   async function build(
     initial: StoredReport[] = [],
@@ -254,6 +274,13 @@ describe('HealthGuidanceService', () => {
   ) {
     reportRepository = createReportRepository(initial);
     messageRepository = createMessageRepository(messages);
+    reportRepository.manager.getRepository.mockImplementation(
+      (entity: unknown) => {
+        if (entity === DiscomfortReport) return reportRepository;
+        if (entity === CoachMessage) return messageRepository;
+        throw new Error('Repositório não suportado no dublê.');
+      },
+    );
     sessionRepository = createSessionRepository(sessions);
     athleteProfileService = {
       getAge: jest.fn().mockResolvedValue(undefined),
@@ -262,6 +289,7 @@ describe('HealthGuidanceService', () => {
     trainingPlansService = {
       updateSession: jest.fn().mockResolvedValue({ id: 'session-1' }),
     };
+    redisService = { setNx: jest.fn().mockResolvedValue(true) };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -281,6 +309,7 @@ describe('HealthGuidanceService', () => {
         { provide: AthleteProfileService, useValue: athleteProfileService },
         { provide: AiService, useValue: aiService },
         { provide: TrainingPlansService, useValue: trainingPlansService },
+        { provide: RedisService, useValue: redisService },
       ],
     }).compile();
 
@@ -1429,5 +1458,452 @@ describe('HealthGuidanceService', () => {
         ?.status,
     ).toBe('awaiting_return');
     expect(messageRepository.findOne).not.toHaveBeenCalled();
+  });
+
+  it('grava uma pergunta única na primeira leitura da conversa depois da sessão de retorno concluída', async () => {
+    await build(
+      [
+        pendingReport({
+          id: REPORT_ID,
+          status: 'awaiting_return',
+          returnSessionId: 'return-1',
+        }),
+      ],
+      [],
+      [
+        sessionRow({
+          id: 'return-1',
+          planId: 'plan-1',
+          day: 'Qua',
+          dayOrder: 2,
+          type: 'recovery',
+          completed: true,
+        }),
+      ],
+    );
+
+    const [view] = await service.listReports('user-1', CONVERSATION_ID);
+
+    expect(view).toMatchObject({
+      id: REPORT_ID,
+      status: 'awaiting_follow_up',
+      question: FOLLOW_UP_QUESTION,
+    });
+    expect(view.followUpMessageId).toEqual(expect.any(String));
+    expect(view.followUpAskedAt).toEqual(expect.any(String));
+    expect(messageRepository.rows()).toHaveLength(1);
+    expect(messageRepository.rows()[0]).toMatchObject({
+      conversationId: CONVERSATION_ID,
+      role: 'coach',
+      content: FOLLOW_UP_QUESTION,
+    });
+    expect(messageRepository.rows()[0].proposals ?? null).toBeNull();
+    expect(redisService.setNx).toHaveBeenCalledWith(
+      `health-guidance:follow-up:${REPORT_ID}`,
+      expect.any(String),
+      60,
+    );
+    expect(reportRepository.rows()[0]).toMatchObject({
+      status: 'awaiting_follow_up',
+      followUpMessageId: messageRepository.rows()[0].id,
+    });
+    expect(reportRepository.rows()[0].followUpAskedAt).toBeInstanceOf(Date);
+  });
+
+  it('não duplica a pergunta na segunda leitura e mantém awaiting_follow_up', async () => {
+    await build(
+      [
+        pendingReport({
+          id: REPORT_ID,
+          status: 'awaiting_return',
+          returnSessionId: 'return-1',
+        }),
+      ],
+      [],
+      [
+        sessionRow({
+          id: 'return-1',
+          planId: 'plan-1',
+          day: 'Qua',
+          dayOrder: 2,
+          type: 'recovery',
+          completed: true,
+        }),
+      ],
+    );
+
+    await service.listReports('user-1', CONVERSATION_ID);
+    const [view] = await service.listReports('user-1', CONVERSATION_ID);
+
+    expect(view).toMatchObject({
+      status: 'awaiting_follow_up',
+      question: FOLLOW_UP_QUESTION,
+    });
+    expect(messageRepository.rows()).toHaveLength(1);
+    expect(messageRepository.save).toHaveBeenCalledTimes(1);
+    expect(redisService.setNx).toHaveBeenCalledTimes(1);
+  });
+
+  it('não grava a pergunta quando a trava health-guidance:follow-up:<reportId> está ocupada', async () => {
+    await build(
+      [
+        pendingReport({
+          id: REPORT_ID,
+          status: 'awaiting_return',
+          returnSessionId: 'return-1',
+        }),
+      ],
+      [],
+      [
+        sessionRow({
+          id: 'return-1',
+          planId: 'plan-1',
+          day: 'Qua',
+          dayOrder: 2,
+          type: 'recovery',
+          completed: true,
+        }),
+      ],
+    );
+    redisService.setNx.mockResolvedValue(false);
+
+    const [view] = await service.listReports('user-1', CONVERSATION_ID);
+
+    expect(view).toMatchObject({
+      status: 'awaiting_return',
+      question: null,
+      followUpMessageId: null,
+      followUpAskedAt: null,
+    });
+    expect(messageRepository.rows()).toHaveLength(0);
+    expect(messageRepository.create).not.toHaveBeenCalled();
+    expect(redisService.setNx).toHaveBeenCalledWith(
+      `health-guidance:follow-up:${REPORT_ID}`,
+      expect.any(String),
+      60,
+    );
+  });
+
+  it('tolera Redis fora e os campos do relato impedem a duplicidade', async () => {
+    await build(
+      [
+        pendingReport({
+          id: REPORT_ID,
+          status: 'awaiting_return',
+          returnSessionId: 'return-1',
+        }),
+      ],
+      [],
+      [
+        sessionRow({
+          id: 'return-1',
+          planId: 'plan-1',
+          day: 'Qua',
+          dayOrder: 2,
+          type: 'recovery',
+          completed: true,
+        }),
+      ],
+    );
+    redisService.setNx.mockRejectedValue(new Error('redis fora'));
+
+    await service.listReports('user-1', CONVERSATION_ID);
+    const firstMessageId = messageRepository.rows()[0].id;
+    const firstAskedAt = reportRepository.rows()[0].followUpAskedAt;
+    expect(firstAskedAt).toBeInstanceOf(Date);
+
+    // Simula uma leitura concorrente que ainda viu o relato em awaiting_return
+    // depois da primeira gravação; os campos preenchidos impedem nova pergunta.
+    reportRepository.rows()[0].status = 'awaiting_return';
+    await service.listReports('user-1', CONVERSATION_ID);
+
+    expect(messageRepository.rows()).toHaveLength(1);
+    expect(messageRepository.save).toHaveBeenCalledTimes(1);
+    expect(reportRepository.rows()[0].followUpMessageId).toBe(firstMessageId);
+    expect(reportRepository.rows()[0].followUpAskedAt).toBe(firstAskedAt);
+  });
+
+  it('promove awaiting_return ao ler GET /health-guidance/reports/active', async () => {
+    await build(
+      [
+        pendingReport({
+          id: REPORT_ID,
+          status: 'awaiting_return',
+          returnSessionId: 'return-1',
+        }),
+      ],
+      [],
+      [
+        sessionRow({
+          id: 'return-1',
+          planId: 'plan-1',
+          day: 'Qua',
+          dayOrder: 2,
+          type: 'recovery',
+          completed: true,
+        }),
+      ],
+    );
+
+    const view = await service.getActiveReport('user-1');
+
+    expect(view).toMatchObject({
+      id: REPORT_ID,
+      status: 'awaiting_follow_up',
+      question: FOLLOW_UP_QUESTION,
+    });
+    expect(view?.followUpMessageId).toEqual(expect.any(String));
+    expect(messageRepository.rows()).toHaveLength(1);
+    expect(reportRepository.create).not.toHaveBeenCalled();
+  });
+
+  it('mantém awaiting_return quando a sessão de retorno ainda não foi concluída', async () => {
+    await build(
+      [
+        pendingReport({
+          id: REPORT_ID,
+          status: 'awaiting_return',
+          returnSessionId: 'return-1',
+        }),
+      ],
+      [],
+      [
+        sessionRow({
+          id: 'return-1',
+          planId: 'plan-1',
+          day: 'Qua',
+          dayOrder: 2,
+          type: 'recovery',
+          completed: false,
+        }),
+      ],
+    );
+
+    const [view] = await service.listReports('user-1', CONVERSATION_ID);
+    const active = await service.getActiveReport('user-1');
+
+    expect(view).toMatchObject({
+      status: 'awaiting_return',
+      question: null,
+      followUpMessageId: null,
+      followUpAskedAt: null,
+    });
+    expect(active).toMatchObject({
+      status: 'awaiting_return',
+      question: null,
+      followUpMessageId: null,
+    });
+    expect(messageRepository.rows()).toHaveLength(0);
+    expect(redisService.setNx).not.toHaveBeenCalled();
+  });
+
+  it('devolve o relato não fechado mais recente ou null em GET /health-guidance/reports/active sem criar relato', async () => {
+    await build();
+
+    await expect(service.getActiveReport('user-1')).resolves.toBeNull();
+    expect(reportRepository.create).not.toHaveBeenCalled();
+    expect(reportRepository.rows()).toHaveLength(0);
+
+    await build([
+      {
+        id: SECOND_REPORT_ID,
+        userId: 'user-1',
+        conversationId: CONVERSATION_ID,
+        status: 'closed',
+        risk: 'self_care',
+        createdAt: new Date('2026-12-13T10:00:00Z'),
+      },
+      {
+        id: REPORT_ID,
+        userId: 'user-1',
+        conversationId: CONVERSATION_ID,
+        status: 'guidance',
+        risk: 'self_care',
+        createdAt: new Date('2026-12-12T10:00:00Z'),
+      },
+      {
+        id: STRANGER_REPORT_ID,
+        userId: 'user-2',
+        conversationId: OTHER_CONVERSATION_ID,
+        status: 'guidance',
+        risk: 'self_care',
+        createdAt: new Date('2026-12-14T10:00:00Z'),
+      },
+    ]);
+
+    const view = await service.getActiveReport('user-1');
+
+    expect(view).toMatchObject({
+      id: REPORT_ID,
+      status: 'guidance',
+      question: null,
+    });
+    expect(reportRepository.create).not.toHaveBeenCalled();
+  });
+
+  it('fecha o relato awaiting_follow_up, grava followUpAnsweredAt e recalcula o risco na resposta', async () => {
+    await build([
+      pendingReport({
+        status: 'awaiting_follow_up',
+        risk: null,
+        followUpMessageId: 'msg-follow-up',
+        followUpAskedAt: new Date('2026-12-14T09:00:00Z'),
+      }),
+    ]);
+    aiService.assessHealthRisk.mockResolvedValue('self_care');
+
+    const report = await service.classifyReport(
+      'user-1',
+      reportRepository.rows()[0] as DiscomfortReport,
+      'A dor passou e me senti bem na sessão de retorno.',
+      [],
+    );
+
+    expect(report).toMatchObject({ status: 'closed', risk: 'self_care' });
+    expect(report.followUpAnsweredAt).toBeInstanceOf(Date);
+    expect(service.allowsPlanProposals(report)).toBe(true);
+    expect(reportRepository.save).toHaveBeenCalledTimes(1);
+  });
+
+  it('mantém o maior risco observado ao responder o follow-up', async () => {
+    await build([
+      pendingReport({
+        status: 'awaiting_follow_up',
+        risk: 'professional',
+        followUpMessageId: 'msg-follow-up',
+        followUpAskedAt: new Date('2026-12-14T09:00:00Z'),
+      }),
+    ]);
+    aiService.assessHealthRisk.mockResolvedValue('self_care');
+
+    const report = await service.classifyReport(
+      'user-1',
+      reportRepository.rows()[0] as DiscomfortReport,
+      'Hoje já estou melhor, foi só um susto.',
+      [],
+    );
+
+    expect(report).toMatchObject({
+      status: 'closed',
+      risk: 'professional',
+    });
+    expect(report.followUpAnsweredAt).toBeInstanceOf(Date);
+    expect(service.allowsPlanProposals(report)).toBe(false);
+  });
+
+  it('eleva o risco para emergency na resposta ao follow-up e fecha o relato', async () => {
+    await build([
+      pendingReport({
+        status: 'awaiting_follow_up',
+        risk: 'self_care',
+        followUpMessageId: 'msg-follow-up',
+        followUpAskedAt: new Date('2026-12-14T09:00:00Z'),
+      }),
+    ]);
+    aiService.assessHealthRisk.mockResolvedValue('emergency');
+
+    const report = await service.classifyReport(
+      'user-1',
+      reportRepository.rows()[0] as DiscomfortReport,
+      'Senti dor no peito e falta de ar depois da sessão de retorno.',
+      [],
+    );
+
+    expect(report).toMatchObject({ status: 'closed', risk: 'emergency' });
+    expect(report.followUpAnsweredAt).toBeInstanceOf(Date);
+    expect(service.allowsPlanProposals(report)).toBe(false);
+  });
+
+  it('não repete a pergunta enquanto o relato está awaiting_follow_up', async () => {
+    await build(
+      [
+        pendingReport({
+          status: 'awaiting_follow_up',
+          risk: 'self_care',
+          returnSessionId: 'return-1',
+          followUpMessageId: 'msg-1',
+          followUpAskedAt: new Date('2026-12-14T09:00:00Z'),
+        }),
+      ],
+      [
+        {
+          id: 'msg-1',
+          conversationId: CONVERSATION_ID,
+          role: 'coach',
+          content: FOLLOW_UP_QUESTION,
+          proposals: null,
+        },
+      ],
+      [
+        sessionRow({
+          id: 'return-1',
+          planId: 'plan-1',
+          day: 'Qua',
+          dayOrder: 2,
+          type: 'recovery',
+          completed: true,
+        }),
+      ],
+    );
+
+    const [first] = await service.listReports('user-1', CONVERSATION_ID);
+    const active = await service.getActiveReport('user-1');
+    const [second] = await service.listReports('user-1', CONVERSATION_ID);
+
+    expect(first).toMatchObject({
+      status: 'awaiting_follow_up',
+      question: FOLLOW_UP_QUESTION,
+    });
+    expect(active).toMatchObject({
+      status: 'awaiting_follow_up',
+      question: FOLLOW_UP_QUESTION,
+    });
+    expect(second).toMatchObject({
+      status: 'awaiting_follow_up',
+      question: FOLLOW_UP_QUESTION,
+    });
+    expect(messageRepository.rows()).toHaveLength(1);
+    expect(messageRepository.save).not.toHaveBeenCalled();
+    expect(redisService.setNx).not.toHaveBeenCalled();
+  });
+
+  it('não altera o plano ao reler o relato sem resposta', async () => {
+    await build(
+      [
+        pendingReport({
+          status: 'awaiting_follow_up',
+          risk: 'self_care',
+          returnSessionId: 'return-1',
+          followUpMessageId: 'msg-1',
+          followUpAskedAt: new Date('2026-12-14T09:00:00Z'),
+        }),
+      ],
+      [
+        {
+          id: 'msg-1',
+          conversationId: CONVERSATION_ID,
+          role: 'coach',
+          content: FOLLOW_UP_QUESTION,
+          proposals: null,
+        },
+      ],
+      [
+        sessionRow({
+          id: 'return-1',
+          planId: 'plan-1',
+          day: 'Qua',
+          dayOrder: 2,
+          type: 'recovery',
+          completed: true,
+        }),
+      ],
+    );
+
+    await service.listReports('user-1', CONVERSATION_ID);
+    await service.getActiveReport('user-1');
+
+    expect(trainingPlansService.updateSession).not.toHaveBeenCalled();
+    expect(sessionRepository.findOne).not.toHaveBeenCalled();
+    expect(messageRepository.rows()).toHaveLength(1);
   });
 });
