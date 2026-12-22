@@ -4,6 +4,8 @@ import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { FindOperator } from 'typeorm';
 import { AiService } from 'src/ai/ai.service';
 import { CoachMessage } from 'src/coach/entities/coach-message.entity';
+import { AthleteProfileService } from 'src/training-plans/athlete-profile.service';
+import { TrainingSession } from 'src/training-plans/entities/training-session.entity';
 import { TrainingPlansService } from 'src/training-plans/training-plans.service';
 import { DiscomfortReport } from './entities/discomfort-report.entity';
 import type { ValidatedProposal } from 'src/coach/proposal-validation.service';
@@ -130,19 +132,132 @@ function createMessageRepository(initial: StoredMessage[] = []) {
   };
 }
 
+interface StoredSession {
+  id: string;
+  planId: string;
+  day: string;
+  dayOrder: number;
+  type: string;
+  plannedDistance: number;
+  plannedPace: number;
+  notes?: string | null;
+  completed?: boolean;
+  activityId?: string | null;
+  plan: { id: string; userId: string; weekStart: string };
+}
+
+function createSessionRepository(initial: StoredSession[] = []) {
+  const rows = initial.map((row) => ({ ...row }));
+
+  return {
+    rows: () => rows,
+    find: jest.fn(
+      (options?: {
+        where?: {
+          plan?: { userId?: string; weekStart?: unknown };
+        };
+      }) => {
+        const planWhere = options?.where?.plan;
+        const userId = planWhere?.userId;
+        const weekStart = planWhere?.weekStart;
+        return Promise.resolve(
+          rows.filter((row) => {
+            if (userId && row.plan.userId !== userId) return false;
+            if (weekStart instanceof FindOperator) {
+              const type =
+                (weekStart as unknown as { _type?: string })._type ??
+                (weekStart as unknown as { type?: string }).type;
+              if (type === 'in') {
+                const values = weekStart.value as unknown[];
+                return values.includes(row.plan.weekStart);
+              }
+            } else if (
+              typeof weekStart === 'string' &&
+              row.plan.weekStart !== weekStart
+            ) {
+              return false;
+            }
+            return true;
+          }),
+        );
+      },
+    ),
+    findOne: jest.fn(
+      (options?: { where?: { id?: string; plan?: { userId?: string } } }) => {
+        const id = options?.where?.id;
+        const userId = options?.where?.plan?.userId;
+        const found =
+          rows.find(
+            (row) =>
+              (!id || row.id === id) && (!userId || row.plan.userId === userId),
+          ) ?? null;
+        return Promise.resolve(found);
+      },
+    ),
+  };
+}
+
+function localWeekStart(offsetWeeks: number): string {
+  const date = new Date();
+  date.setHours(0, 0, 0, 0);
+  date.setDate(date.getDate() - ((date.getDay() + 6) % 7) + offsetWeeks * 7);
+  return date.toISOString();
+}
+
+function todayOrder(): number {
+  return (new Date().getDay() + 6) % 7;
+}
+
+function sessionRow(
+  overrides: Partial<StoredSession> & {
+    id: string;
+    planId: string;
+    day: string;
+    dayOrder: number;
+    type: string;
+    userId?: string;
+    weekOffset?: number;
+  },
+): StoredSession {
+  const { userId = 'user-1', weekOffset = 1, ...session } = overrides;
+  return {
+    plannedDistance: overrides.type === 'rest' ? 0 : 5000,
+    plannedPace: overrides.type === 'rest' ? 0 : 420,
+    notes: null,
+    completed: false,
+    activityId: null,
+    ...session,
+    plan: {
+      id: overrides.planId,
+      userId,
+      weekStart: localWeekStart(weekOffset),
+    },
+  };
+}
+
+const RETURN_SESSION_NOTE =
+  'Sessão de retorno: corra leve para sentir como o corpo responde antes de retomar o plano.';
+
 describe('HealthGuidanceService', () => {
   let service: HealthGuidanceService;
   let reportRepository: ReturnType<typeof createReportRepository>;
   let messageRepository: ReturnType<typeof createMessageRepository>;
+  let sessionRepository: ReturnType<typeof createSessionRepository>;
+  let athleteProfileService: { getAge: jest.Mock };
   let aiService: { assessHealthRisk: jest.Mock };
   let trainingPlansService: { updateSession: jest.Mock };
 
   async function build(
     initial: StoredReport[] = [],
     messages: StoredMessage[] = [],
+    sessions: StoredSession[] = [],
   ) {
     reportRepository = createReportRepository(initial);
     messageRepository = createMessageRepository(messages);
+    sessionRepository = createSessionRepository(sessions);
+    athleteProfileService = {
+      getAge: jest.fn().mockResolvedValue(undefined),
+    };
     aiService = { assessHealthRisk: jest.fn().mockResolvedValue('self_care') };
     trainingPlansService = {
       updateSession: jest.fn().mockResolvedValue({ id: 'session-1' }),
@@ -159,6 +274,11 @@ describe('HealthGuidanceService', () => {
           provide: getRepositoryToken(CoachMessage),
           useValue: messageRepository,
         },
+        {
+          provide: getRepositoryToken(TrainingSession),
+          useValue: sessionRepository,
+        },
+        { provide: AthleteProfileService, useValue: athleteProfileService },
         { provide: AiService, useValue: aiService },
         { provide: TrainingPlansService, useValue: trainingPlansService },
       ],
@@ -499,6 +619,30 @@ describe('HealthGuidanceService', () => {
       },
       changes: { plannedDistance: 8000 },
       reason: 'Aliviar o volume da semana',
+      ...overrides,
+    };
+  }
+
+  function validatedReturnProposal(
+    overrides: Partial<ValidatedProposal> = {},
+  ): ValidatedProposal {
+    return {
+      kind: 'return_session',
+      sessionId: 'rest-1',
+      planId: 'plan-rest',
+      before: {
+        day: 'Qua',
+        type: 'rest',
+        plannedDistance: 0,
+        plannedPace: 0,
+      },
+      changes: {
+        type: 'recovery',
+        plannedDistance: 3000,
+        plannedPace: 440,
+        notes: RETURN_SESSION_NOTE,
+      },
+      reason: 'Voltar com calma',
       ...overrides,
     };
   }
@@ -882,5 +1026,408 @@ describe('HealthGuidanceService', () => {
         response: { code: 'INVALID_CONVERSATION' },
       });
     }
+  });
+
+  it('escolhe o próximo descanso depois de hoje e calcula a sessão de retorno', async () => {
+    await build(
+      [],
+      [],
+      [
+        sessionRow({
+          id: 'rest-today',
+          planId: 'plan-current',
+          day: 'Hoje',
+          dayOrder: todayOrder(),
+          type: 'rest',
+          weekOffset: 0,
+        }),
+        sessionRow({
+          id: 'rest-wed',
+          planId: 'plan-next',
+          day: 'Qua',
+          dayOrder: 2,
+          type: 'rest',
+          weekOffset: 1,
+        }),
+        sessionRow({
+          id: 'rest-fri',
+          planId: 'plan-next',
+          day: 'Sex',
+          dayOrder: 4,
+          type: 'rest',
+          weekOffset: 1,
+        }),
+        sessionRow({
+          id: 'recovery-1',
+          planId: 'plan-next',
+          day: 'Ter',
+          dayOrder: 1,
+          type: 'recovery',
+          plannedDistance: 4000,
+          plannedPace: 440,
+          weekOffset: 1,
+        }),
+        sessionRow({
+          id: 'easy-1',
+          planId: 'plan-next',
+          day: 'Seg',
+          dayOrder: 0,
+          type: 'easy',
+          plannedDistance: 10000,
+          plannedPace: 360,
+          weekOffset: 1,
+        }),
+      ],
+    );
+
+    const result = await service.buildReturnSessionProposal(
+      'user-1',
+      'Quero voltar com calma',
+    );
+
+    expect(result.rejection).toBeUndefined();
+    expect(result.proposal).toMatchObject({
+      kind: 'return_session',
+      sessionId: 'rest-wed',
+      planId: 'plan-next',
+      before: {
+        day: 'Qua',
+        type: 'rest',
+        plannedDistance: 0,
+        plannedPace: 0,
+      },
+      changes: {
+        type: 'recovery',
+        plannedDistance: 3000,
+        plannedPace: 440,
+        notes: RETURN_SESSION_NOTE,
+      },
+      reason: 'Quero voltar com calma',
+    });
+    expect(result.proposal).not.toHaveProperty('session');
+  });
+
+  it('calcula o pace de recuperação com fallback para easy e 420', async () => {
+    const scenarios: Array<{
+      extra: StoredSession[];
+      expectedPace: number;
+    }> = [
+      {
+        extra: [
+          sessionRow({
+            id: 'easy-1',
+            planId: 'plan-next',
+            day: 'Seg',
+            dayOrder: 0,
+            type: 'easy',
+            plannedPace: 360,
+          }),
+        ],
+        expectedPace: 380,
+      },
+      {
+        extra: [
+          sessionRow({
+            id: 'easy-1',
+            planId: 'plan-next',
+            day: 'Seg',
+            dayOrder: 0,
+            type: 'easy',
+            plannedPace: 550,
+          }),
+        ],
+        expectedPace: 540,
+      },
+      {
+        extra: [
+          sessionRow({
+            id: 'easy-1',
+            planId: 'plan-next',
+            day: 'Seg',
+            dayOrder: 0,
+            type: 'easy',
+            plannedPace: 290,
+          }),
+        ],
+        expectedPace: 320,
+      },
+      {
+        extra: [
+          sessionRow({
+            id: 'recovery-zero',
+            planId: 'plan-next',
+            day: 'Seg',
+            dayOrder: 0,
+            type: 'recovery',
+            plannedPace: 0,
+          }),
+          sessionRow({
+            id: 'easy-1',
+            planId: 'plan-next',
+            day: 'Ter',
+            dayOrder: 1,
+            type: 'easy',
+            plannedPace: 360,
+          }),
+        ],
+        expectedPace: 380,
+      },
+      {
+        extra: [],
+        expectedPace: 420,
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      await build(
+        [],
+        [],
+        [
+          sessionRow({
+            id: 'rest-next',
+            planId: 'plan-next',
+            day: 'Qua',
+            dayOrder: 2,
+            type: 'rest',
+          }),
+          ...scenario.extra,
+        ],
+      );
+
+      const result = await service.buildReturnSessionProposal(
+        'user-1',
+        'Voltar leve',
+      );
+
+      expect(result.proposal?.changes.plannedPace).toBe(scenario.expectedPace);
+    }
+  });
+
+  it('recusa return_session com `NO_REST_DAY` sem descanso futuro', async () => {
+    await build(
+      [],
+      [],
+      [
+        sessionRow({
+          id: 'rest-today',
+          planId: 'plan-current',
+          day: 'Hoje',
+          dayOrder: todayOrder(),
+          type: 'rest',
+          weekOffset: 0,
+        }),
+        sessionRow({
+          id: 'rest-later-week',
+          planId: 'plan-later',
+          day: 'Seg',
+          dayOrder: 0,
+          type: 'rest',
+          weekOffset: 2,
+        }),
+      ],
+    );
+
+    const result = await service.buildReturnSessionProposal(
+      'user-1',
+      'Quero voltar com calma',
+    );
+
+    expect(result.proposal).toBeUndefined();
+    expect(result.rejection).toMatchObject({
+      code: 'NO_REST_DAY',
+      message: expect.stringContaining('descanso') as string,
+    });
+    expect(trainingPlansService.updateSession).not.toHaveBeenCalled();
+    expect(reportRepository.save).not.toHaveBeenCalled();
+  });
+
+  it('recusa return_session com `AGE_CAP` quando a idade não permite 3 km', async () => {
+    await build(
+      [],
+      [],
+      [
+        sessionRow({
+          id: 'rest-next',
+          planId: 'plan-next',
+          day: 'Seg',
+          dayOrder: 0,
+          type: 'rest',
+        }),
+      ],
+    );
+    athleteProfileService.getAge.mockResolvedValue(10);
+
+    const result = await service.buildReturnSessionProposal(
+      'user-1',
+      'Quero voltar com calma',
+    );
+
+    expect(result.proposal).toBeUndefined();
+    expect(result.rejection).toMatchObject({
+      code: 'AGE_CAP',
+      message: expect.stringContaining('3 km') as string,
+    });
+    expect(trainingPlansService.updateSession).not.toHaveBeenCalled();
+    expect(reportRepository.save).not.toHaveBeenCalled();
+    expect(athleteProfileService.getAge).toHaveBeenCalledWith('user-1');
+  });
+
+  it('aplica return_session, grava `returnSessionId` e `awaiting_return`', async () => {
+    const proposal = validatedReturnProposal();
+    const decorated = await buildPendingDecision(proposal);
+
+    const view = await service.decideProposal(
+      'user-1',
+      REPORT_ID,
+      decorated.key,
+      'applied',
+    );
+
+    expect(decorated.kind).toBe('return_session');
+    expect(trainingPlansService.updateSession).toHaveBeenCalledWith(
+      'plan-rest',
+      'rest-1',
+      'user-1',
+      proposal.changes,
+    );
+    expect(view.status).toBe('awaiting_return');
+    expect(view.returnSessionId).toBe('rest-1');
+    expect(view.decisions).toHaveLength(1);
+    expect(view.decisions[0]).toMatchObject({
+      proposalKey: decorated.key,
+      kind: 'return_session',
+      decision: 'applied',
+      changes: proposal.changes,
+      reason: { proposal: 'Voltar com calma' },
+    });
+    expect(reportRepository.rows()[0]).toMatchObject({
+      status: 'awaiting_return',
+      returnSessionId: 'rest-1',
+    });
+    expect(reportRepository.rows()[0].decisions).toHaveLength(1);
+  });
+
+  it('não muda status nem grava decisão quando a edição de sessão recusa', async () => {
+    const decorated = await buildPendingDecision(validatedReturnProposal());
+    trainingPlansService.updateSession.mockRejectedValue(
+      new BadRequestException({
+        code: 'AGE_POLICY',
+        message: 'Distância acima do recomendado para a sua idade.',
+      }),
+    );
+
+    await expect(
+      service.decideProposal('user-1', REPORT_ID, decorated.key, 'applied'),
+    ).rejects.toMatchObject({
+      response: { code: 'AGE_POLICY' },
+    });
+
+    expect(reportRepository.save).not.toHaveBeenCalled();
+    expect(reportRepository.rows()[0]).toMatchObject({ status: 'guidance' });
+    expect(reportRepository.rows()[0].returnSessionId ?? null).toBeNull();
+    expect(reportRepository.rows()[0].decisions ?? []).toHaveLength(0);
+  });
+
+  it('recusa aplicar return_session com relato fora de `guidance`', async () => {
+    const proposal = validatedReturnProposal();
+    const decorated = decorateGuidanceProposals(
+      REPORT_ID,
+      [proposal],
+      GENERATED_AT,
+    )[0];
+    await build(
+      [pendingReport({ status: 'awaiting_return' })],
+      [
+        {
+          id: 'msg-1',
+          conversationId: CONVERSATION_ID,
+          role: 'coach',
+          content: 'Proponho a sessão de retorno.',
+          proposals: [decorated],
+        },
+      ],
+    );
+
+    await expect(
+      service.decideProposal('user-1', REPORT_ID, decorated.key, 'applied'),
+    ).rejects.toMatchObject({
+      response: { code: 'PROPOSAL_NOT_FOUND' },
+    });
+
+    expect(trainingPlansService.updateSession).not.toHaveBeenCalled();
+    expect(reportRepository.save).not.toHaveBeenCalled();
+  });
+
+  it('fecha em `closed` o relato awaiting_return sem sessão de retorno', async () => {
+    await build([
+      pendingReport({
+        id: REPORT_ID,
+        status: 'awaiting_return',
+        returnSessionId: null,
+      }),
+      pendingReport({
+        id: SECOND_REPORT_ID,
+        status: 'awaiting_return',
+        returnSessionId: 'missing-session',
+      }),
+    ]);
+
+    const list = await service.listReports('user-1', CONVERSATION_ID);
+
+    expect(list.map((item) => item.status)).toEqual(['closed', 'closed']);
+    expect(reportRepository.rows().map((row) => row.status)).toEqual([
+      'closed',
+      'closed',
+    ]);
+    expect(messageRepository.findOne).not.toHaveBeenCalled();
+  });
+
+  it('fecha em `closed` o relato awaiting_return quando a sessão virou rest', async () => {
+    await build(
+      [
+        pendingReport({
+          id: REPORT_ID,
+          status: 'awaiting_return',
+          returnSessionId: 'rest-1',
+        }),
+        pendingReport({
+          id: SECOND_REPORT_ID,
+          status: 'awaiting_return',
+          returnSessionId: 'recovery-1',
+        }),
+      ],
+      [],
+      [
+        sessionRow({
+          id: 'rest-1',
+          planId: 'plan-1',
+          day: 'Qua',
+          dayOrder: 2,
+          type: 'rest',
+        }),
+        sessionRow({
+          id: 'recovery-1',
+          planId: 'plan-1',
+          day: 'Qui',
+          dayOrder: 3,
+          type: 'recovery',
+        }),
+      ],
+    );
+
+    const list = await service.listReports('user-1', CONVERSATION_ID);
+
+    expect(list.find((item) => item.id === REPORT_ID)?.status).toBe('closed');
+    expect(list.find((item) => item.id === SECOND_REPORT_ID)?.status).toBe(
+      'awaiting_return',
+    );
+    expect(
+      reportRepository.rows().find((row) => row.id === REPORT_ID)?.status,
+    ).toBe('closed');
+    expect(
+      reportRepository.rows().find((row) => row.id === SECOND_REPORT_ID)
+        ?.status,
+    ).toBe('awaiting_return');
+    expect(messageRepository.findOne).not.toHaveBeenCalled();
   });
 });

@@ -1151,6 +1151,7 @@ describe('updateSessionsBatch', () => {
     matchScore?: number | null;
     matchMethod?: string | null;
     matchedAt?: Date | null;
+    notes?: string | null;
   }
 
   function batchMocks(
@@ -1439,6 +1440,56 @@ describe('updateSessionsBatch', () => {
     expect(saved?.actualDistance).toBeNull();
     expect(saved?.matchScore).toBeNull();
     expect(saved?.matchedAt).toBeNull();
+  });
+
+  it('converte descanso em recovery de 3 km com nota sem tocar nas outras sessões', async () => {
+    const note =
+      'Sessão de retorno: corra leve para sentir como o corpo responde antes de retomar o plano.';
+    const { service, store, plan } = batchMocks([
+      {
+        id: 'rest-1',
+        day: 'Qua',
+        dayOrder: 2,
+        type: 'rest',
+        plannedDistance: 0,
+        plannedPace: 0,
+      },
+      {
+        id: 'easy-1',
+        day: 'Ter',
+        dayOrder: 1,
+        type: 'easy',
+        plannedDistance: 8000,
+        plannedPace: 360,
+      },
+    ]);
+
+    await service.updateSession('plan-1', 'rest-1', 'user-1', {
+      type: 'recovery',
+      plannedDistance: 3000,
+      plannedPace: 440,
+      notes: note,
+    });
+
+    expect(store.get('rest-1')).toMatchObject({
+      id: 'rest-1',
+      day: 'Qua',
+      dayOrder: 2,
+      type: 'recovery',
+      plannedDistance: 3000,
+      plannedPace: 440,
+      notes: note,
+      completed: false,
+    });
+    expect(store.get('easy-1')).toMatchObject({
+      id: 'easy-1',
+      day: 'Ter',
+      dayOrder: 1,
+      type: 'easy',
+      plannedDistance: 8000,
+      plannedPace: 360,
+    });
+    expect(plan.plannedWeeklyKm).toBe(11000);
   });
 
   it('rejeita dia duplicado no PUT individual', async () => {

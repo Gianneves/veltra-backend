@@ -10,6 +10,9 @@ import { AiService } from 'src/ai/ai.service';
 import { hasHealthSignal } from 'src/ai/model-router';
 import { CoachMessage } from 'src/coach/entities/coach-message.entity';
 import type { ValidatedProposal } from 'src/coach/proposal-validation.service';
+import { assessDistanceForAge } from 'src/health/age-policy';
+import { AthleteProfileService } from 'src/training-plans/athlete-profile.service';
+import { TrainingSession } from 'src/training-plans/entities/training-session.entity';
 import { TrainingPlansService } from 'src/training-plans/training-plans.service';
 import { DiscomfortReport } from './entities/discomfort-report.entity';
 import {
@@ -52,6 +55,27 @@ const INVALID_CONVERSATION_MESSAGE =
   'conversationId deve ser o identificador da conversa do relato.';
 const REPORT_NOT_FOUND_MESSAGE = 'Relato não encontrado.';
 
+// Distância fixa de 3 km, dentro do clamp de 2 a 5 km da spec (§2.6).
+const RETURN_SESSION_DISTANCE_METERS = 3000;
+const RETURN_SESSION_MIN_PACE = 320;
+const RETURN_SESSION_MAX_PACE = 540;
+const RETURN_SESSION_FALLBACK_PACE = 420;
+const RETURN_SESSION_NOTE =
+  'Sessão de retorno: corra leve para sentir como o corpo responde antes de retomar o plano.';
+const NO_REST_DAY_MESSAGE =
+  'Não encontrei um dia de descanso futuro nesta semana nem na próxima para a sessão de retorno. Nada foi alterado.';
+const RETURN_SESSION_AGE_CAP_MESSAGE =
+  'Sessão de retorno: não propus 3 km por segurança para a sua idade. Nada foi alterado — quer uma opção dentro do limite?';
+
+export interface ReturnSessionRejection {
+  code: 'NO_REST_DAY' | 'AGE_CAP';
+  message: string;
+}
+
+export type ReturnSessionProposalResult =
+  | { proposal: ValidatedProposal; rejection?: undefined }
+  | { proposal?: undefined; rejection: ReturnSessionRejection };
+
 @Injectable()
 export class HealthGuidanceService {
   constructor(
@@ -59,6 +83,9 @@ export class HealthGuidanceService {
     private readonly reportRepository: Repository<DiscomfortReport>,
     @InjectRepository(CoachMessage)
     private readonly messageRepository: Repository<CoachMessage>,
+    @InjectRepository(TrainingSession)
+    private readonly sessionRepository: Repository<TrainingSession>,
+    private readonly athleteProfileService: AthleteProfileService,
     private readonly aiService: AiService,
     private readonly trainingPlansService: TrainingPlansService,
   ) {}
@@ -151,6 +178,103 @@ export class HealthGuidanceService {
   }
 
   /**
+   * Monta a proposta de sessão de retorno a partir do próximo descanso depois
+   * de hoje (semana atual ou seguinte). O servidor escolhe o dia, a distância
+   * fixa e o pace de recuperação do plano; o modelo só declara kind e motivo.
+   */
+  async buildReturnSessionProposal(
+    userId: string,
+    reason: string,
+  ): Promise<ReturnSessionProposalResult> {
+    const weekStart = currentWeekStart(new Date());
+    const nextWeekStart = new Date(weekStart);
+    nextWeekStart.setDate(nextWeekStart.getDate() + 7);
+    const endWeek = new Date(weekStart);
+    endWeek.setDate(endWeek.getDate() + 14);
+
+    const sessions = await this.sessionRepository.find({
+      where: {
+        plan: {
+          userId,
+          weekStart: In([weekStart.toISOString(), nextWeekStart.toISOString()]),
+        },
+      },
+      relations: ['plan'],
+      order: { dayOrder: 'ASC' },
+    });
+
+    const inRange = sessions.filter((session) => {
+      const plan = session.plan;
+      if (!plan || plan.userId !== userId) return false;
+      const planWeekStart = new Date(plan.weekStart);
+      return planWeekStart >= weekStart && planWeekStart < endWeek;
+    });
+
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+
+    let chosen: { session: TrainingSession; date: Date } | null = null;
+    for (const session of inRange) {
+      if (session.type !== 'rest' || !session.plan) continue;
+      const date = sessionDate(session.plan.weekStart, session.dayOrder ?? 0);
+      if (date.getTime() <= today.getTime()) continue;
+      const dayOrder = session.dayOrder ?? 0;
+      const chosenDayOrder = chosen?.session.dayOrder ?? 0;
+      if (
+        !chosen ||
+        date.getTime() < chosen.date.getTime() ||
+        (date.getTime() === chosen.date.getTime() && dayOrder < chosenDayOrder)
+      ) {
+        chosen = { session, date };
+      }
+    }
+
+    if (!chosen) {
+      return {
+        rejection: { code: 'NO_REST_DAY', message: NO_REST_DAY_MESSAGE },
+      };
+    }
+
+    const age = await this.athleteProfileService.getAge(userId);
+    if (age !== undefined) {
+      const distanceKm = RETURN_SESSION_DISTANCE_METERS / 1000;
+      const assessment = assessDistanceForAge(distanceKm, age);
+      if (!assessment.allowed) {
+        return {
+          rejection: {
+            code: 'AGE_CAP',
+            message: RETURN_SESSION_AGE_CAP_MESSAGE,
+          },
+        };
+      }
+    }
+
+    const rest = chosen.session;
+    const plannedPace = this.resolveReturnSessionPace(inRange, rest.planId);
+
+    return {
+      proposal: {
+        kind: 'return_session',
+        sessionId: rest.id,
+        planId: rest.planId,
+        before: {
+          day: rest.day,
+          type: 'rest',
+          plannedDistance: 0,
+          plannedPace: 0,
+        },
+        changes: {
+          type: 'recovery',
+          plannedDistance: RETURN_SESSION_DISTANCE_METERS,
+          plannedPace,
+          notes: RETURN_SESSION_NOTE,
+        },
+        reason,
+      },
+    };
+  }
+
+  /**
    * Guarda a última mensagem do coach com as propostas vigentes do relato.
    * As decisões já registradas continuam na linha; a gravação só troca o
    * vínculo da mensagem.
@@ -182,6 +306,30 @@ export class HealthGuidanceService {
       where: { userId, conversationId },
       order: { createdAt: 'ASC' },
     });
+
+    for (const report of reports) {
+      if (report.status !== 'awaiting_return') continue;
+
+      let shouldClose = !report.returnSessionId;
+      if (!shouldClose && report.returnSessionId) {
+        const session = await this.sessionRepository.findOne({
+          where: { id: report.returnSessionId, plan: { userId } },
+          relations: ['plan'],
+        });
+        if (
+          !session ||
+          session.type === 'rest' ||
+          (session.plan && session.plan.userId !== userId)
+        ) {
+          shouldClose = true;
+        }
+      }
+
+      if (shouldClose) {
+        report.status = 'closed';
+        await this.reportRepository.save(report);
+      }
+    }
 
     return reports.map((report) => this.toView(report));
   }
@@ -248,6 +396,17 @@ export class HealthGuidanceService {
         }
 
         if (decision === 'applied') {
+          if (
+            proposal.kind === 'return_session' &&
+            locked.status !== 'guidance'
+          ) {
+            throw new BadRequestException({
+              code: 'PROPOSAL_NOT_FOUND',
+              message:
+                'A sessão de retorno desta proposta não está mais disponível. Peça a orientação de novo.',
+            });
+          }
+
           const updated = await this.trainingPlansService.updateSession(
             proposal.planId,
             proposal.sessionId,
@@ -260,6 +419,11 @@ export class HealthGuidanceService {
               message:
                 'A sessão desta proposta não está mais no plano. Peça a orientação de novo.',
             });
+          }
+
+          if (proposal.kind === 'return_session') {
+            locked.returnSessionId = proposal.sessionId;
+            locked.status = 'awaiting_return';
           }
         }
 
@@ -320,6 +484,35 @@ export class HealthGuidanceService {
     );
   }
 
+  private resolveReturnSessionPace(
+    sessions: TrainingSession[],
+    planId: string,
+  ): number {
+    const planSessions = sessions
+      .filter((session) => session.planId === planId)
+      .sort((a, b) => (a.dayOrder ?? 0) - (b.dayOrder ?? 0));
+
+    const recovery = planSessions.find(
+      (session) => session.type === 'recovery' && session.plannedPace > 0,
+    );
+    if (recovery) return recovery.plannedPace;
+
+    const easy = planSessions.find(
+      (session) => session.type === 'easy' && session.plannedPace > 0,
+    );
+    if (easy) {
+      return Math.round(
+        clampNumber(
+          easy.plannedPace + 20,
+          RETURN_SESSION_MIN_PACE,
+          RETURN_SESSION_MAX_PACE,
+        ),
+      );
+    }
+
+    return RETURN_SESSION_FALLBACK_PACE;
+  }
+
   private toView(report: DiscomfortReport): GuidanceReportView {
     return {
       id: report.id,
@@ -336,6 +529,24 @@ export class HealthGuidanceService {
       createdAt: report.createdAt?.toISOString() ?? null,
     };
   }
+}
+
+function currentWeekStart(now: Date): Date {
+  const weekStart = new Date(now);
+  weekStart.setDate(weekStart.getDate() - ((weekStart.getDay() + 6) % 7));
+  weekStart.setHours(0, 0, 0, 0);
+  return weekStart;
+}
+
+function sessionDate(weekStart: string, dayOrder: number): Date {
+  const date = new Date(weekStart);
+  date.setDate(date.getDate() + dayOrder);
+  date.setHours(0, 0, 0, 0);
+  return date;
+}
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
 }
 
 function isUuid(value: string): boolean {

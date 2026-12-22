@@ -224,6 +224,55 @@ describe('ActivityMatcherService', () => {
       expect(result.matched).toBe(false);
     });
 
+    it('vincula atividade à sessão de retorno recovery e continua ignorando rest', async () => {
+      const recovery = makeSession({
+        id: 'return-1',
+        day: 'Ter',
+        dayOrder: 1,
+        type: 'recovery',
+        plannedDistance: 3000,
+        plannedPace: 440,
+        notes:
+          'Sessão de retorno: corra leve para sentir como o corpo responde antes de retomar o plano.',
+      });
+      const rest = makeSession({
+        id: 'rest-1',
+        day: 'Qua',
+        dayOrder: 2,
+        type: 'rest',
+        plannedDistance: 0,
+        plannedPace: 0,
+        notes: 'Descanso',
+      });
+      const plan = {
+        id: 'plan-1',
+        userId: 'user-1',
+        weekStart: weekStart.toISOString(),
+        sessions: [recovery, rest],
+      } as TrainingPlan;
+      const { service } = createService({ plans: [plan] });
+      const laps = Array.from({ length: 3 }).map(() => ({
+        distance: 1000,
+        moving_time: 440,
+        elapsed_time: 440,
+      }));
+      const activity = makeActivity({
+        name: 'Corrida leve',
+        distance: 3000,
+        moving_time: 1320,
+        laps,
+      });
+
+      const result = await service.matchActivity('user-1', activity);
+
+      expect(result.matched).toBe(true);
+      expect(result.sessionId).toBe('return-1');
+      expect(recovery.completed).toBe(true);
+      expect(recovery.activityId).toBe('activity-1');
+      expect(rest.completed).toBe(false);
+      expect(rest.activityId ?? null).toBeNull();
+    });
+
     it('usa IA quando o score está na zona cinzenta', async () => {
       const first = makeSession({ id: 'session-1' });
       const second = makeSession({ id: 'session-2', type: 'tempo' });

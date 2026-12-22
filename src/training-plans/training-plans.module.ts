@@ -32,6 +32,10 @@ import { User } from 'src/users/entities/user.entity';
     ActivityMatcherService,
     VolumeAdjustmentService,
   ],
-  exports: [TrainingPlansService, ActivityMatcherService],
+  exports: [
+    TrainingPlansService,
+    ActivityMatcherService,
+    AthleteProfileService,
+  ],
 })
 export class TrainingPlansModule {}

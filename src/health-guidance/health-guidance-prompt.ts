@@ -17,5 +17,5 @@ export function safetyInstructions(risk: HealthRisk): string {
     return `O relato desta conversa foi classificado como caso que pede avaliação profissional. Nesta resposta, oriente procurar ajuda profissional antes de voltar a treinar. ${LIMITS}`;
   }
 
-  return 'O relato desta conversa foi classificado como cuidado leve ou excesso de treino; você pode propor ajuste no plano, sempre em pt-BR e sem diagnóstico, prescrição ou tratamento, mantendo os limites de volume, pace e idade do contexto.';
+  return 'O relato desta conversa foi classificado como cuidado leve ou excesso de treino; você pode propor ajuste no plano, sempre em pt-BR e sem diagnóstico, prescrição ou tratamento, mantendo os limites de volume, pace e idade do contexto. Para propor uma sessão de retorno no próximo dia de descanso, use no bloco <proposta> somente {"kind":"return_session","reason":"motivo curto"}, sem dia, distância ou pace — o servidor escolhe o descanso e calcula a sessão.';
 }

@@ -61,6 +61,9 @@ const PROPOSAL_RETRY_PROMPT = `Você é o Veltra Coach. Responda SOMENTE com o b
 Formato exato de cada item: {"session":N,"changes":{"plannedDistance":8000,"plannedPace":330,"day":"Qua"},"reason":"motivo curto"}.
 Use apenas números [N] de sessões futuras listadas no contexto. Cada semana tem 7 dias únicos: nunca coloque dois treinos no mesmo dia sem mover a outra sessão junto (swap) ou transformá-la em descanso ({"type":"rest"}). Para ativar um descanso, informe type, plannedDistance (metros) e plannedPace (seg/km).`;
 
+const RETURN_SESSION_RETRY_INSTRUCTION =
+  ' No relato de cuidado leve, para propor uma sessão de retorno use exatamente {"kind":"return_session","reason":"motivo curto"}, sem session, dia, distância ou pace — o servidor escolhe o próximo descanso e calcula a sessão.';
+
 const VERDICT_LABELS: Record<AdherenceVerdict, string> = {
   no_plano: 'No plano',
   proximo: 'Próximo do plano',
@@ -274,7 +277,10 @@ export class CoachService {
         userId,
         rawProposals,
         proposalSessions,
-        { requireOpenSession: Boolean(report) },
+        {
+          requireOpenSession: Boolean(report),
+          allowReturnSession: Boolean(report),
+        },
       );
       proposals = validated.proposals;
       rejections = validated.rejections;
@@ -296,6 +302,7 @@ export class CoachService {
           context,
           proposalSessions,
           rejections,
+          Boolean(report),
           Boolean(report),
         );
         proposals = [...proposals, ...retry.proposals];
@@ -716,6 +723,7 @@ export class CoachService {
     proposalSessions: Map<number, string>,
     rejectionsSoFar: ProposalRejection[],
     requireOpenSession: boolean,
+    allowReturnSession: boolean,
   ): Promise<{
     proposals: ValidatedProposal[];
     rejections: ProposalRejection[];
@@ -737,8 +745,11 @@ export class CoachService {
       ReturnType<AiService['generateCoachReplyStream']>
     > | null;
     try {
+      const retryPrompt = `${PROPOSAL_RETRY_PROMPT}${
+        allowReturnSession ? RETURN_SESSION_RETRY_INSTRUCTION : ''
+      }`;
       retry = await this.aiService.generateCoachReplyStream(
-        `${PROPOSAL_RETRY_PROMPT}\n\n${context}`,
+        `${retryPrompt}\n\n${context}`,
         [
           ...history,
           { role: 'user' as const, content },
@@ -764,7 +775,7 @@ export class CoachService {
       userId,
       raw,
       proposalSessions,
-      { requireOpenSession },
+      { requireOpenSession, allowReturnSession },
     );
   }
 
