@@ -1332,6 +1332,15 @@ describe('WeeklyReviewsService', () => {
       const read = await service.getForWeek('user-1', outside.weekStart, NOW);
       expect(read.state).toBe('no_plan');
       expect(read.review).toBeNull();
+      expect(planRepository.findOne).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          where: {
+            userId: 'user-1',
+            weekStart: outside.weekStart,
+            goalId: 'goal-1',
+          },
+        }),
+      );
 
       await expect(
         service.generateForWeek('user-1', outside.weekStart, NOW),
@@ -1563,10 +1572,29 @@ describe('WeeklyReviewsService', () => {
         },
       ],
     } as TrainingPlan;
+    const otherAthleteNext = {
+      id: 'plan-next-other-athlete',
+      userId: 'user-2',
+      goalId: 'goal-1',
+      weekStart: NEXT_WEEK_START_ISO,
+      focus: 'Outro atleta',
+      coachNotes: null,
+      sessions: [
+        {
+          id: 'other-athlete-interval',
+          planId: 'plan-next-other-athlete',
+          day: 'Qui',
+          dayOrder: 3,
+          type: 'interval',
+          plannedDistance: 7000,
+          plannedPace: 330,
+        },
+      ],
+    } as TrainingPlan;
     planRepository.find.mockImplementation(
       (options: { where: { userId: string; goalId?: string } }) =>
         Promise.resolve(
-          [nextPlan, orphanNext].filter(
+          [nextPlan, orphanNext, otherAthleteNext].filter(
             (item) =>
               item.userId === options.where.userId &&
               (options.where.goalId === undefined ||
@@ -1578,6 +1606,14 @@ describe('WeeklyReviewsService', () => {
     await service.getForWeek('user-1', WEEK_START_ISO, NOW);
     await flush();
 
+    expect(planRepository.find).toHaveBeenCalled();
+    const findCall = planRepository.find.mock.calls[0] as [
+      { where: { userId: string; goalId: string } },
+    ];
+    expect(findCall[0].where).toMatchObject({
+      userId: 'user-1',
+      goalId: 'goal-1',
+    });
     expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(1);
     const [contextArg] = aiService.generateWeeklyReview.mock.calls[0] as [
       string,
@@ -1592,6 +1628,7 @@ describe('WeeklyReviewsService', () => {
     );
     expect(nextSessionTypes).toContain('easy');
     expect(nextSessionTypes).not.toContain('tempo');
+    expect(nextSessionTypes).not.toContain('interval');
 
     const validateArgs = proposalValidationService.validateProposals.mock
       .calls[0] as [string, unknown, Map<number, string>];
@@ -1600,6 +1637,7 @@ describe('WeeklyReviewsService', () => {
       expect.arrayContaining(['next-easy', 'next-rest']),
     );
     expect([...targets.values()]).not.toContain('orphan-tempo');
+    expect([...targets.values()]).not.toContain('other-athlete-interval');
 
     const hashBefore = storedReview?.inputHash;
     expect(hashBefore).toBeDefined();
