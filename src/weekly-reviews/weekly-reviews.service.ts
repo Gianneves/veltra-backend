@@ -14,6 +14,7 @@ import {
   type WeeklyReviewResult,
 } from 'src/ai/ai.service';
 import {
+  isWeeksWindow,
   MALFORMED_PROPOSAL_MESSAGE,
   ProposalValidationService,
 } from 'src/coach/proposal-validation.service';
@@ -883,6 +884,16 @@ export class WeeklyReviewsService {
 
     for (const proposal of proposals) {
       if (persisted.length >= MAX_COACH_PROPOSALS) break;
+
+      if (
+        proposal.kind === 'progression_freeze' ||
+        !proposal.sessionId ||
+        !proposal.planId ||
+        isWeeksWindow(proposal.before) ||
+        isWeeksWindow(proposal.changes)
+      ) {
+        continue;
+      }
 
       const target = targets.bySessionId.get(proposal.sessionId);
       if (!target) continue;

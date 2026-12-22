@@ -124,6 +124,7 @@ describe('CoachService', () => {
     recordGuidanceMessage: jest.Mock;
     deleteReportsForConversations: jest.Mock;
     buildReturnSessionProposal: jest.Mock;
+    buildProgressionFreezeProposal: jest.Mock;
   };
   let redis: ReturnType<typeof fakeRedis>;
 
@@ -214,6 +215,7 @@ describe('CoachService', () => {
       recordGuidanceMessage: jest.fn().mockResolvedValue(undefined),
       deleteReportsForConversations: jest.fn().mockResolvedValue(undefined),
       buildReturnSessionProposal: jest.fn(),
+      buildProgressionFreezeProposal: jest.fn(),
     };
     redis = fakeRedis();
     aiService = {
@@ -1764,6 +1766,172 @@ describe('CoachService', () => {
       key: expect.stringMatching(/^[0-9a-f]{12}$/) as string,
     });
     expect(result.proposals[0]).not.toHaveProperty('session');
+  });
+
+  it('expõe a proposta de congelamento do relato com `kind`, `key` e `reportId`', async () => {
+    healthGuidanceService.attachReport.mockResolvedValue(healthReport());
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ risk: 'self_care' }),
+    );
+    healthGuidanceService.buildProgressionFreezeProposal.mockResolvedValue({
+      proposal: {
+        kind: 'progression_freeze',
+        before: {
+          weeks: [
+            { weekStart: futureWeekStart(7), plannedKm: 32000 },
+            { weekStart: futureWeekStart(14), plannedKm: 24000 },
+          ],
+        },
+        changes: {
+          weeks: [
+            { weekStart: futureWeekStart(7), plannedKm: 20000 },
+            { weekStart: futureWeekStart(14), plannedKm: 20000 },
+          ],
+        },
+        reason: 'Recuperação',
+      },
+    });
+    aiService.generateCoachReplyStream.mockResolvedValue({
+      text: 'Vamos congelar a progressão das próximas duas semanas.',
+      proposal: {
+        kind: 'progression_freeze',
+        changes: {},
+        reason: 'Recuperação',
+      },
+      proposals: [
+        {
+          kind: 'progression_freeze',
+          changes: {},
+          reason: 'Recuperação',
+        },
+      ],
+      malformed: false,
+    });
+
+    const result = await service.streamMessage(
+      'user-1',
+      'Senti um desconforto leve no fim da corrida.',
+      'conv-1',
+      jest.fn(),
+    );
+
+    expect(result.proposals).toHaveLength(1);
+    expect(result.proposals[0]).toMatchObject({
+      kind: 'progression_freeze',
+      reportId: 'report-1',
+      before: {
+        weeks: [
+          { weekStart: futureWeekStart(7), plannedKm: 32000 },
+          { weekStart: futureWeekStart(14), plannedKm: 24000 },
+        ],
+      },
+      changes: {
+        weeks: [
+          { weekStart: futureWeekStart(7), plannedKm: 20000 },
+          { weekStart: futureWeekStart(14), plannedKm: 20000 },
+        ],
+      },
+      reason: 'Recuperação',
+    });
+    expect(result.proposals[0]).toMatchObject({
+      key: expect.stringMatching(/^[0-9a-f]{12}$/) as string,
+    });
+    expect(result.proposals[0]).not.toHaveProperty('session');
+    expect(result.proposals[0]).not.toHaveProperty('sessionId');
+    expect(result.proposals[0]).not.toHaveProperty('planId');
+
+    const prompt = systemPromptFrom(aiService.generateCoachReplyStream);
+    expect(prompt).toContain(
+      '{"kind":"progression_freeze","reason":"motivo curto"}',
+    );
+    expect(prompt).toContain('sem sessão, semanas, volumes');
+  });
+
+  it('instrui progression_freeze no prompt e na retentativa só dentro do relato', async () => {
+    healthGuidanceService.attachReport.mockResolvedValue(healthReport());
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ risk: 'self_care' }),
+    );
+    aiService.generateCoachReplyStream
+      .mockResolvedValueOnce({
+        text: 'Vou congelar a progressão. Clique em Aplicar para salvar.',
+        proposal: null,
+        proposals: [],
+        malformed: false,
+      })
+      .mockResolvedValueOnce({
+        text: '',
+        proposal: null,
+        proposals: [],
+        malformed: false,
+      });
+
+    await service.streamMessage(
+      'user-1',
+      'Senti um desconforto leve no fim da corrida.',
+      'conv-1',
+      jest.fn(),
+    );
+
+    const prompt = systemPromptFrom(aiService.generateCoachReplyStream);
+    expect(prompt).toContain(
+      '{"kind":"progression_freeze","reason":"motivo curto"}',
+    );
+    expect(aiService.generateCoachReplyStream).toHaveBeenCalledTimes(2);
+    const retryPrompt = (
+      aiService.generateCoachReplyStream.mock.calls[1] as [string, ...unknown[]]
+    )[0];
+    expect(retryPrompt).toContain('"kind":"progression_freeze"');
+    expect(retryPrompt).toContain('sem session');
+  });
+
+  it('descarta progression_freeze no follow-up e mantém o tipo fora do contexto', async () => {
+    healthGuidanceService.attachReport.mockResolvedValue(
+      healthReport({
+        status: 'awaiting_follow_up',
+        risk: 'self_care',
+        followUpMessageId: 'msg-follow-up',
+      }),
+    );
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ status: 'closed', risk: 'self_care' }),
+    );
+    aiService.generateCoachReplyStream.mockResolvedValue({
+      text: 'A dor passou. Vamos seguir com cuidado.',
+      proposal: {
+        kind: 'progression_freeze',
+        changes: {},
+        reason: 'Recuperação',
+      },
+      proposals: [
+        {
+          kind: 'progression_freeze',
+          changes: {},
+          reason: 'Recuperação',
+        },
+      ],
+      malformed: false,
+    });
+
+    const result = await service.streamMessage(
+      'user-1',
+      'A dor passou e me senti melhor.',
+      'conv-1',
+      jest.fn(),
+    );
+
+    expect(result.proposals).toEqual([]);
+    expect(result.rejections).toHaveLength(1);
+    expect(result.rejections[0]).toMatchObject({
+      session: null,
+      code: 'MALFORMED',
+    });
+    expect(
+      healthGuidanceService.buildProgressionFreezeProposal,
+    ).not.toHaveBeenCalled();
+    const prompt = systemPromptFrom(aiService.generateCoachReplyStream);
+    expect(prompt).not.toContain('"kind":"progression_freeze"');
+    expect(prompt).not.toContain('"kind":"return_session"');
   });
 
   it('recusa sessão concluída hoje na proposta do relato como `PAST_OR_REST`', async () => {

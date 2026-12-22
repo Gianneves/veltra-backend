@@ -395,6 +395,42 @@ describe('AiService', () => {
     expect(review?.malformedProposals).toBe(true);
   });
 
+  it('interpreta progression_freeze sem sessão e o balanço semanal recusa o tipo', async () => {
+    const parsed = splitCoachReply(
+      'Vamos congelar a progressão.\n<proposta>{"kind":"progression_freeze","reason":"Recuperação","session":2,"changes":{"plannedDistance":9000,"day":"Qua"},"weeks":[{"weekStart":"2026-01-05","plannedKm":10000}],"before":{"weeks":[]},"distance":9000}</proposta>',
+    );
+
+    expect(parsed.text).toBe('Vamos congelar a progressão.');
+    expect(parsed.malformed).toBe(false);
+    expect(parsed.proposal).toEqual({
+      kind: 'progression_freeze',
+      changes: {},
+      reason: 'Recuperação',
+    });
+    expect(parsed.proposal).not.toHaveProperty('session');
+    expect(parsed.proposal).not.toHaveProperty('weeks');
+    expect(parsed.proposal).not.toHaveProperty('before');
+
+    provider.complete.mockResolvedValueOnce(
+      result(
+        JSON.stringify({
+          ...JSON.parse(WEEKLY_REVIEW_JSON),
+          proposals: [
+            {
+              kind: 'progression_freeze',
+              reason: 'Recuperação',
+            },
+          ],
+        }),
+      ),
+    );
+
+    const review = await service.generateWeeklyReview('contexto');
+
+    expect(review?.proposals).toEqual([]);
+    expect(review?.malformedProposals).toBe(true);
+  });
+
   it('marca o bloco como malformado quando nenhuma proposta é válida', async () => {
     provider.complete.mockResolvedValueOnce(
       result(

@@ -42,7 +42,10 @@ describe('ProposalValidationService', () => {
   let service: ProposalValidationService;
   let sessionRepository: { find: jest.Mock; findOne: jest.Mock };
   let athleteProfileService: { getAge: jest.Mock };
-  let healthGuidanceService: { buildReturnSessionProposal: jest.Mock };
+  let healthGuidanceService: {
+    buildReturnSessionProposal: jest.Mock;
+    buildProgressionFreezeProposal: jest.Mock;
+  };
 
   beforeEach(async () => {
     sessionRepository = {
@@ -70,6 +73,24 @@ describe('ProposalValidationService', () => {
               'Sessão de retorno: corra leve para sentir como o corpo responde antes de retomar o plano.',
           },
           reason: 'Voltar leve',
+        },
+      }),
+      buildProgressionFreezeProposal: jest.fn().mockResolvedValue({
+        proposal: {
+          kind: 'progression_freeze',
+          before: {
+            weeks: [
+              { weekStart: futureWeekStart(7), plannedKm: 32000 },
+              { weekStart: futureWeekStart(14), plannedKm: 24000 },
+            ],
+          },
+          changes: {
+            weeks: [
+              { weekStart: futureWeekStart(7), plannedKm: 20000 },
+              { weekStart: futureWeekStart(14), plannedKm: 20000 },
+            ],
+          },
+          reason: 'Recuperação',
         },
       }),
     };
@@ -374,6 +395,95 @@ describe('ProposalValidationService', () => {
       expect(result.proposals).toEqual([]);
       expect(result.rejections).toEqual([{ session: null, code, message }]);
     }
+
+    for (const code of ['NO_FUTURE_WEEK']) {
+      const message = `Recusa específica de ${code}`;
+      healthGuidanceService.buildProgressionFreezeProposal.mockResolvedValueOnce(
+        {
+          rejection: { code, message },
+        },
+      );
+
+      const result = await service.validateProposals(
+        'user-1',
+        [{ kind: 'progression_freeze', changes: {}, reason: 'Recuperação' }],
+        new Map(),
+        { allowProgressionFreeze: true },
+      );
+
+      expect(result.proposals).toEqual([]);
+      expect(result.rejections).toEqual([{ session: null, code, message }]);
+    }
+  });
+
+  it('aceita uma progression_freeze no relato e recusa a segunda ou fora do contexto', async () => {
+    const reportCreatedAt = new Date('2026-12-13T10:00:00Z');
+    const allowed = await service.validateProposals(
+      'user-1',
+      [
+        {
+          kind: 'progression_freeze',
+          changes: {},
+          reason: 'Recuperação',
+        },
+        {
+          kind: 'progression_freeze',
+          changes: {},
+          reason: 'Outra tentativa',
+        },
+      ],
+      new Map(),
+      { allowProgressionFreeze: true, reportCreatedAt },
+    );
+
+    expect(allowed.proposals).toHaveLength(1);
+    expect(allowed.proposals[0]).toMatchObject({
+      kind: 'progression_freeze',
+      before: {
+        weeks: [
+          { weekStart: futureWeekStart(7), plannedKm: 32000 },
+          { weekStart: futureWeekStart(14), plannedKm: 24000 },
+        ],
+      },
+      changes: {
+        weeks: [
+          { weekStart: futureWeekStart(7), plannedKm: 20000 },
+          { weekStart: futureWeekStart(14), plannedKm: 20000 },
+        ],
+      },
+      reason: 'Recuperação',
+    });
+    expect(allowed.proposals[0]).not.toHaveProperty('session');
+    expect(allowed.rejections).toHaveLength(1);
+    expect(allowed.rejections[0]).toMatchObject({
+      session: null,
+      code: 'MALFORMED',
+    });
+    expect(
+      healthGuidanceService.buildProgressionFreezeProposal,
+    ).toHaveBeenCalledTimes(1);
+    expect(
+      healthGuidanceService.buildProgressionFreezeProposal,
+    ).toHaveBeenCalledWith('user-1', 'Recuperação', reportCreatedAt);
+
+    healthGuidanceService.buildProgressionFreezeProposal.mockClear();
+    const outside = await service.validateProposals(
+      'user-1',
+      [{ kind: 'progression_freeze', changes: {}, reason: 'Recuperação' }],
+      new Map(),
+    );
+
+    expect(outside.proposals).toEqual([]);
+    expect(outside.rejections).toEqual([
+      {
+        session: null,
+        code: 'MALFORMED',
+        message: expect.stringContaining('relato de orientação') as string,
+      },
+    ]);
+    expect(
+      healthGuidanceService.buildProgressionFreezeProposal,
+    ).not.toHaveBeenCalled();
   });
 
   it('mantém a sessão concluída de hoje alterável sem relato', async () => {

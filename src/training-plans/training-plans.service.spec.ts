@@ -2422,3 +2422,667 @@ describe('backfill da anotação do plano', () => {
     consoleError.mockRestore();
   });
 });
+
+describe('progression freeze', () => {
+  interface FreezeSessionRow {
+    id: string;
+    planId: string;
+    day: string;
+    dayOrder: number;
+    type: string;
+    plannedDistance: number;
+    plannedPace: number;
+    completed?: boolean;
+    notes?: string | null;
+    adjusted?: boolean;
+    adjustmentNote?: string | null;
+  }
+
+  interface FreezePlanRow {
+    id: string;
+    userId: string;
+    weekStart: string;
+    plannedWeeklyKm?: number | null;
+    frozenAt?: Date | null;
+    frozenReason?: string | null;
+    sessions: FreezeSessionRow[];
+  }
+
+  function offsetWeekStart(offset: number): string {
+    const date = new Date();
+    date.setHours(0, 0, 0, 0);
+    date.setDate(date.getDate() - ((date.getDay() + 6) % 7) + offset * 7);
+    return date.toISOString();
+  }
+
+  function freezeSession(
+    id: string,
+    planId: string,
+    overrides: Partial<FreezeSessionRow> = {},
+  ): FreezeSessionRow {
+    return {
+      id,
+      planId,
+      day: 'Ter',
+      dayOrder: 1,
+      type: 'easy',
+      plannedDistance: 10000,
+      plannedPace: 360,
+      completed: false,
+      notes: '',
+      ...overrides,
+    };
+  }
+
+  function freezeMocks(
+    initialPlans: Array<
+      Omit<FreezePlanRow, 'sessions'> & { sessions: FreezeSessionRow[] }
+    >,
+  ) {
+    const plans: FreezePlanRow[] = initialPlans.map((plan) => {
+      const sessions = plan.sessions.map((session) => ({
+        ...session,
+        planId: plan.id,
+      }));
+      return {
+        ...plan,
+        plannedWeeklyKm:
+          plan.plannedWeeklyKm ??
+          sessions
+            .filter((session) => session.type !== 'rest')
+            .reduce((sum, session) => sum + session.plannedDistance, 0),
+        frozenAt: plan.frozenAt ?? null,
+        frozenReason: plan.frozenReason ?? null,
+        sessions,
+      };
+    });
+    const sessionsById = new Map<string, FreezeSessionRow>();
+    for (const plan of plans) {
+      for (const session of plan.sessions) {
+        sessionsById.set(session.id, session);
+      }
+    }
+
+    const matchesWeekStart = (actual: string, where: unknown): boolean => {
+      if (where === undefined) return true;
+      if (typeof where === 'string') return actual === where;
+      const operator = where as {
+        _type?: string;
+        type?: string;
+        value?: unknown;
+      };
+      const kind = operator._type ?? operator.type;
+      if (kind === 'in') {
+        return (operator.value as unknown[]).includes(actual);
+      }
+      if (kind === 'moreThan') {
+        return actual > String(operator.value);
+      }
+      throw new Error(`Operador não suportado no dublê: ${kind}`);
+    };
+
+    const filterPlans = (where: {
+      id?: string;
+      userId?: string;
+      weekStart?: unknown;
+    }) =>
+      plans.filter(
+        (plan) =>
+          (!where?.id || plan.id === where.id) &&
+          (!where?.userId || plan.userId === where.userId) &&
+          matchesWeekStart(plan.weekStart, where?.weekStart),
+      );
+
+    const planRepository = {
+      find: jest.fn((options: { where: Record<string, unknown> }) =>
+        Promise.resolve(
+          filterPlans(options.where).sort((a, b) =>
+            a.weekStart.localeCompare(b.weekStart),
+          ),
+        ),
+      ),
+      findOne: jest.fn(
+        (options: { where: Record<string, unknown>; relations?: string[] }) => {
+          const found = filterPlans(options.where)[0] ?? null;
+          return Promise.resolve(found);
+        },
+      ),
+      save: jest.fn((value: FreezePlanRow | FreezePlanRow[]) =>
+        Promise.resolve(value),
+      ),
+    };
+
+    const sessionRepository = {
+      find: jest.fn((options: { where: Record<string, unknown> }) => {
+        const where = options.where ?? {};
+        const planIds =
+          typeof where.planId === 'string'
+            ? [where.planId]
+            : ((where.planId as { value?: unknown[] } | undefined)?.value ??
+              []);
+        const found = [...sessionsById.values()].filter(
+          (session) =>
+            (!where.planId || planIds.includes(session.planId)) &&
+            (!(where as { type?: string }).type ||
+              session.type === (where as { type?: string }).type),
+        );
+        found.sort(
+          (a, b) => a.planId.localeCompare(b.planId) || a.dayOrder - b.dayOrder,
+        );
+        return Promise.resolve(found);
+      }),
+      save: jest.fn((value: FreezeSessionRow | FreezeSessionRow[]) => {
+        const items = Array.isArray(value) ? value : [value];
+        for (const item of items) {
+          const stored = sessionsById.get(item.id);
+          if (stored) Object.assign(stored, item);
+        }
+        return Promise.resolve(value);
+      }),
+    };
+
+    const manager = {
+      getRepository: (entity: unknown) =>
+        entity === TrainingPlan ? planRepository : sessionRepository,
+    };
+    const dataSource = {
+      transaction: jest.fn(
+        <T>(fn: (manager: typeof manager) => Promise<T>): Promise<T> =>
+          fn(manager),
+      ),
+    };
+
+    const service = new TrainingPlansService(
+      planRepository as any,
+      sessionRepository as any,
+      {} as any,
+      {} as any,
+      { getAge: jest.fn() } as any,
+      {} as any,
+      new AiProviderStateService(fakeRedis() as any),
+      {} as any,
+      dataSource as any,
+    );
+
+    return {
+      service,
+      plans,
+      planRepository,
+      sessionRepository,
+      dataSource,
+    };
+  }
+
+  async function freezeErrorOf(promise: Promise<unknown>) {
+    try {
+      await promise;
+    } catch (error) {
+      expect(error).toBeInstanceOf(BadRequestException);
+      return (error as BadRequestException).getResponse() as {
+        code?: string;
+        message?: string;
+      };
+    }
+    throw new Error('esperava uma recusa');
+  }
+
+  it('calcula a prévia das duas semanas seguintes sem incluir a semana atual nem as passadas', async () => {
+    const mocks = freezeMocks([
+      {
+        id: 'past',
+        userId: 'user-1',
+        weekStart: offsetWeekStart(-1),
+        sessions: [freezeSession('past-1', 'past', { plannedDistance: 15000 })],
+      },
+      {
+        id: 'current',
+        userId: 'user-1',
+        weekStart: offsetWeekStart(0),
+        sessions: [
+          freezeSession('current-1', 'current', { plannedDistance: 30000 }),
+        ],
+      },
+      {
+        id: 'week1',
+        userId: 'user-1',
+        weekStart: offsetWeekStart(1),
+        sessions: [
+          freezeSession('w1-easy', 'week1', {
+            dayOrder: 1,
+            plannedDistance: 12000,
+          }),
+          freezeSession('w1-long', 'week1', {
+            day: 'Sáb',
+            dayOrder: 5,
+            type: 'long_run',
+            plannedDistance: 12000,
+            plannedPace: 400,
+          }),
+        ],
+      },
+      {
+        id: 'week2',
+        userId: 'user-1',
+        weekStart: offsetWeekStart(2),
+        sessions: [
+          freezeSession('w2-easy', 'week2', { plannedDistance: 25000 }),
+        ],
+      },
+      {
+        id: 'week3',
+        userId: 'user-1',
+        weekStart: offsetWeekStart(3),
+        sessions: [
+          freezeSession('w3-easy', 'week3', { plannedDistance: 26000 }),
+        ],
+      },
+      {
+        id: 'other-user',
+        userId: 'user-2',
+        weekStart: offsetWeekStart(1),
+        sessions: [
+          freezeSession('other-1', 'other-user', {
+            plannedDistance: 28000,
+          }),
+        ],
+      },
+    ]);
+
+    const preview = await mocks.service.previewProgressionFreeze(
+      'user-1',
+      20000,
+    );
+
+    expect(preview).not.toBeNull();
+    expect(preview?.before.weeks).toEqual([
+      { weekStart: offsetWeekStart(1), plannedKm: 24000 },
+      { weekStart: offsetWeekStart(2), plannedKm: 25000 },
+    ]);
+    expect(preview?.changes.weeks).toEqual([
+      { weekStart: offsetWeekStart(1), plannedKm: 20000 },
+      { weekStart: offsetWeekStart(2), plannedKm: 20000 },
+    ]);
+    expect(preview?.before.weeks).toHaveLength(2);
+  });
+
+  it('congela as duas semanas seguintes limitando cada uma à base e preserva dia, tipo, pace e conclusão', async () => {
+    const mocks = freezeMocks([
+      {
+        id: 'week1',
+        userId: 'user-1',
+        weekStart: offsetWeekStart(1),
+        sessions: [
+          freezeSession('w1-easy', 'week1', {
+            day: 'Seg',
+            dayOrder: 0,
+            plannedDistance: 16000,
+            plannedPace: 360,
+            completed: false,
+            notes: 'leve',
+          }),
+          freezeSession('w1-long', 'week1', {
+            day: 'Sáb',
+            dayOrder: 5,
+            type: 'long_run',
+            plannedDistance: 16000,
+            plannedPace: 400,
+            completed: true,
+            notes: 'longão',
+          }),
+          freezeSession('w1-rest', 'week1', {
+            day: 'Dom',
+            dayOrder: 6,
+            type: 'rest',
+            plannedDistance: 0,
+            plannedPace: 0,
+          }),
+        ],
+      },
+      {
+        id: 'week2',
+        userId: 'user-1',
+        weekStart: offsetWeekStart(2),
+        sessions: [
+          freezeSession('w2-a', 'week2', {
+            dayOrder: 1,
+            plannedDistance: 12000,
+            plannedPace: 370,
+          }),
+          freezeSession('w2-b', 'week2', {
+            day: 'Qui',
+            dayOrder: 3,
+            plannedDistance: 12000,
+            plannedPace: 380,
+          }),
+        ],
+      },
+    ]);
+
+    const result = await mocks.service.freezeProgression(
+      'user-1',
+      20000,
+      2,
+      'Recuperação',
+    );
+
+    expect(result).toEqual({
+      before: {
+        weeks: [
+          { weekStart: offsetWeekStart(1), plannedKm: 32000 },
+          { weekStart: offsetWeekStart(2), plannedKm: 24000 },
+        ],
+      },
+      changes: {
+        weeks: [
+          { weekStart: offsetWeekStart(1), plannedKm: 20000 },
+          { weekStart: offsetWeekStart(2), plannedKm: 20000 },
+        ],
+      },
+    });
+
+    const week1 = mocks.plans[0];
+    const week2 = mocks.plans[1];
+    expect(week1.sessions).toHaveLength(3);
+    expect(week2.sessions).toHaveLength(2);
+    expect(week1.sessions[0]).toMatchObject({
+      id: 'w1-easy',
+      day: 'Seg',
+      type: 'easy',
+      plannedPace: 360,
+      completed: false,
+      notes: 'leve',
+    });
+    expect(week1.sessions[1]).toMatchObject({
+      id: 'w1-long',
+      day: 'Sáb',
+      type: 'long_run',
+      plannedPace: 400,
+      completed: true,
+      notes: 'longão',
+    });
+    expect(week1.sessions[0].plannedDistance).toBe(10000);
+    expect(week1.sessions[1].plannedDistance).toBe(10000);
+    expect(week1.sessions[2].plannedDistance).toBe(0);
+    expect(week2.sessions[0].plannedDistance).toBe(10000);
+    expect(week2.sessions[1].plannedDistance).toBe(10000);
+
+    expect(week1.plannedWeeklyKm).toBe(20000);
+    expect(week2.plannedWeeklyKm).toBe(20000);
+    expect(week1.frozenReason).toBe('Recuperação');
+    expect(week2.frozenReason).toBe('Recuperação');
+    expect(week1.frozenAt).toBeInstanceOf(Date);
+    expect(week2.frozenAt).toBeInstanceOf(Date);
+    expect(week1.frozenAt?.getTime()).toBe(week2.frozenAt?.getTime());
+    expect(mocks.dataSource.transaction).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserva race no congelamento mantendo-a no volume da semana', async () => {
+    const mocks = freezeMocks([
+      {
+        id: 'week1',
+        userId: 'user-1',
+        weekStart: offsetWeekStart(1),
+        sessions: [
+          freezeSession('race-1', 'week1', {
+            day: 'Dom',
+            dayOrder: 6,
+            type: 'race',
+            plannedDistance: 10000,
+            plannedPace: 330,
+          }),
+          freezeSession('easy-1', 'week1', {
+            day: 'Qua',
+            dayOrder: 2,
+            plannedDistance: 12000,
+          }),
+          freezeSession('long-1', 'week1', {
+            day: 'Sáb',
+            dayOrder: 5,
+            type: 'long_run',
+            plannedDistance: 10000,
+            plannedPace: 400,
+          }),
+        ],
+      },
+    ]);
+
+    const result = await mocks.service.freezeProgression(
+      'user-1',
+      20000,
+      2,
+      'Recuperação',
+    );
+
+    const race = mocks.plans[0].sessions.find((s) => s.id === 'race-1');
+    const easy = mocks.plans[0].sessions.find((s) => s.id === 'easy-1');
+    const long = mocks.plans[0].sessions.find((s) => s.id === 'long-1');
+    expect(race?.plannedDistance).toBe(10000);
+    expect(easy?.plannedDistance).toBe(4000);
+    expect(long?.plannedDistance).toBe(6000);
+    expect(mocks.plans[0].plannedWeeklyKm).toBe(20000);
+    expect(result.changes.weeks[0].plannedKm).toBe(20000);
+  });
+
+  it('respeita os pisos do ajuste de volume no congelamento e fica o mais próximo possível da base', async () => {
+    const mocks = freezeMocks([
+      {
+        id: 'week1',
+        userId: 'user-1',
+        weekStart: offsetWeekStart(1),
+        sessions: [
+          freezeSession('long-1', 'week1', {
+            day: 'Sáb',
+            dayOrder: 5,
+            type: 'long_run',
+            plannedDistance: 12000,
+            plannedPace: 400,
+          }),
+          freezeSession('tempo-1', 'week1', {
+            day: 'Qua',
+            dayOrder: 2,
+            type: 'tempo',
+            plannedDistance: 8000,
+            plannedPace: 330,
+          }),
+          freezeSession('easy-1', 'week1', {
+            day: 'Ter',
+            dayOrder: 1,
+            plannedDistance: 8000,
+          }),
+        ],
+      },
+    ]);
+
+    const result = await mocks.service.freezeProgression(
+      'user-1',
+      10000,
+      2,
+      'Recuperação',
+    );
+
+    const byId = new Map(
+      mocks.plans[0].sessions.map((session) => [session.id, session]),
+    );
+    expect(byId.get('long-1')?.plannedDistance).toBe(7200);
+    expect(byId.get('tempo-1')?.plannedDistance).toBe(7200);
+    expect(byId.get('easy-1')?.plannedDistance).toBe(3000);
+    expect(mocks.plans[0].plannedWeeklyKm).toBe(17400);
+    expect(result.changes.weeks[0]).toEqual({
+      weekStart: offsetWeekStart(1),
+      plannedKm: 17400,
+    });
+
+    const again = await mocks.service.freezeProgression(
+      'user-1',
+      10000,
+      2,
+      'Recuperação',
+    );
+    const secondLong = byId.get('long-1')?.plannedDistance ?? 0;
+    const secondTempo = byId.get('tempo-1')?.plannedDistance ?? 0;
+    const secondEasy = byId.get('easy-1')?.plannedDistance ?? 0;
+    expect(secondLong).toBeGreaterThanOrEqual(
+      Math.max(3000, Math.round(7200 * 0.6)),
+    );
+    expect(secondTempo).toBeGreaterThanOrEqual(Math.round(7200 * 0.9));
+    expect(secondEasy).toBeGreaterThanOrEqual(3000);
+    expect(again.changes.weeks[0].plannedKm).toBe(
+      secondLong + secondTempo + secondEasy,
+    );
+    expect(again.changes.weeks[0].plannedKm).toBeGreaterThanOrEqual(10000);
+    expect(again.changes.weeks[0].plannedKm).toBeLessThanOrEqual(17400);
+    expect(mocks.plans[0].plannedWeeklyKm).toBe(
+      again.changes.weeks[0].plannedKm,
+    );
+  });
+
+  it('é idempotente e não reduz abaixo da base ao congelar de novo', async () => {
+    const mocks = freezeMocks([
+      {
+        id: 'week1',
+        userId: 'user-1',
+        weekStart: offsetWeekStart(1),
+        sessions: [
+          freezeSession('w1-a', 'week1', {
+            plannedDistance: 12000,
+          }),
+          freezeSession('w1-b', 'week1', {
+            day: 'Qui',
+            dayOrder: 3,
+            plannedDistance: 12000,
+          }),
+        ],
+      },
+      {
+        id: 'week2',
+        userId: 'user-1',
+        weekStart: offsetWeekStart(2),
+        sessions: [
+          freezeSession('w2-a', 'week2', {
+            plannedDistance: 15000,
+          }),
+        ],
+      },
+    ]);
+
+    const first = await mocks.service.freezeProgression(
+      'user-1',
+      20000,
+      2,
+      'Recuperação',
+    );
+    expect(first.changes.weeks).toEqual([
+      { weekStart: offsetWeekStart(1), plannedKm: 20000 },
+      { weekStart: offsetWeekStart(2), plannedKm: 15000 },
+    ]);
+    expect(mocks.plans[0].frozenAt).toBeInstanceOf(Date);
+    expect(mocks.plans[1].frozenAt).toBeInstanceOf(Date);
+
+    const second = await mocks.service.freezeProgression(
+      'user-1',
+      20000,
+      2,
+      'Recuperação',
+    );
+    expect(second.changes.weeks).toEqual([
+      { weekStart: offsetWeekStart(1), plannedKm: 20000 },
+      { weekStart: offsetWeekStart(2), plannedKm: 15000 },
+    ]);
+    expect(mocks.plans[0].sessions[0].plannedDistance).toBe(10000);
+    expect(mocks.plans[0].sessions[1].plannedDistance).toBe(10000);
+    expect(mocks.plans[1].sessions[0].plannedDistance).toBe(15000);
+    expect(mocks.plans[0].plannedWeeklyKm).toBe(20000);
+    expect(mocks.plans[1].plannedWeeklyKm).toBe(15000);
+  });
+
+  it('devolve `NO_FUTURE_WEEK` sem alterar planos quando não há semana seguinte', async () => {
+    const mocks = freezeMocks([
+      {
+        id: 'week0',
+        userId: 'user-1',
+        weekStart: offsetWeekStart(0),
+        sessions: [freezeSession('w0-a', 'week0', { plannedDistance: 30000 })],
+      },
+      {
+        id: 'week-1',
+        userId: 'user-1',
+        weekStart: offsetWeekStart(-1),
+        sessions: [
+          freezeSession('wm1-a', 'week-1', { plannedDistance: 28000 }),
+        ],
+      },
+    ]);
+
+    const error = await freezeErrorOf(
+      mocks.service.freezeProgression('user-1', 20000, 2, 'Recuperação'),
+    );
+
+    expect(error.code).toBe('NO_FUTURE_WEEK');
+    expect(error.message).toMatch(/semana/i);
+    expect(mocks.sessionRepository.save).not.toHaveBeenCalled();
+    expect(mocks.planRepository.save).not.toHaveBeenCalled();
+    expect(mocks.plans[0].sessions[0].plannedDistance).toBe(30000);
+    expect(mocks.plans[0].frozenAt ?? null).toBeNull();
+  });
+
+  it('escopa o congelamento pelo usuário e não toca a semana atual nem as passadas', async () => {
+    const mocks = freezeMocks([
+      {
+        id: 'week-1',
+        userId: 'user-1',
+        weekStart: offsetWeekStart(-1),
+        sessions: [
+          freezeSession('past-1', 'week-1', { plannedDistance: 30000 }),
+        ],
+      },
+      {
+        id: 'week0',
+        userId: 'user-1',
+        weekStart: offsetWeekStart(0),
+        sessions: [
+          freezeSession('current-1', 'week0', { plannedDistance: 28000 }),
+        ],
+      },
+      {
+        id: 'week1',
+        userId: 'user-1',
+        weekStart: offsetWeekStart(1),
+        sessions: [
+          freezeSession('future-1', 'week1', { plannedDistance: 26000 }),
+        ],
+      },
+      {
+        id: 'week2',
+        userId: 'user-1',
+        weekStart: offsetWeekStart(2),
+        sessions: [
+          freezeSession('future-2', 'week2', { plannedDistance: 24000 }),
+        ],
+      },
+      {
+        id: 'other-user',
+        userId: 'user-2',
+        weekStart: offsetWeekStart(1),
+        sessions: [
+          freezeSession('other-1', 'other-user', {
+            plannedDistance: 29000,
+          }),
+        ],
+      },
+    ]);
+
+    await mocks.service.freezeProgression('user-1', 20000, 2, 'Recuperação');
+
+    const byId = new Map(mocks.plans.map((plan) => [plan.id, plan]));
+    expect(byId.get('week-1')?.sessions[0].plannedDistance).toBe(30000);
+    expect(byId.get('week0')?.sessions[0].plannedDistance).toBe(28000);
+    expect(byId.get('week-1')?.frozenAt ?? null).toBeNull();
+    expect(byId.get('week0')?.frozenAt ?? null).toBeNull();
+    expect(byId.get('other-user')?.sessions[0].plannedDistance).toBe(29000);
+    expect(byId.get('other-user')?.frozenAt ?? null).toBeNull();
+    expect(byId.get('week1')?.sessions[0].plannedDistance).toBe(20000);
+    expect(byId.get('week2')?.sessions[0].plannedDistance).toBe(20000);
+    expect(byId.get('week1')?.frozenAt).toBeInstanceOf(Date);
+    expect(byId.get('week2')?.frozenAt).toBeInstanceOf(Date);
+  });
+});

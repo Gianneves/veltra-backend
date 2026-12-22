@@ -60,6 +60,7 @@ import {
 } from './training-session-state';
 import { buildPlanAnnotations } from './plan-annotations';
 import type { PlanAnnotations } from './plan-annotations';
+import { computeProgressionFreezeWeek } from './progression-freeze';
 import {
   PlanReviewPaces,
   PlanReviewSession,
@@ -70,6 +71,25 @@ import {
 export interface generateFromGoalResult {
   plans: TrainingPlan[];
 }
+
+export interface ProgressionFreezeWeek {
+  weekStart: string;
+  plannedKm: number;
+}
+
+export interface ProgressionFreezePreview {
+  before: { weeks: ProgressionFreezeWeek[] };
+  changes: { weeks: ProgressionFreezeWeek[] };
+}
+
+export type ProgressionFreezeResult = ProgressionFreezePreview;
+
+const NO_FUTURE_WEEK_MESSAGE =
+  'Não encontrei semanas seguintes no seu plano para congelar a progressão. Nada foi alterado.';
+const NO_FREEZE_BASE_MESSAGE =
+  'Não encontrei o plano da semana do relato com volume para congelar a progressão. Nada foi alterado.';
+const DEFAULT_FROZEN_REASON =
+  'Progressão congelada por orientação do coach para proteger a recuperação.';
 
 interface PaceSet extends PlanReviewPaces {
   recovery: number;
@@ -186,6 +206,189 @@ export class TrainingPlansService {
     });
 
     return plan ? normalizePlanReadState(plan) : null;
+  }
+
+  /**
+   * Volume-base de uma semana: `plannedWeeklyKm` quando positivo ou, na
+   * falta, a soma das distâncias planejadas das sessões não-descanso.
+   * Devolve `null` quando não há plano na semana.
+   */
+  async getWeekVolumeBaseline(
+    userId: string,
+    weekStart: string,
+  ): Promise<number | null> {
+    const plan = await this.planRepository.findOne({
+      where: { userId, weekStart },
+      relations: ['sessions'],
+    });
+    if (!plan) return null;
+    return this.planVolumeBaseline(plan);
+  }
+
+  /**
+   * Prévia do congelamento das próximas `weeks` semanas-calendário. Devolve
+   * `null` quando não há plano na janela.
+   */
+  async previewProgressionFreeze(
+    userId: string,
+    baselineWeeklyKm: number,
+    weeks = 2,
+  ): Promise<ProgressionFreezePreview | null> {
+    if (!Number.isFinite(baselineWeeklyKm) || baselineWeeklyKm <= 0) {
+      return null;
+    }
+    const windowStarts = this.progressionFreezeWindow(new Date(), weeks);
+    const plans = await this.planRepository.find({
+      where: { userId, weekStart: In(windowStarts) },
+      relations: ['sessions'],
+      order: { weekStart: 'ASC' },
+    });
+    if (plans.length === 0) return null;
+    return this.buildProgressionFreezePreview(plans, baselineWeeklyKm);
+  }
+
+  /**
+   * Congela a progressão das próximas `weeks` semanas-calendário, limitando
+   * cada uma ao volume-base. Trava planos e sessões na ordem da janela,
+   * preserva dia, tipo, pace, conclusão e `race`, e marca todos os planos da
+   * janela com `frozenAt`/`frozenReason`.
+   */
+  async freezeProgression(
+    userId: string,
+    baselineWeeklyKm: number,
+    weeks = 2,
+    reason?: string,
+  ): Promise<ProgressionFreezeResult> {
+    if (!Number.isFinite(baselineWeeklyKm) || baselineWeeklyKm <= 0) {
+      throw new BadRequestException({
+        code: 'NO_FUTURE_WEEK',
+        message: NO_FREEZE_BASE_MESSAGE,
+      });
+    }
+    const windowStarts = this.progressionFreezeWindow(new Date(), weeks);
+    const frozenReason =
+      reason?.trim() && reason.trim().length > 0
+        ? reason.trim()
+        : DEFAULT_FROZEN_REASON;
+
+    return this.dataSource.transaction(async (manager) => {
+      const planRepository = manager.getRepository(TrainingPlan);
+      const sessionRepository = manager.getRepository(TrainingSession);
+      const plans = await planRepository.find({
+        where: { userId, weekStart: In(windowStarts) },
+        lock: { mode: 'pessimistic_write' },
+        order: { weekStart: 'ASC' },
+      });
+      const orderedPlans = [...plans].sort(
+        (a, b) =>
+          new Date(a.weekStart).getTime() - new Date(b.weekStart).getTime(),
+      );
+      if (orderedPlans.length === 0) {
+        throw new BadRequestException({
+          code: 'NO_FUTURE_WEEK',
+          message: NO_FUTURE_WEEK_MESSAGE,
+        });
+      }
+
+      const planIds = orderedPlans.map((plan) => plan.id);
+      const sessions = await sessionRepository.find({
+        where: { planId: In(planIds) },
+        lock: { mode: 'pessimistic_write' },
+        order: { planId: 'ASC', dayOrder: 'ASC' },
+      });
+
+      const frozenAt = new Date();
+      const beforeWeeks: ProgressionFreezeWeek[] = [];
+      const changeWeeks: ProgressionFreezeWeek[] = [];
+      const sessionsToSave: TrainingSession[] = [];
+
+      for (const plan of orderedPlans) {
+        const planSessions = sessions
+          .filter((session) => session.planId === plan.id)
+          .sort((a, b) => (a.dayOrder ?? 0) - (b.dayOrder ?? 0));
+        const computed = computeProgressionFreezeWeek(
+          planSessions,
+          baselineWeeklyKm,
+        );
+        planSessions.forEach((session, index) => {
+          const finalDistance = computed.finalDistances[index];
+          if (finalDistance !== (session.plannedDistance ?? 0)) {
+            session.plannedDistance = finalDistance;
+          }
+          sessionsToSave.push(session);
+        });
+
+        plan.plannedWeeklyKm = sumPlannedVolumeMeters(planSessions);
+        plan.frozenAt = frozenAt;
+        plan.frozenReason = frozenReason;
+
+        beforeWeeks.push({
+          weekStart: plan.weekStart,
+          plannedKm: computed.beforeMeters,
+        });
+        changeWeeks.push({
+          weekStart: plan.weekStart,
+          plannedKm: computed.afterMeters,
+        });
+      }
+
+      if (sessionsToSave.length > 0) {
+        await sessionRepository.save(sessionsToSave);
+      }
+      await planRepository.save(orderedPlans);
+
+      return {
+        before: { weeks: beforeWeeks },
+        changes: { weeks: changeWeeks },
+      };
+    });
+  }
+
+  private planVolumeBaseline(plan: TrainingPlan): number {
+    if (plan.plannedWeeklyKm && plan.plannedWeeklyKm > 0) {
+      return plan.plannedWeeklyKm;
+    }
+    return sumPlannedVolumeMeters(plan.sessions ?? []);
+  }
+
+  private buildProgressionFreezePreview(
+    plans: TrainingPlan[],
+    baselineWeeklyKm: number,
+  ): ProgressionFreezePreview {
+    const ordered = [...plans].sort(
+      (a, b) =>
+        new Date(a.weekStart).getTime() - new Date(b.weekStart).getTime(),
+    );
+    const beforeWeeks: ProgressionFreezeWeek[] = [];
+    const changeWeeks: ProgressionFreezeWeek[] = [];
+
+    for (const plan of ordered) {
+      const sessions = [...(plan.sessions ?? [])].sort(
+        (a, b) => (a.dayOrder ?? 0) - (b.dayOrder ?? 0),
+      );
+      const computed = computeProgressionFreezeWeek(sessions, baselineWeeklyKm);
+      beforeWeeks.push({
+        weekStart: plan.weekStart,
+        plannedKm: computed.beforeMeters,
+      });
+      changeWeeks.push({
+        weekStart: plan.weekStart,
+        plannedKm: computed.afterMeters,
+      });
+    }
+
+    return { before: { weeks: beforeWeeks }, changes: { weeks: changeWeeks } };
+  }
+
+  private progressionFreezeWindow(now: Date, weeks: number): string[] {
+    const current = this.getWeekStart(now);
+    const windowStarts: string[] = [];
+    for (let index = 1; index <= Math.max(1, weeks); index++) {
+      const next = new Date(current);
+      next.setDate(next.getDate() + index * 7);
+      windowStarts.push(next.toISOString());
+    }
+    return windowStarts;
   }
 
   async getPattern(userId: string) {
