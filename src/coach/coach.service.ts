@@ -7,6 +7,7 @@ import { AiService, type CoachProposal } from 'src/ai/ai.service';
 import { Goal } from 'src/goals/entities/goal.entity';
 import { planAgeAdjustment } from 'src/health/age-policy';
 import { HealthAlertsService } from 'src/health/health-alerts.service';
+import { HealthGuidanceService } from 'src/health-guidance/health-guidance.service';
 import { assessAdherence, type AdherenceVerdict } from 'src/insights/adherence';
 import {
   AthleteProfileService,
@@ -120,6 +121,7 @@ export class CoachService {
     private readonly healthAlertsService: HealthAlertsService,
     private readonly aiProviderStateService: AiProviderStateService,
     private readonly proposalValidationService: ProposalValidationService,
+    private readonly healthGuidanceService: HealthGuidanceService,
   ) {}
 
   async getOrCreateConversation(userId: string, conversationId?: string) {
@@ -158,6 +160,7 @@ export class CoachService {
     if (conversations.length === 0) return { deleted: true };
 
     const ids = conversations.map((conversation) => conversation.id);
+    await this.healthGuidanceService.deleteReportsForConversations(userId, ids);
     await this.messageRepository.delete({ conversationId: In(ids) });
     await this.conversationRepository.delete({ userId });
     return { deleted: true };
@@ -217,6 +220,16 @@ export class CoachService {
     });
     await this.messageRepository.save(userMsg);
 
+    // O relato é criado antes da chamada de IA: falha do fornecedor não perde
+    // o ciclo e a mensagem seguinte o continua.
+    const activeReport = await this.healthGuidanceService.attachReport(
+      userId,
+      conv.id,
+      content,
+    );
+    const suppressProposals =
+      activeReport !== null && activeReport.risk === null;
+
     const { context, proposalSessions } = await this.buildContext(userId);
     const result = await this.aiService.generateCoachReplyStream(
       `${COACH_SYSTEM_PROMPT}\n\n${context}`,
@@ -234,57 +247,66 @@ export class CoachService {
         : result?.proposal
           ? [result.proposal]
           : [];
-    const validated = await this.proposalValidationService.validateProposals(
-      userId,
-      rawProposals,
-      proposalSessions,
-    );
-    let proposals = validated.proposals;
-    const rejections = validated.rejections;
+    let proposals: ValidatedProposal[] = [];
+    let rejections: ProposalRejection[] = [];
 
-    // Retentativa silenciosa: o modelo descreveu mudanças (ou tentou um
-    // bloco que foi rejeitado), mas nenhum botão seria exibido. Pede SÓ o
-    // bloco <proposta> de novo, sem alterar o texto já enviado ao atleta.
-    if (
-      proposals.length === 0 &&
-      (PROMISED_CHANGE_PATTERN.test(text) ||
-        rawProposals.length > 0 ||
-        result?.malformed)
-    ) {
-      const retry = await this.retryProposalBlock(
+    // Enquanto o relato ativo não tem classificação de risco, nenhuma
+    // proposta chega à tela nem é persistida; o texto da orientação continua.
+    if (!suppressProposals) {
+      const validated = await this.proposalValidationService.validateProposals(
         userId,
-        content,
-        history,
-        text,
-        context,
+        rawProposals,
         proposalSessions,
-        rejections,
       );
-      proposals = [...proposals, ...retry.proposals];
-      // Mesma validação pode repetir a rejeição (ex.: o retry insistiu no
-      // erro); deduplica por sessão+código para não poluir a resposta.
-      const seenRejections = new Set(
-        rejections.map((rejection) => `${rejection.session}-${rejection.code}`),
-      );
-      for (const rejection of retry.rejections) {
-        const key = `${rejection.session}-${rejection.code}`;
-        if (!seenRejections.has(key)) {
-          seenRejections.add(key);
-          rejections.push(rejection);
+      proposals = validated.proposals;
+      rejections = validated.rejections;
+
+      // Retentativa silenciosa: o modelo descreveu mudanças (ou tentou um
+      // bloco que foi rejeitado), mas nenhum botão seria exibido. Pede SÓ o
+      // bloco <proposta> de novo, sem alterar o texto já enviado ao atleta.
+      if (
+        proposals.length === 0 &&
+        (PROMISED_CHANGE_PATTERN.test(text) ||
+          rawProposals.length > 0 ||
+          result?.malformed)
+      ) {
+        const retry = await this.retryProposalBlock(
+          userId,
+          content,
+          history,
+          text,
+          context,
+          proposalSessions,
+          rejections,
+        );
+        proposals = [...proposals, ...retry.proposals];
+        // Mesma validação pode repetir a rejeição (ex.: o retry insistiu no
+        // erro); deduplica por sessão+código para não poluir a resposta.
+        const seenRejections = new Set(
+          rejections.map(
+            (rejection) => `${rejection.session}-${rejection.code}`,
+          ),
+        );
+        for (const rejection of retry.rejections) {
+          const key = `${rejection.session}-${rejection.code}`;
+          if (!seenRejections.has(key)) {
+            seenRejections.add(key);
+            rejections.push(rejection);
+          }
         }
       }
-    }
 
-    if (
-      result?.malformed &&
-      rawProposals.length === 0 &&
-      proposals.length === 0
-    ) {
-      rejections.push({
-        session: null,
-        code: 'MALFORMED',
-        message: MALFORMED_PROPOSAL_MESSAGE,
-      });
+      if (
+        result?.malformed &&
+        rawProposals.length === 0 &&
+        proposals.length === 0
+      ) {
+        rejections.push({
+          session: null,
+          code: 'MALFORMED',
+          message: MALFORMED_PROPOSAL_MESSAGE,
+        });
+      }
     }
 
     if (
@@ -311,7 +333,7 @@ export class CoachService {
       if (!episode) await this.aiProviderStateService.clearNotice(userId);
     }
 
-    if (rawProposals.length > 0) {
+    if (rawProposals.length > 0 && !suppressProposals) {
       console.warn(
         'Propostas do coach validadas:',
         JSON.stringify({

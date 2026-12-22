@@ -5,6 +5,7 @@ import { AiProviderStateService } from 'src/ai/ai-provider-state.service';
 import { AiService } from 'src/ai/ai.service';
 import { Goal } from 'src/goals/entities/goal.entity';
 import { HealthAlertsService } from 'src/health/health-alerts.service';
+import { HealthGuidanceService } from 'src/health-guidance/health-guidance.service';
 import { RedisService } from 'src/redis/redis.service';
 import { AthleteProfileService } from 'src/training-plans/athlete-profile.service';
 import { TrainingPlan } from 'src/training-plans/entities/training-plan.entity';
@@ -96,6 +97,10 @@ describe('CoachService', () => {
   let athleteProfileService: { build: jest.Mock; getAge: jest.Mock };
   let aiService: { generateCoachReplyStream: jest.Mock };
   let healthAlertsService: { getAlerts: jest.Mock };
+  let healthGuidanceService: {
+    attachReport: jest.Mock;
+    deleteReportsForConversations: jest.Mock;
+  };
   let redis: ReturnType<typeof fakeRedis>;
 
   beforeEach(async () => {
@@ -161,6 +166,10 @@ describe('CoachService', () => {
       getAge: jest.fn().mockResolvedValue(undefined),
     };
     healthAlertsService = { getAlerts: jest.fn().mockResolvedValue([]) };
+    healthGuidanceService = {
+      attachReport: jest.fn().mockResolvedValue(null),
+      deleteReportsForConversations: jest.fn().mockResolvedValue(undefined),
+    };
     redis = fakeRedis();
     aiService = {
       generateCoachReplyStream: jest
@@ -202,6 +211,10 @@ describe('CoachService', () => {
         { provide: AthleteProfileService, useValue: athleteProfileService },
         { provide: AiService, useValue: aiService },
         { provide: HealthAlertsService, useValue: healthAlertsService },
+        {
+          provide: HealthGuidanceService,
+          useValue: healthGuidanceService,
+        },
       ],
     }).compile();
 
@@ -1346,6 +1359,104 @@ describe('CoachService', () => {
     expect(result.message.content).toBe('Sua semana está boa. Continue assim!');
   });
 
+  it('registra o relato ao enviar a mensagem', async () => {
+    await service.streamMessage(
+      'user-1',
+      'Senti um desconforto no joelho durante o treino.',
+      'conv-1',
+      jest.fn(),
+    );
+
+    expect(healthGuidanceService.attachReport).toHaveBeenCalledWith(
+      'user-1',
+      'conv-1',
+      'Senti um desconforto no joelho durante o treino.',
+    );
+  });
+
+  it('não expõe propostas enquanto o relato está sem classificação', async () => {
+    healthGuidanceService.attachReport.mockResolvedValue({
+      id: 'report-1',
+      userId: 'user-1',
+      conversationId: 'conv-1',
+      status: 'guidance',
+      risk: null,
+    });
+    aiService.generateCoachReplyStream.mockResolvedValue({
+      text: 'Pare e não force. Se a dor continuar, procure uma avaliação profissional.',
+      proposal: {
+        session: 1,
+        changes: { plannedDistance: 8000 },
+        reason: 'reduzir volume',
+      },
+      proposals: [
+        {
+          session: 1,
+          changes: { plannedDistance: 8000 },
+          reason: 'reduzir volume',
+        },
+      ],
+      malformed: false,
+    });
+
+    const result = await service.streamMessage(
+      'user-1',
+      'Senti uma dor no joelho.',
+      'conv-1',
+      jest.fn(),
+    );
+
+    expect(result.proposals).toEqual([]);
+    expect(result.proposal).toBeNull();
+    expect(result.message.content).toContain('Pare e não force');
+    expect(aiService.generateCoachReplyStream).toHaveBeenCalledTimes(1);
+
+    const savedCoachMessage = (
+      messageRepository.save.mock.calls[1] as [
+        { proposals?: unknown; rejections?: unknown },
+      ]
+    )[0];
+    expect(savedCoachMessage.proposals).toBeNull();
+    expect(savedCoachMessage.rejections).toBeNull();
+  });
+
+  it('mantém a resposta sem proposta em uma mensagem de continuação do relato, mesmo sem palavra-chave', async () => {
+    healthGuidanceService.attachReport.mockResolvedValue({
+      id: 'report-1',
+      userId: 'user-1',
+      conversationId: 'conv-1',
+      status: 'guidance',
+      risk: null,
+    });
+    aiService.generateCoachReplyStream.mockResolvedValue({
+      text: 'Entendi. Continue de olho e me avise se voltar.',
+      proposal: null,
+      proposals: [
+        {
+          session: 1,
+          changes: { plannedDistance: 8000 },
+          reason: 'reduzir volume',
+        },
+      ],
+      malformed: false,
+    });
+
+    const result = await service.streamMessage(
+      'user-1',
+      'Já passou, obrigado.',
+      'conv-1',
+      jest.fn(),
+    );
+
+    expect(healthGuidanceService.attachReport).toHaveBeenCalledWith(
+      'user-1',
+      'conv-1',
+      'Já passou, obrigado.',
+    );
+    expect(result.proposals).toHaveLength(0);
+    expect(aiService.generateCoachReplyStream).toHaveBeenCalledTimes(1);
+  });
+
   it('deletes all conversations and messages for the user', async () => {
     conversationRepository.find.mockResolvedValue([
       { id: 'conv-1', userId: 'user-1' },
@@ -1355,10 +1466,19 @@ describe('CoachService', () => {
     const result = await service.deleteConversations('user-1');
 
     expect(result).toEqual({ deleted: true });
+    expect(
+      healthGuidanceService.deleteReportsForConversations,
+    ).toHaveBeenCalledWith('user-1', ['conv-1', 'conv-2']);
+    expect(
+      healthGuidanceService.deleteReportsForConversations.mock
+        .invocationCallOrder[0],
+    ).toBeLessThan(messageRepository.delete.mock.invocationCallOrder[0]);
     expect(messageRepository.delete).toHaveBeenCalledTimes(1);
     expect(conversationRepository.delete).toHaveBeenCalledWith({
       userId: 'user-1',
     });
+    // O plano não é tocado ao apagar as conversas.
+    expect(planRepository.findOne).not.toHaveBeenCalled();
   });
 
   it('does nothing when there are no conversations', async () => {
@@ -1367,6 +1487,9 @@ describe('CoachService', () => {
     const result = await service.deleteConversations('user-1');
 
     expect(result).toEqual({ deleted: true });
+    expect(
+      healthGuidanceService.deleteReportsForConversations,
+    ).not.toHaveBeenCalled();
     expect(messageRepository.delete).not.toHaveBeenCalled();
     expect(conversationRepository.delete).not.toHaveBeenCalled();
   });

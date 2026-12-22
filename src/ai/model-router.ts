@@ -39,7 +39,7 @@ const PLAN_CHANGE_PATTERN =
   /\b(mudar|muda|ajust\w*|trocar|troca|reduz\w*|aument\w*|remarc\w*|invert\w*|desativ\w*|ativar|transform\w*|adicion\w*|remov\w*|tirar|tira|colocar|coloca|passar|passa|mover|move)\b/i;
 
 const HEALTH_SIGNAL_PATTERN =
-  /\b(dor|dores|les[ãa]o|les[õo]es|machuc\w*|lesion\w*|sintoma\w*|sa[úu]de|alerta\w*|card[íi]ac\w*|desmaio|press[ãa]o|falta de ar)\b/i;
+  /\b(dor|dores|les[ãa]o|les[õo]es|machuc\w*|lesion\w*|sintoma\w*|sa[úu]de|alerta\w*|card[íi]ac\w*|desmaio|press[ãa]o|falta de ar|desconfort\w*)\b/i;
 
 export const MAX_TOKENS_BY_TASK: Record<AiTask, number> = {
   activity_match: 300,
