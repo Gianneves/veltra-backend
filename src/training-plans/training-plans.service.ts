@@ -290,6 +290,8 @@ export class TrainingPlansService {
         });
       }
 
+      // Os planos já foram filtrados pelo usuário; as sessões são lidas
+      // apenas pelos `planId` desses planos depois da trava confirmar o dono.
       const planIds = orderedPlans.map((plan) => plan.id);
       const sessions = await sessionRepository.find({
         where: { planId: In(planIds) },
@@ -382,8 +384,11 @@ export class TrainingPlansService {
 
   private progressionFreezeWindow(now: Date, weeks: number): string[] {
     const current = this.getWeekStart(now);
+    const limit = Number.isFinite(weeks)
+      ? Math.min(2, Math.max(1, Math.trunc(weeks)))
+      : 2;
     const windowStarts: string[] = [];
-    for (let index = 1; index <= Math.max(1, weeks); index++) {
+    for (let index = 1; index <= limit; index++) {
       const next = new Date(current);
       next.setDate(next.getDate() + index * 7);
       windowStarts.push(next.toISOString());

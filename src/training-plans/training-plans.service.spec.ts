@@ -2691,6 +2691,7 @@ describe('progression freeze', () => {
     const preview = await mocks.service.previewProgressionFreeze(
       'user-1',
       20000,
+      5,
     );
 
     expect(preview).not.toBeNull();

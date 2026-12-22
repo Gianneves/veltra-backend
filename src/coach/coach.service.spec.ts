@@ -1885,6 +1885,53 @@ describe('CoachService', () => {
     expect(retryPrompt).toContain('sem session');
   });
 
+  it('expõe a rejeição `NO_FUTURE_WEEK` do congelamento no array `rejections` do chat', async () => {
+    healthGuidanceService.attachReport.mockResolvedValue(healthReport());
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ risk: 'self_care' }),
+    );
+    healthGuidanceService.buildProgressionFreezeProposal.mockResolvedValue({
+      rejection: {
+        code: 'NO_FUTURE_WEEK',
+        message:
+          'Não encontrei semanas seguintes no seu plano para congelar a progressão. Nada foi alterado.',
+      },
+    });
+    aiService.generateCoachReplyStream.mockResolvedValue({
+      text: 'Vamos congelar a progressão das próximas semanas.',
+      proposal: {
+        kind: 'progression_freeze',
+        changes: {},
+        reason: 'Recuperação',
+      },
+      proposals: [
+        {
+          kind: 'progression_freeze',
+          changes: {},
+          reason: 'Recuperação',
+        },
+      ],
+      malformed: false,
+    });
+
+    const result = await service.streamMessage(
+      'user-1',
+      'Senti um desconforto leve no fim da corrida.',
+      'conv-1',
+      jest.fn(),
+    );
+
+    expect(result.proposals).toEqual([]);
+    expect(result.rejections).toEqual([
+      {
+        session: null,
+        code: 'NO_FUTURE_WEEK',
+        message:
+          'Não encontrei semanas seguintes no seu plano para congelar a progressão. Nada foi alterado.',
+      },
+    ]);
+  });
+
   it('descarta progression_freeze no follow-up e mantém o tipo fora do contexto', async () => {
     healthGuidanceService.attachReport.mockResolvedValue(
       healthReport({

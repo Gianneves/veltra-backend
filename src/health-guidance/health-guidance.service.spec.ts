@@ -2184,6 +2184,37 @@ describe('HealthGuidanceService', () => {
     expect(reportRepository.rows()[0].status).toBe('guidance');
   });
 
+  it('recusa aplicar progression_freeze com relato fora de `guidance`', async () => {
+    const proposal = validatedFreezeProposal();
+    const decorated = decorateGuidanceProposals(
+      REPORT_ID,
+      [proposal],
+      GENERATED_AT,
+    )[0];
+    await build(
+      [pendingReport({ status: 'awaiting_return' })],
+      [
+        {
+          id: 'msg-1',
+          conversationId: CONVERSATION_ID,
+          role: 'coach',
+          content: 'Proponho congelar a progressão.',
+          proposals: [decorated],
+        },
+      ],
+    );
+
+    await expect(
+      service.decideProposal('user-1', REPORT_ID, decorated.key, 'applied'),
+    ).rejects.toMatchObject({
+      response: { code: 'PROPOSAL_NOT_FOUND' },
+    });
+
+    expect(trainingPlansService.freezeProgression).not.toHaveBeenCalled();
+    expect(reportRepository.save).not.toHaveBeenCalled();
+    expect(reportRepository.rows()[0].decisions ?? []).toHaveLength(0);
+  });
+
   it('recusa progression_freeze com `NO_FUTURE_WEEK` na prévia e na aplicação sem gravar decisão', async () => {
     await build();
     trainingPlansService.getWeekVolumeBaseline.mockResolvedValueOnce(null);

@@ -549,6 +549,13 @@ export class HealthGuidanceService {
 
         if (decision === 'applied') {
           if (proposal.kind === 'progression_freeze') {
+            if (locked.status !== 'guidance') {
+              throw new BadRequestException({
+                code: 'PROPOSAL_NOT_FOUND',
+                message:
+                  'O congelamento desta proposta não está mais disponível. Peça a orientação de novo.',
+              });
+            }
             const baseline = await this.resolveReportBaseline(
               userId,
               locked.createdAt,
