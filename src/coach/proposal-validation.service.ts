@@ -18,10 +18,31 @@ export interface ProposalSessionBefore {
   plannedPace: number;
 }
 
-export interface ValidatedProposal extends CoachProposal {
-  sessionId: string;
-  planId: string;
-  before: ProposalSessionBefore;
+export interface ProposalWeekVolume {
+  weekStart: string;
+  plannedKm: number;
+}
+
+export interface ProposalWeeksWindow {
+  weeks: ProposalWeekVolume[];
+}
+
+export function isWeeksWindow(value: unknown): value is ProposalWeeksWindow {
+  return (
+    !!value &&
+    typeof value === 'object' &&
+    Array.isArray((value as { weeks?: unknown }).weeks)
+  );
+}
+
+export interface ValidatedProposal {
+  kind?: 'session_change' | 'return_session' | 'progression_freeze';
+  session?: number;
+  sessionId?: string;
+  planId?: string;
+  before: ProposalSessionBefore | ProposalWeeksWindow;
+  changes: CoachProposal['changes'] | ProposalWeeksWindow;
+  reason: string;
 }
 
 export type ProposalRejectionCode =
@@ -32,7 +53,8 @@ export type ProposalRejectionCode =
   | 'EMPTY_CHANGES'
   | 'MALFORMED'
   | 'DAY_COLLISION'
-  | 'NO_REST_DAY';
+  | 'NO_REST_DAY'
+  | 'NO_FUTURE_WEEK';
 
 export interface ProposalRejection {
   session: number | null;
@@ -53,6 +75,12 @@ const RETURN_SESSION_OUTSIDE_REPORT_MESSAGE =
 const DUPLICATE_RETURN_SESSION_MESSAGE =
   'Só posso propor uma sessão de retorno por resposta — considerei só a primeira. Nada foi alterado para a repetição.';
 
+const PROGRESSION_FREEZE_OUTSIDE_REPORT_MESSAGE =
+  'O congelamento da progressão só pode ser proposto no relato de orientação. Nada foi alterado.';
+
+const DUPLICATE_PROGRESSION_FREEZE_MESSAGE =
+  'Só posso propor um congelamento da progressão por resposta — considerei só o primeiro. Nada foi alterado para a repetição.';
+
 export interface ProposalValidationContext {
   /**
    * Quando a validação vem do relato de orientação, sessão concluída — mesmo
@@ -62,6 +90,10 @@ export interface ProposalValidationContext {
   requireOpenSession?: boolean;
   /** Só o relato de orientação aceita a proposta de sessão de retorno. */
   allowReturnSession?: boolean;
+  /** Só o relato de orientação aceita o congelamento da progressão. */
+  allowProgressionFreeze?: boolean;
+  /** Instante de criação do relato, para achar a semana-base do congelamento. */
+  reportCreatedAt?: Date;
 }
 
 @Injectable()
@@ -84,21 +116,32 @@ export class ProposalValidationService {
   }> {
     const proposals: ValidatedProposal[] = [];
     const rejections: ProposalRejection[] = [];
-    const seenSessions = new Set<number | 'return_session'>();
+    const seenSessions = new Set<
+      number | 'return_session' | 'progression_freeze'
+    >();
 
     for (const item of rawProposals) {
       const isReturnSession = item.kind === 'return_session';
-      const sessionKey: number | 'return_session' = isReturnSession
-        ? 'return_session'
-        : (item.session as number);
+      const isProgressionFreeze = item.kind === 'progression_freeze';
+      const sessionKey: number | 'return_session' | 'progression_freeze' =
+        isReturnSession
+          ? 'return_session'
+          : isProgressionFreeze
+            ? 'progression_freeze'
+            : (item.session as number);
 
       if (seenSessions.has(sessionKey)) {
         rejections.push({
-          session: isReturnSession ? null : (item.session ?? null),
+          session:
+            isReturnSession || isProgressionFreeze
+              ? null
+              : (item.session ?? null),
           code: 'MALFORMED',
           message: isReturnSession
             ? DUPLICATE_RETURN_SESSION_MESSAGE
-            : `Sessão [${item.session}] repetida no mesmo pedido — considerei só a primeira. Nada foi alterado para a repetição.`,
+            : isProgressionFreeze
+              ? DUPLICATE_PROGRESSION_FREEZE_MESSAGE
+              : `Sessão [${item.session}] repetida no mesmo pedido — considerei só a primeira. Nada foi alterado para a repetição.`,
         });
         continue;
       }
@@ -136,16 +179,30 @@ export class ProposalValidationService {
   ): Promise<ValidatedProposal[]> {
     if (proposals.length === 0) return proposals;
 
+    const passThrough = proposals.filter(
+      (proposal) => proposal.kind === 'progression_freeze',
+    );
+    const sessionProposals = proposals.filter(
+      (proposal) => proposal.kind !== 'progression_freeze',
+    );
+    if (sessionProposals.length === 0) return proposals;
+
     const byPlan = new Map<string, ValidatedProposal[]>();
-    for (const proposal of proposals) {
-      const list = byPlan.get(proposal.planId) ?? [];
+    for (const proposal of sessionProposals) {
+      const planId = proposal.planId as string;
+      const list = byPlan.get(planId) ?? [];
       list.push(proposal);
-      byPlan.set(proposal.planId, list);
+      byPlan.set(planId, list);
     }
 
     const accepted: ValidatedProposal[] = [];
 
     for (const [planId, items] of byPlan) {
+      const beforeOf = (item: ValidatedProposal): ProposalSessionBefore =>
+        item.before as ProposalSessionBefore;
+      const changesOf = (item: ValidatedProposal): CoachProposal['changes'] =>
+        item.changes as CoachProposal['changes'];
+
       let siblings: TrainingSession[] = [];
       try {
         siblings = await this.sessionRepository.find({
@@ -161,8 +218,8 @@ export class ProposalValidationService {
           (item) =>
             ({
               id: item.sessionId,
-              day: item.before.day,
-              type: item.before.type,
+              day: beforeOf(item).day,
+              type: beforeOf(item).type,
             }) as TrainingSession,
         );
       }
@@ -177,7 +234,10 @@ export class ProposalValidationService {
         finalDay.set(sibling.id, sibling.day);
       }
       for (const item of items) {
-        finalDay.set(item.sessionId, item.changes.day ?? item.before.day);
+        finalDay.set(
+          item.sessionId as string,
+          changesOf(item).day ?? beforeOf(item).day,
+        );
       }
 
       const claimed = new Map<string, string>();
@@ -188,11 +248,12 @@ export class ProposalValidationService {
       }
 
       for (const item of items) {
-        const day = finalDay.get(item.sessionId) as string;
+        const sessionId = item.sessionId as string;
+        const day = finalDay.get(sessionId) as string;
         if (claimed.has(day)) {
           const occupant = siblings.find(
             (s) =>
-              s.id !== item.sessionId &&
+              s.id !== sessionId &&
               (finalDay.get(s.id) ?? s.day) === day &&
               !items.some((other) => other.sessionId === s.id),
           );
@@ -205,12 +266,12 @@ export class ProposalValidationService {
           });
           continue;
         }
-        claimed.set(day, item.sessionId);
+        claimed.set(day, sessionId);
         accepted.push(item);
       }
     }
 
-    return accepted;
+    return [...accepted, ...passThrough];
   }
 
   private async validateSingleProposal(
@@ -225,6 +286,31 @@ export class ProposalValidationService {
     ): { rejection: ProposalRejection } => ({
       rejection: { session: proposal.session ?? null, code, message },
     });
+
+    if (proposal.kind === 'progression_freeze') {
+      if (!context.allowProgressionFreeze) {
+        return fail('MALFORMED', PROGRESSION_FREEZE_OUTSIDE_REPORT_MESSAGE);
+      }
+
+      const result =
+        await this.healthGuidanceService.buildProgressionFreezeProposal(
+          userId,
+          proposal.reason,
+          context.reportCreatedAt,
+        );
+
+      if (!result.proposal) {
+        return {
+          rejection: {
+            session: null,
+            code: result.rejection.code,
+            message: result.rejection.message,
+          },
+        };
+      }
+
+      return { proposal: result.proposal };
+    }
 
     if (proposal.kind === 'return_session') {
       if (!context.allowReturnSession) {

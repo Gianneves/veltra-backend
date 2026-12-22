@@ -56,7 +56,7 @@ export interface WeeklyReviewResult {
 }
 
 export interface CoachProposal {
-  kind?: 'session_change' | 'return_session';
+  kind?: 'session_change' | 'return_session' | 'progression_freeze';
   session?: number;
   changes: {
     type?: string;
@@ -114,6 +114,7 @@ function sanitizeChanges(raw: unknown): CoachProposal['changes'] {
 function parseProposalItem(
   raw: unknown,
   allowReturnSession: boolean,
+  allowProgressionFreeze: boolean,
 ): CoachProposal | null {
   if (!raw || typeof raw !== 'object') return null;
   const parsed = raw as {
@@ -130,6 +131,17 @@ function parseProposalItem(
     // modelo tenha enviado junto são descartados.
     return {
       kind: 'return_session',
+      changes: {},
+      reason,
+    };
+  }
+
+  if (parsed.kind === 'progression_freeze') {
+    if (!allowProgressionFreeze) return null;
+    // O servidor calcula semanas, volumes e chave: sessão, semanas, volumes,
+    // distância, pace e dia enviados pelo modelo são descartados.
+    return {
+      kind: 'progression_freeze',
       changes: {},
       reason,
     };
@@ -161,6 +173,7 @@ function parseProposalItems(
   raw: unknown,
   strict = true,
   allowReturnSession = true,
+  allowProgressionFreeze = true,
 ): {
   proposals: CoachProposal[];
   malformed: boolean;
@@ -170,7 +183,11 @@ function parseProposalItems(
   let discarded = 0;
 
   for (const item of items.slice(0, MAX_COACH_PROPOSALS)) {
-    const parsed = parseProposalItem(item, allowReturnSession);
+    const parsed = parseProposalItem(
+      item,
+      allowReturnSession,
+      allowProgressionFreeze,
+    );
     if (parsed) {
       proposals.push(parsed);
     } else {
@@ -710,7 +727,7 @@ Regras: escolha apenas ids presentes em "candidatos"; prefira o candidato com ma
       const { proposals, malformed } =
         parsed.proposals === undefined || parsed.proposals === null
           ? { proposals: [], malformed: false }
-          : parseProposalItems(parsed.proposals, false, false);
+          : parseProposalItems(parsed.proposals, false, false, false);
 
       return {
         content: {

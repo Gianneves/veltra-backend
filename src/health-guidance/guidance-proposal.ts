@@ -1,11 +1,24 @@
 import { createHash } from 'node:crypto';
-import type { ValidatedProposal } from 'src/coach/proposal-validation.service';
+import type {
+  ProposalWeekVolume,
+  ValidatedProposal,
+} from 'src/coach/proposal-validation.service';
+
+function weeksOf(
+  changes: ValidatedProposal['changes'],
+): ProposalWeekVolume[] | undefined {
+  if (!changes || typeof changes !== 'object') return undefined;
+  const weeks = (changes as { weeks?: unknown }).weeks;
+  return Array.isArray(weeks) ? (weeks as ProposalWeekVolume[]) : undefined;
+}
 
 /**
- * Tipo de proposta do relato de orientação. `progression_freeze` (T06) entra
- * depois, na mesma forma.
+ * Tipo de proposta do relato de orientação.
  */
-export type GuidanceProposalKind = 'session_change' | 'return_session';
+export type GuidanceProposalKind =
+  | 'session_change'
+  | 'return_session'
+  | 'progression_freeze';
 
 export interface GuidanceProposal extends ValidatedProposal {
   kind: GuidanceProposalKind;
@@ -37,14 +50,15 @@ function canonicalize(value: unknown): unknown {
 export function buildGuidanceProposalKey(
   reportId: string,
   kind: GuidanceProposalKind,
-  sessionId: string,
+  sessionId: string | undefined,
   changes: ValidatedProposal['changes'],
   generatedAt: Date,
+  weeks?: ProposalWeekVolume[],
 ): string {
   const payload = canonicalize({
     reportId,
     kind,
-    sessionId,
+    ...(weeks ? { weeks } : { sessionId }),
     changes,
     generatedAt: generatedAt.toISOString(),
   });
@@ -66,6 +80,8 @@ export function decorateGuidanceProposals(
 ): GuidanceProposal[] {
   return proposals.map((proposal) => {
     const kind: GuidanceProposalKind = proposal.kind ?? 'session_change';
+    const weeks =
+      kind === 'progression_freeze' ? weeksOf(proposal.changes) : undefined;
 
     return {
       ...proposal,
@@ -77,6 +93,7 @@ export function decorateGuidanceProposals(
         proposal.sessionId,
         proposal.changes,
         generatedAt,
+        weeks,
       ),
     };
   });

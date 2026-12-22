@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Not, Repository } from 'typeorm';
-import { AiService } from 'src/ai/ai.service';
+import { AiService, type CoachProposal } from 'src/ai/ai.service';
 import { hasHealthSignal } from 'src/ai/model-router';
 import { CoachMessage } from 'src/coach/entities/coach-message.entity';
 import type { ValidatedProposal } from 'src/coach/proposal-validation.service';
@@ -67,6 +67,10 @@ const NO_REST_DAY_MESSAGE =
   'Não encontrei um dia de descanso futuro nesta semana nem na próxima para a sessão de retorno. Nada foi alterado.';
 const RETURN_SESSION_AGE_CAP_MESSAGE =
   'Sessão de retorno: não propus 3 km por segurança para a sua idade. Nada foi alterado — quer uma opção dentro do limite?';
+const NO_FUTURE_WEEK_MESSAGE =
+  'Não encontrei semanas seguintes no seu plano para congelar a progressão. Nada foi alterado.';
+const NO_FREEZE_BASE_MESSAGE =
+  'Não encontrei o plano da semana do relato com volume para congelar a progressão. Nada foi alterado.';
 const FOLLOW_UP_QUESTION =
   'Como você se sentiu na sessão de retorno? A dor voltou, aumentou ou passou?';
 const FOLLOW_UP_LOCK_PREFIX = 'health-guidance:follow-up:';
@@ -80,6 +84,15 @@ export interface ReturnSessionRejection {
 export type ReturnSessionProposalResult =
   | { proposal: ValidatedProposal; rejection?: undefined }
   | { proposal?: undefined; rejection: ReturnSessionRejection };
+
+export interface ProgressionFreezeRejection {
+  code: 'NO_FUTURE_WEEK';
+  message: string;
+}
+
+export type ProgressionFreezeProposalResult =
+  | { proposal: ValidatedProposal; rejection?: undefined }
+  | { proposal?: undefined; rejection: ProgressionFreezeRejection };
 
 @Injectable()
 export class HealthGuidanceService {
@@ -276,6 +289,49 @@ export class HealthGuidanceService {
           plannedPace,
           notes: RETURN_SESSION_NOTE,
         },
+        reason,
+      },
+    };
+  }
+
+  /**
+   * Monta a proposta de congelamento da progressão a partir do plano da
+   * semana do relato e das duas semanas seguintes. O servidor calcula as
+   * semanas e os volumes antes/depois (já com os pisos); o modelo só declara
+   * kind e motivo. Sem plano na semana do relato, base não positiva ou sem
+   * semana seguinte, devolve `NO_FUTURE_WEEK`.
+   */
+  async buildProgressionFreezeProposal(
+    userId: string,
+    reason: string,
+    reportCreatedAt?: Date,
+  ): Promise<ProgressionFreezeProposalResult> {
+    const baseline = await this.resolveReportBaseline(userId, reportCreatedAt);
+    if (baseline === null) {
+      return {
+        rejection: {
+          code: 'NO_FUTURE_WEEK',
+          message: NO_FREEZE_BASE_MESSAGE,
+        },
+      };
+    }
+
+    const preview = await this.trainingPlansService.previewProgressionFreeze(
+      userId,
+      baseline,
+      2,
+    );
+    if (!preview || preview.changes.weeks.length === 0) {
+      return {
+        rejection: { code: 'NO_FUTURE_WEEK', message: NO_FUTURE_WEEK_MESSAGE },
+      };
+    }
+
+    return {
+      proposal: {
+        kind: 'progression_freeze',
+        before: preview.before,
+        changes: preview.changes,
         reason,
       },
     };
@@ -489,35 +545,64 @@ export class HealthGuidanceService {
           });
         }
 
+        let decisionChanges: ValidatedProposal['changes'] = proposal.changes;
+
         if (decision === 'applied') {
-          if (
-            proposal.kind === 'return_session' &&
-            locked.status !== 'guidance'
-          ) {
-            throw new BadRequestException({
-              code: 'PROPOSAL_NOT_FOUND',
-              message:
-                'A sessão de retorno desta proposta não está mais disponível. Peça a orientação de novo.',
-            });
-          }
+          if (proposal.kind === 'progression_freeze') {
+            if (locked.status !== 'guidance') {
+              throw new BadRequestException({
+                code: 'PROPOSAL_NOT_FOUND',
+                message:
+                  'O congelamento desta proposta não está mais disponível. Peça a orientação de novo.',
+              });
+            }
+            const baseline = await this.resolveReportBaseline(
+              userId,
+              locked.createdAt,
+            );
+            if (baseline === null) {
+              throw new BadRequestException({
+                code: 'NO_FUTURE_WEEK',
+                message: NO_FREEZE_BASE_MESSAGE,
+              });
+            }
+            const frozen = await this.trainingPlansService.freezeProgression(
+              userId,
+              baseline,
+              2,
+              proposal.reason,
+            );
+            decisionChanges = frozen.changes;
+          } else {
+            if (
+              proposal.kind === 'return_session' &&
+              locked.status !== 'guidance'
+            ) {
+              throw new BadRequestException({
+                code: 'PROPOSAL_NOT_FOUND',
+                message:
+                  'A sessão de retorno desta proposta não está mais disponível. Peça a orientação de novo.',
+              });
+            }
 
-          const updated = await this.trainingPlansService.updateSession(
-            proposal.planId,
-            proposal.sessionId,
-            userId,
-            proposal.changes,
-          );
-          if (!updated) {
-            throw new BadRequestException({
-              code: 'PROPOSAL_NOT_FOUND',
-              message:
-                'A sessão desta proposta não está mais no plano. Peça a orientação de novo.',
-            });
-          }
+            const updated = await this.trainingPlansService.updateSession(
+              proposal.planId as string,
+              proposal.sessionId as string,
+              userId,
+              proposal.changes as CoachProposal['changes'],
+            );
+            if (!updated) {
+              throw new BadRequestException({
+                code: 'PROPOSAL_NOT_FOUND',
+                message:
+                  'A sessão desta proposta não está mais no plano. Peça a orientação de novo.',
+              });
+            }
 
-          if (proposal.kind === 'return_session') {
-            locked.returnSessionId = proposal.sessionId;
-            locked.status = 'awaiting_return';
+            if (proposal.kind === 'return_session') {
+              locked.returnSessionId = proposal.sessionId;
+              locked.status = 'awaiting_return';
+            }
           }
         }
 
@@ -525,7 +610,7 @@ export class HealthGuidanceService {
           proposalKey: proposal.key,
           kind: proposal.kind ?? 'session_change',
           decision,
-          changes: proposal.changes,
+          changes: decisionChanges,
           reason: {
             proposal: proposal.reason,
             ...(athleteReason ? { athlete: athleteReason } : {}),
@@ -576,6 +661,21 @@ export class HealthGuidanceService {
         (item) => item.key === proposalKey && item.reportId === report.id,
       ) ?? null
     );
+  }
+
+  private async resolveReportBaseline(
+    userId: string,
+    reportCreatedAt?: Date,
+  ): Promise<number | null> {
+    const weekStart = currentWeekStart(reportCreatedAt ?? new Date());
+    const baseline = await this.trainingPlansService.getWeekVolumeBaseline(
+      userId,
+      weekStart.toISOString(),
+    );
+    if (baseline === null || baseline === undefined || baseline <= 0) {
+      return null;
+    }
+    return baseline;
   }
 
   private resolveReturnSessionPace(

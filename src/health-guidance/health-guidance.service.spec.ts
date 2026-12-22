@@ -264,7 +264,12 @@ describe('HealthGuidanceService', () => {
   let sessionRepository: ReturnType<typeof createSessionRepository>;
   let athleteProfileService: { getAge: jest.Mock };
   let aiService: { assessHealthRisk: jest.Mock };
-  let trainingPlansService: { updateSession: jest.Mock };
+  let trainingPlansService: {
+    updateSession: jest.Mock;
+    getWeekVolumeBaseline: jest.Mock;
+    previewProgressionFreeze: jest.Mock;
+    freezeProgression: jest.Mock;
+  };
   let redisService: { setNx: jest.Mock };
 
   async function build(
@@ -286,8 +291,25 @@ describe('HealthGuidanceService', () => {
       getAge: jest.fn().mockResolvedValue(undefined),
     };
     aiService = { assessHealthRisk: jest.fn().mockResolvedValue('self_care') };
+    const freezePreview = {
+      before: {
+        weeks: [
+          { weekStart: localWeekStart(1), plannedKm: 32000 },
+          { weekStart: localWeekStart(2), plannedKm: 24000 },
+        ],
+      },
+      changes: {
+        weeks: [
+          { weekStart: localWeekStart(1), plannedKm: 20000 },
+          { weekStart: localWeekStart(2), plannedKm: 20000 },
+        ],
+      },
+    };
     trainingPlansService = {
       updateSession: jest.fn().mockResolvedValue({ id: 'session-1' }),
+      getWeekVolumeBaseline: jest.fn().mockResolvedValue(20000),
+      previewProgressionFreeze: jest.fn().mockResolvedValue(freezePreview),
+      freezeProgression: jest.fn().mockResolvedValue(freezePreview),
     };
     redisService = { setNx: jest.fn().mockResolvedValue(true) };
 
@@ -648,6 +670,28 @@ describe('HealthGuidanceService', () => {
       },
       changes: { plannedDistance: 8000 },
       reason: 'Aliviar o volume da semana',
+      ...overrides,
+    };
+  }
+
+  function validatedFreezeProposal(
+    overrides: Partial<ValidatedProposal> = {},
+  ): ValidatedProposal {
+    return {
+      kind: 'progression_freeze',
+      before: {
+        weeks: [
+          { weekStart: localWeekStart(1), plannedKm: 32000 },
+          { weekStart: localWeekStart(2), plannedKm: 24000 },
+        ],
+      },
+      changes: {
+        weeks: [
+          { weekStart: localWeekStart(1), plannedKm: 20000 },
+          { weekStart: localWeekStart(2), plannedKm: 20000 },
+        ],
+      },
+      reason: 'Recuperação',
       ...overrides,
     };
   }
@@ -1965,5 +2009,246 @@ describe('HealthGuidanceService', () => {
     expect(trainingPlansService.updateSession).not.toHaveBeenCalled();
     expect(sessionRepository.findOne).not.toHaveBeenCalled();
     expect(messageRepository.rows()).toHaveLength(1);
+  });
+
+  it('monta a proposta progression_freeze com as duas semanas seguintes e os volumes antes/depois', async () => {
+    await build();
+    const preview = {
+      before: {
+        weeks: [
+          { weekStart: localWeekStart(1), plannedKm: 32000 },
+          { weekStart: localWeekStart(2), plannedKm: 25000 },
+        ],
+      },
+      changes: {
+        weeks: [
+          { weekStart: localWeekStart(1), plannedKm: 20000 },
+          { weekStart: localWeekStart(2), plannedKm: 20000 },
+        ],
+      },
+    };
+    trainingPlansService.previewProgressionFreeze.mockResolvedValueOnce(
+      preview,
+    );
+    const reportCreatedAt = new Date(2026, 11, 13, 10, 0, 0);
+    const expectedWeekStart = new Date(2026, 11, 7, 0, 0, 0, 0);
+
+    const result = await service.buildProgressionFreezeProposal(
+      'user-1',
+      'Recuperação',
+      reportCreatedAt,
+    );
+
+    expect(trainingPlansService.getWeekVolumeBaseline).toHaveBeenCalledWith(
+      'user-1',
+      expectedWeekStart.toISOString(),
+    );
+    expect(trainingPlansService.previewProgressionFreeze).toHaveBeenCalledWith(
+      'user-1',
+      20000,
+      2,
+    );
+    expect(result.rejection).toBeUndefined();
+    expect(result.proposal).toEqual({
+      kind: 'progression_freeze',
+      before: preview.before,
+      changes: preview.changes,
+      reason: 'Recuperação',
+    });
+    expect(result.proposal).not.toHaveProperty('session');
+    expect(result.proposal).not.toHaveProperty('sessionId');
+    expect(result.proposal).not.toHaveProperty('planId');
+  });
+
+  it('recusa progression_freeze com `NO_FUTURE_WEEK` quando não há semanas seguintes', async () => {
+    await build();
+    trainingPlansService.previewProgressionFreeze.mockResolvedValueOnce(null);
+
+    const result = await service.buildProgressionFreezeProposal(
+      'user-1',
+      'Recuperação',
+    );
+
+    expect(result.proposal).toBeUndefined();
+    expect(result.rejection).toMatchObject({
+      code: 'NO_FUTURE_WEEK',
+      message: expect.stringContaining('semana') as string,
+    });
+  });
+
+  it('devolve em `changes.weeks` o volume final da prévia quando os pisos limitam o corte', async () => {
+    await build();
+    const preview = {
+      before: {
+        weeks: [
+          { weekStart: localWeekStart(1), plannedKm: 28000 },
+          { weekStart: localWeekStart(2), plannedKm: 24000 },
+        ],
+      },
+      changes: {
+        weeks: [
+          { weekStart: localWeekStart(1), plannedKm: 17400 },
+          { weekStart: localWeekStart(2), plannedKm: 20000 },
+        ],
+      },
+    };
+    trainingPlansService.previewProgressionFreeze.mockResolvedValueOnce(
+      preview,
+    );
+
+    const result = await service.buildProgressionFreezeProposal(
+      'user-1',
+      'Recuperação',
+    );
+
+    expect(result.proposal?.changes).toEqual({
+      weeks: [
+        { weekStart: localWeekStart(1), plannedKm: 17400 },
+        { weekStart: localWeekStart(2), plannedKm: 20000 },
+      ],
+    });
+    expect(result.proposal?.changes).not.toEqual(result.proposal?.before);
+  });
+
+  it('aplica progression_freeze, chama freezeProgression e grava `applied` com o retrato das semanas', async () => {
+    const freezeResult = {
+      before: {
+        weeks: [
+          { weekStart: localWeekStart(1), plannedKm: 30000 },
+          { weekStart: localWeekStart(2), plannedKm: 24000 },
+        ],
+      },
+      changes: {
+        weeks: [
+          { weekStart: localWeekStart(1), plannedKm: 17400 },
+          { weekStart: localWeekStart(2), plannedKm: 20000 },
+        ],
+      },
+    };
+    const proposal = validatedFreezeProposal();
+    const decorated = await buildPendingDecision(proposal);
+    trainingPlansService.freezeProgression.mockResolvedValueOnce(freezeResult);
+
+    const view = await service.decideProposal(
+      'user-1',
+      REPORT_ID,
+      decorated.key,
+      'applied',
+    );
+
+    expect(trainingPlansService.updateSession).not.toHaveBeenCalled();
+    expect(trainingPlansService.getWeekVolumeBaseline).toHaveBeenCalledWith(
+      'user-1',
+      expect.any(String),
+    );
+    expect(trainingPlansService.freezeProgression).toHaveBeenCalledWith(
+      'user-1',
+      20000,
+      2,
+      proposal.reason,
+    );
+    expect(view.status).toBe('guidance');
+    expect(view.decisions).toHaveLength(1);
+    expect(view.decisions[0]).toMatchObject({
+      proposalKey: decorated.key,
+      kind: 'progression_freeze',
+      decision: 'applied',
+      changes: freezeResult.changes,
+      reason: { proposal: proposal.reason },
+    });
+    expect(reportRepository.rows()[0].decisions).toHaveLength(1);
+    expect(reportRepository.rows()[0].status).toBe('guidance');
+  });
+
+  it('não grava decisão quando freezeProgression recusa', async () => {
+    const proposal = validatedFreezeProposal();
+    const decorated = await buildPendingDecision(proposal);
+    trainingPlansService.freezeProgression.mockRejectedValueOnce(
+      new BadRequestException({
+        code: 'NO_FUTURE_WEEK',
+        message: 'Não há semanas seguintes para congelar.',
+      }),
+    );
+
+    await expect(
+      service.decideProposal('user-1', REPORT_ID, decorated.key, 'applied'),
+    ).rejects.toMatchObject({
+      response: {
+        code: 'NO_FUTURE_WEEK',
+        message: 'Não há semanas seguintes para congelar.',
+      },
+    });
+
+    expect(reportRepository.save).not.toHaveBeenCalled();
+    expect(reportRepository.rows()[0].decisions ?? []).toHaveLength(0);
+    expect(reportRepository.rows()[0].status).toBe('guidance');
+  });
+
+  it('recusa aplicar progression_freeze com relato fora de `guidance`', async () => {
+    const proposal = validatedFreezeProposal();
+    const decorated = decorateGuidanceProposals(
+      REPORT_ID,
+      [proposal],
+      GENERATED_AT,
+    )[0];
+    await build(
+      [pendingReport({ status: 'awaiting_return' })],
+      [
+        {
+          id: 'msg-1',
+          conversationId: CONVERSATION_ID,
+          role: 'coach',
+          content: 'Proponho congelar a progressão.',
+          proposals: [decorated],
+        },
+      ],
+    );
+
+    await expect(
+      service.decideProposal('user-1', REPORT_ID, decorated.key, 'applied'),
+    ).rejects.toMatchObject({
+      response: { code: 'PROPOSAL_NOT_FOUND' },
+    });
+
+    expect(trainingPlansService.freezeProgression).not.toHaveBeenCalled();
+    expect(reportRepository.save).not.toHaveBeenCalled();
+    expect(reportRepository.rows()[0].decisions ?? []).toHaveLength(0);
+  });
+
+  it('recusa progression_freeze com `NO_FUTURE_WEEK` na prévia e na aplicação sem gravar decisão', async () => {
+    await build();
+    trainingPlansService.getWeekVolumeBaseline.mockResolvedValueOnce(null);
+
+    const noBasePreview = await service.buildProgressionFreezeProposal(
+      'user-1',
+      'Recuperação',
+    );
+    expect(noBasePreview.proposal).toBeUndefined();
+    expect(noBasePreview.rejection?.code).toBe('NO_FUTURE_WEEK');
+
+    trainingPlansService.getWeekVolumeBaseline.mockResolvedValueOnce(0);
+    const zeroPreview = await service.buildProgressionFreezeProposal(
+      'user-1',
+      'Recuperação',
+    );
+    expect(zeroPreview.proposal).toBeUndefined();
+    expect(zeroPreview.rejection?.code).toBe('NO_FUTURE_WEEK');
+    expect(
+      trainingPlansService.previewProgressionFreeze,
+    ).not.toHaveBeenCalled();
+
+    const proposal = validatedFreezeProposal();
+    const decorated = await buildPendingDecision(proposal);
+    trainingPlansService.getWeekVolumeBaseline.mockResolvedValueOnce(null);
+
+    await expect(
+      service.decideProposal('user-1', REPORT_ID, decorated.key, 'applied'),
+    ).rejects.toMatchObject({
+      response: { code: 'NO_FUTURE_WEEK' },
+    });
+
+    expect(trainingPlansService.freezeProgression).not.toHaveBeenCalled();
+    expect(reportRepository.save).not.toHaveBeenCalled();
+    expect(reportRepository.rows()[0].decisions ?? []).toHaveLength(0);
   });
 });

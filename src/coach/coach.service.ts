@@ -67,6 +67,9 @@ Use apenas números [N] de sessões futuras listadas no contexto. Cada semana te
 const RETURN_SESSION_RETRY_INSTRUCTION =
   ' No relato de cuidado leve, para propor uma sessão de retorno use exatamente {"kind":"return_session","reason":"motivo curto"}, sem session, dia, distância ou pace — o servidor escolhe o próximo descanso e calcula a sessão.';
 
+const PROGRESSION_FREEZE_RETRY_INSTRUCTION =
+  ' No relato de cuidado leve, para congelar a progressão use exatamente {"kind":"progression_freeze","reason":"motivo curto"}, sem session, dia, distância, pace, semanas ou volumes — o servidor calcula as duas semanas seguintes e os volumes.';
+
 const VERDICT_LABELS: Record<AdherenceVerdict, string> = {
   no_plano: 'No plano',
   proximo: 'Próximo do plano',
@@ -254,8 +257,16 @@ export class CoachService {
     const allowProposals =
       this.healthGuidanceService.allowsPlanProposals(report);
     const allowReturnSession = report?.status === 'guidance';
+    const allowProgressionFreeze = report?.status === 'guidance';
+    const reportCreatedAt = report?.createdAt
+      ? new Date(report.createdAt)
+      : undefined;
     const safety = report?.risk
-      ? safetyInstructions(report.risk, allowReturnSession)
+      ? safetyInstructions(
+          report.risk,
+          allowReturnSession,
+          allowProgressionFreeze,
+        )
       : null;
     const followUp =
       isFollowUpAnswer && report?.risk
@@ -293,6 +304,8 @@ export class CoachService {
         {
           requireOpenSession: Boolean(report),
           allowReturnSession,
+          allowProgressionFreeze,
+          reportCreatedAt,
         },
       );
       proposals = validated.proposals;
@@ -317,6 +330,8 @@ export class CoachService {
           rejections,
           Boolean(report),
           allowReturnSession,
+          allowProgressionFreeze,
+          reportCreatedAt,
         );
         proposals = [...proposals, ...retry.proposals];
         // Mesma validação pode repetir a rejeição (ex.: o retry insistiu no
@@ -737,6 +752,8 @@ export class CoachService {
     rejectionsSoFar: ProposalRejection[],
     requireOpenSession: boolean,
     allowReturnSession: boolean,
+    allowProgressionFreeze: boolean,
+    reportCreatedAt?: Date,
   ): Promise<{
     proposals: ValidatedProposal[];
     rejections: ProposalRejection[];
@@ -760,7 +777,7 @@ export class CoachService {
     try {
       const retryPrompt = `${PROPOSAL_RETRY_PROMPT}${
         allowReturnSession ? RETURN_SESSION_RETRY_INSTRUCTION : ''
-      }`;
+      }${allowProgressionFreeze ? PROGRESSION_FREEZE_RETRY_INSTRUCTION : ''}`;
       retry = await this.aiService.generateCoachReplyStream(
         `${retryPrompt}\n\n${context}`,
         [
@@ -788,7 +805,12 @@ export class CoachService {
       userId,
       raw,
       proposalSessions,
-      { requireOpenSession, allowReturnSession },
+      {
+        requireOpenSession,
+        allowReturnSession,
+        allowProgressionFreeze,
+        reportCreatedAt,
+      },
     );
   }
 

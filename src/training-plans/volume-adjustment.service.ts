@@ -21,6 +21,29 @@ const TYPE_PRIORITY: Record<string, number> = {
   fartlek: 2,
 };
 
+/**
+ * Piso de distância planejada (metros) de uma sessão no ajuste de volume.
+ * Compartilhado pelo ajuste por excesso e pelo congelamento da progressão.
+ */
+export function sessionDistanceFloorMeters(
+  type: string,
+  plannedDistance: number,
+): number {
+  switch (type) {
+    case 'long_run':
+      return Math.max(
+        MIN_EASY_M,
+        Math.round((plannedDistance ?? 0) * LONG_FLOOR_RATIO),
+      );
+    case 'interval':
+    case 'tempo':
+    case 'fartlek':
+      return Math.round((plannedDistance ?? 0) * (1 - QUALITY_MAX_CUT_RATIO));
+    default:
+      return MIN_EASY_M;
+  }
+}
+
 export interface OvershootInput {
   planId: string;
   day: string;
@@ -174,21 +197,10 @@ export class VolumeAdjustmentService {
   }
 
   private floorFor(session: TrainingSession): number {
-    switch (session.type) {
-      case 'long_run':
-        return Math.max(
-          MIN_EASY_M,
-          Math.round((session.plannedDistance ?? 0) * LONG_FLOOR_RATIO),
-        );
-      case 'interval':
-      case 'tempo':
-      case 'fartlek':
-        return Math.round(
-          (session.plannedDistance ?? 0) * (1 - QUALITY_MAX_CUT_RATIO),
-        );
-      default:
-        return MIN_EASY_M;
-    }
+    return sessionDistanceFloorMeters(
+      session.type,
+      session.plannedDistance ?? 0,
+    );
   }
 
   private sessionDate(plan: TrainingPlan, session: TrainingSession): Date {

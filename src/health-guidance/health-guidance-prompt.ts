@@ -11,6 +11,7 @@ const LIMITS =
 export function safetyInstructions(
   risk: HealthRisk,
   allowReturnSession = true,
+  allowProgressionFreeze = true,
 ): string {
   if (risk === 'emergency') {
     return `O relato desta conversa foi classificado como urgência. Nesta resposta, oriente o atleta a parar, não continuar o treino e procurar atendimento de emergência (SAMU 192). ${LIMITS}`;
@@ -23,8 +24,11 @@ export function safetyInstructions(
   const returnSession = allowReturnSession
     ? 'Para propor uma sessão de retorno no próximo dia de descanso, use no bloco <proposta> somente {"kind":"return_session","reason":"motivo curto"}, sem dia, distância ou pace — o servidor escolhe o descanso e calcula a sessão.'
     : 'Nesta resposta não proponha return_session; para ajustar o plano, use apenas session_change.';
+  const progressionFreeze = allowProgressionFreeze
+    ? 'Para congelar a progressão e limitar as duas semanas seguintes ao volume da semana do relato, use no bloco <proposta> somente {"kind":"progression_freeze","reason":"motivo curto"}, sem sessão, semanas, volumes, dia, distância ou pace — o servidor calcula as duas semanas e os volumes.'
+    : 'Nesta resposta não proponha progression_freeze.';
 
-  return `O relato desta conversa foi classificado como cuidado leve ou excesso de treino; você pode propor ajuste no plano, sempre em pt-BR e sem diagnóstico, prescrição ou tratamento, mantendo os limites de volume, pace e idade do contexto. ${returnSession}`;
+  return `O relato desta conversa foi classificado como cuidado leve ou excesso de treino; você pode propor ajuste no plano, sempre em pt-BR e sem diagnóstico, prescrição ou tratamento, mantendo os limites de volume, pace e idade do contexto. ${returnSession} ${progressionFreeze}`;
 }
 
 /**
