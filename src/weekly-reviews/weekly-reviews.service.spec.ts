@@ -1191,4 +1191,77 @@ describe('WeeklyReviewsService', () => {
     expect(decided.review?.proposals).toEqual([proposal]);
     expect(decided.review?.decisions).toHaveLength(1);
   });
+
+  it('sem plano removido, leitura devolve no_plan, latest retorna nulo e decisão devolve 404', async () => {
+    storedReview = null;
+    planRepository.findOne.mockResolvedValue(null);
+
+    const read = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    expect(read.state).toBe('no_plan');
+    expect(read.review).toBeNull();
+
+    const latest = await service.getLatest('user-1', NOW);
+    expect(latest.review).toBeNull();
+    expect(latest.weekStart).toBeNull();
+    expect(latest.currentWeek).toMatchObject({
+      hasPlan: false,
+      state: 'no_plan',
+    });
+
+    const error = await service
+      .decideProposal(
+        'user-1',
+        REVIEW_ID,
+        proposal.key,
+        'applied',
+        undefined,
+        NOW,
+      )
+      .catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({ response: { code: 'REVIEW_NOT_FOUND' } });
+    expect((error as { getStatus: () => number }).getStatus()).toBe(404);
+    expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
+  });
+
+  it('geração em andamento não recria revisão de plano removido', async () => {
+    let resolveAi!: (value: {
+      content: typeof aiContent;
+      proposals: unknown[];
+      malformedProposals: boolean;
+    }) => void;
+    let markAiStarted!: () => void;
+    const aiStarted = new Promise<void>((resolve) => {
+      markAiStarted = resolve;
+    });
+    aiService.generateWeeklyReview.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          markAiStarted();
+          resolveAi = resolve;
+        }),
+    );
+
+    const first = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    expect(first.state).toBe('pending');
+    expect(storedReview).not.toBeNull();
+
+    await aiStarted;
+    const savedBeforeDeletion = reviewRepository.save.mock.calls.length;
+
+    // A exclusão transacional da meta remove o plano e a revisão em cascata.
+    storedReview = null;
+    planRepository.findOne.mockResolvedValue(null);
+    resolveAi({ content: aiContent, proposals: [], malformedProposals: false });
+
+    await flush();
+    await flush();
+
+    expect(storedReview).toBeNull();
+    expect(reviewRepository.save).toHaveBeenCalledTimes(savedBeforeDeletion);
+
+    const after = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    expect(after.state).toBe('no_plan');
+    expect(after.review).toBeNull();
+  });
 });

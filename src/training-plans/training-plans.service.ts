@@ -60,6 +60,7 @@ import {
 } from './training-session-state';
 import { buildPlanAnnotations } from './plan-annotations';
 import type { PlanAnnotations } from './plan-annotations';
+import { findActiveGoal } from './active-plan';
 import {
   PlanReviewPaces,
   PlanReviewSession,
@@ -189,10 +190,7 @@ export class TrainingPlansService {
   }
 
   async getPattern(userId: string) {
-    const goal = await this.goalRepository.findOne({
-      where: { userId, status: 'active' },
-      order: { createdAt: 'DESC' },
-    });
+    const goal = await findActiveGoal(this.goalRepository, userId);
 
     const profile = await this.athleteProfileService.build(
       userId,
@@ -471,10 +469,7 @@ export class TrainingPlansService {
   }
 
   async regenerateForUser(userId: string) {
-    const goal = await this.goalRepository.findOne({
-      where: { userId, status: 'active' },
-      order: { createdAt: 'DESC' },
-    });
+    const goal = await findActiveGoal(this.goalRepository, userId);
 
     if (!goal) return { regenerated: false, reason: 'no_active_goal' };
 
@@ -501,13 +496,12 @@ export class TrainingPlansService {
     await this.deletePlans(plans);
   }
 
-  async deleteFuturePlansForGoal(userId: string, goalId: string, from: Date) {
-    const fromIso = this.getWeekStart(from).toISOString();
-    const plans = await this.planRepository.find({
-      where: { userId, goalId, weekStart: MoreThanOrEqual(fromIso) },
-    });
-
-    await this.deletePlans(plans);
+  async deletePlansForGoal(
+    userId: string,
+    goalId: string,
+    manager: EntityManager,
+  ): Promise<void> {
+    await manager.getRepository(TrainingPlan).delete({ userId, goalId });
   }
 
   async regenerateFromGoal(
