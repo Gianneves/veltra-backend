@@ -1926,6 +1926,7 @@ describe('leitura de plano', () => {
     const plan = {
       id: 'plan-1',
       userId: 'user-1',
+      goalId: 'goal-1',
       weekStart: weekStart.toISOString(),
       plannedWeeklyKm: 999,
       sessions,
@@ -1939,6 +1940,17 @@ describe('leitura de plano', () => {
     const sessionRepository = {
       save: jest.fn((session: TrainingSession) => Promise.resolve(session)),
     };
+    const goalRepository = {
+      findOne: jest.fn(
+        (options: { where: { userId: string; status: string } }) =>
+          Promise.resolve(
+            options.where?.userId === 'user-1' &&
+              options.where?.status === 'active'
+              ? makeGoal({ id: 'goal-1', userId: 'user-1' })
+              : null,
+          ),
+      ),
+    };
     const aiService = {
       isConfigured: jest.fn(() => false),
       generatePlanReview: jest.fn(),
@@ -1947,7 +1959,7 @@ describe('leitura de plano', () => {
     const service = new TrainingPlansService(
       planRepository as any,
       sessionRepository as any,
-      {} as any,
+      goalRepository as any,
       {} as any,
       {} as any,
       aiService as any,
@@ -1955,7 +1967,14 @@ describe('leitura de plano', () => {
       {} as any,
       {} as any,
     );
-    return { service, planRepository, sessionRepository, aiService, redis };
+    return {
+      service,
+      planRepository,
+      sessionRepository,
+      goalRepository,
+      aiService,
+      redis,
+    };
   }
 
   function readByPath(
@@ -2000,6 +2019,176 @@ describe('leitura de plano', () => {
 
       expect(plan?.plannedWeeklyKm).toBe(13000);
     }
+  });
+
+  function offsetWeek(weeks: number): string {
+    const date = new Date(weekStart);
+    date.setDate(date.getDate() + weeks * 7);
+    return date.toISOString();
+  }
+
+  function matchesWhere<T>(item: T, where: Partial<T>): boolean {
+    return Object.entries(where).every(
+      ([key, value]) => item[key as keyof T] === value,
+    );
+  }
+
+  it('devolve em findAll só planos da meta ativa mais recente', async () => {
+    const { service, planRepository, goalRepository } = readMocks();
+    const base = {
+      userId: 'user-1',
+      weekStart: weekStart.toISOString(),
+      sessions: [],
+    };
+    const active = {
+      ...base,
+      id: 'plan-active',
+      goalId: 'goal-active',
+    } as TrainingPlan;
+    const oldGoal = { ...base, id: 'plan-old', goalId: 'goal-old' };
+    const nullGoal = { ...base, id: 'plan-null', goalId: null };
+    const inactive = { ...base, id: 'plan-inactive', goalId: 'goal-inactive' };
+    const otherUser = {
+      ...base,
+      id: 'plan-other-user',
+      userId: 'user-2',
+      goalId: 'goal-active',
+    };
+    goalRepository.findOne.mockResolvedValue(
+      makeGoal({ id: 'goal-active', userId: 'user-1', status: 'active' }),
+    );
+    planRepository.find.mockImplementation(
+      (options: { where: Partial<TrainingPlan> }) =>
+        Promise.resolve(
+          [active, oldGoal, nullGoal, inactive, otherUser].filter((plan) =>
+            matchesWhere(plan, options.where),
+          ),
+        ),
+    );
+
+    const result = await service.findAll('user-1');
+
+    expect(result.map((plan) => plan.id)).toEqual(['plan-active']);
+    expect(goalRepository.findOne).toHaveBeenCalledWith({
+      where: { userId: 'user-1', status: 'active' },
+      order: { createdAt: 'DESC' },
+    });
+  });
+
+  it('devolve lista vazia em findAll quando não há meta ativa', async () => {
+    const { service, planRepository, goalRepository } = readMocks();
+    goalRepository.findOne.mockResolvedValue(null);
+
+    await expect(service.findAll('user-1')).resolves.toEqual([]);
+    expect(planRepository.find).not.toHaveBeenCalled();
+  });
+
+  it('mantém semanas passadas do plano vigente e omite outra meta e outro atleta em findAll', async () => {
+    const { service, planRepository, goalRepository } = readMocks();
+    const base = { userId: 'user-1', sessions: [] };
+    const pastActive = {
+      ...base,
+      id: 'plan-past-active',
+      goalId: 'goal-active',
+      weekStart: offsetWeek(-2),
+    } as TrainingPlan;
+    const currentActive = {
+      ...base,
+      id: 'plan-current-active',
+      goalId: 'goal-active',
+      weekStart: offsetWeek(0),
+    };
+    const futureActive = {
+      ...base,
+      id: 'plan-future-active',
+      goalId: 'goal-active',
+      weekStart: offsetWeek(1),
+    };
+    const otherGoal = {
+      ...base,
+      id: 'plan-other-goal',
+      goalId: 'goal-other',
+      weekStart: offsetWeek(-2),
+    };
+    const otherUser = {
+      ...base,
+      id: 'plan-other-user',
+      userId: 'user-2',
+      goalId: 'goal-active',
+      weekStart: offsetWeek(0),
+    };
+    goalRepository.findOne.mockResolvedValue(
+      makeGoal({ id: 'goal-active', userId: 'user-1', status: 'active' }),
+    );
+    planRepository.find.mockImplementation(
+      (options: { where: Partial<TrainingPlan> }) =>
+        Promise.resolve(
+          [
+            pastActive,
+            currentActive,
+            futureActive,
+            otherGoal,
+            otherUser,
+          ].filter((plan) => matchesWhere(plan, options.where)),
+        ),
+    );
+
+    const result = await service.findAll('user-1');
+
+    expect(result.map((plan) => plan.id)).toEqual([
+      'plan-past-active',
+      'plan-current-active',
+      'plan-future-active',
+    ]);
+  });
+
+  it('findCurrent e findByWeek devolvem somente plano do plano vigente', async () => {
+    const { service, planRepository, goalRepository } = readMocks();
+    goalRepository.findOne.mockResolvedValue(
+      makeGoal({ id: 'goal-active', userId: 'user-1', status: 'active' }),
+    );
+    const base = { userId: 'user-1', sessions: [] };
+    const currentActive = {
+      ...base,
+      id: 'plan-current-active',
+      goalId: 'goal-active',
+      weekStart: offsetWeek(0),
+    } as TrainingPlan;
+    const currentOld = {
+      ...base,
+      id: 'plan-current-old',
+      goalId: 'goal-old',
+      weekStart: offsetWeek(0),
+    };
+    const pastActive = {
+      ...base,
+      id: 'plan-past-active',
+      goalId: 'goal-active',
+      weekStart: offsetWeek(-1),
+    };
+    const pastOld = {
+      ...base,
+      id: 'plan-past-old',
+      goalId: 'goal-old',
+      weekStart: offsetWeek(-2),
+    };
+    const plans = [currentActive, currentOld, pastActive, pastOld];
+    planRepository.findOne.mockImplementation(
+      (options: { where: Partial<TrainingPlan> }) =>
+        Promise.resolve(
+          plans.find((plan) => matchesWhere(plan, options.where)) ?? null,
+        ),
+    );
+
+    expect(await service.findCurrent('user-1')).toBe(currentActive);
+    expect(await service.findByWeek('user-1', offsetWeek(-1))).toBe(pastActive);
+    expect(await service.findByWeek('user-1', offsetWeek(-2))).toBeNull();
+
+    goalRepository.findOne.mockResolvedValue(null);
+    planRepository.findOne.mockClear();
+    expect(await service.findCurrent('user-1')).toBeNull();
+    expect(await service.findByWeek('user-1', offsetWeek(-1))).toBeNull();
+    expect(planRepository.findOne).not.toHaveBeenCalled();
   });
 });
 
@@ -2340,7 +2529,11 @@ describe('backfill da anotação do plano', () => {
     expect(response).toBe(plan);
     expect(mocks.aiService.generatePlanReview).not.toHaveBeenCalled();
     expect(mocks.redis.setNx).not.toHaveBeenCalled();
-    expect(mocks.goalRepository.findOne).not.toHaveBeenCalled();
+    expect(mocks.goalRepository.findOne).toHaveBeenCalledTimes(1);
+    expect(mocks.goalRepository.findOne).toHaveBeenCalledWith({
+      where: { userId: 'user-1', status: 'active' },
+      order: { createdAt: 'DESC' },
+    });
   });
 
   it('mantém a leitura quando a revisão falha e tenta de novo depois da trava', async () => {
@@ -2480,10 +2673,22 @@ describe('exclusão de planos da meta', () => {
       save: jest.fn((sessions: TrainingSession[]) => Promise.resolve(sessions)),
     };
 
+    const goalRepository = {
+      findOne: jest.fn(
+        (options: { where: { userId: string; status: string } }) =>
+          Promise.resolve(
+            options.where?.userId === 'user-1' &&
+              options.where?.status === 'active'
+              ? { id: 'goal-1', userId: 'user-1', status: 'active' }
+              : null,
+          ),
+      ),
+    };
+
     const service = new TrainingPlansService(
       planRepository as any,
       sessionRepository as any,
-      {} as any,
+      goalRepository as any,
       {} as any,
       {} as any,
       { isConfigured: () => false } as any,
@@ -2495,6 +2700,7 @@ describe('exclusão de planos da meta', () => {
     return {
       service,
       planRepository,
+      goalRepository,
       manager,
       get state() {
         return state;

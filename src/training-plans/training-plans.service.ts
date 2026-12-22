@@ -60,7 +60,7 @@ import {
 } from './training-session-state';
 import { buildPlanAnnotations } from './plan-annotations';
 import type { PlanAnnotations } from './plan-annotations';
-import { findActiveGoal } from './active-plan';
+import { findActiveGoal, planBelongsToActiveGoal } from './active-plan';
 import {
   PlanReviewPaces,
   PlanReviewSession,
@@ -147,16 +147,23 @@ export class TrainingPlansService {
   ) {}
 
   async findCurrent(userId: string) {
+    const activeGoal = await findActiveGoal(this.goalRepository, userId);
+    if (!activeGoal) return null;
+
     const now = new Date();
     const weekStart = this.getWeekStart(now);
 
     const plan = await this.planRepository.findOne({
-      where: { userId, weekStart: weekStart.toISOString() },
+      where: {
+        userId,
+        goalId: activeGoal.id,
+        weekStart: weekStart.toISOString(),
+      },
       relations: ['sessions'],
       order: SESSIONS_ORDER,
     });
 
-    if (!plan) return null;
+    if (!plan || !planBelongsToActiveGoal(plan, activeGoal)) return null;
 
     const normalized = normalizePlanReadState(plan);
     this.schedulePlanAnnotationBackfill(normalized);
@@ -164,13 +171,18 @@ export class TrainingPlansService {
   }
 
   async findAll(userId: string) {
+    const activeGoal = await findActiveGoal(this.goalRepository, userId);
+    if (!activeGoal) return [];
+
     const plans = await this.planRepository.find({
-      where: { userId },
+      where: { userId, goalId: activeGoal.id },
       relations: ['sessions'],
       order: { weekStart: 'ASC', ...SESSIONS_ORDER },
     });
 
-    const normalized = plans.map((plan) => normalizePlanReadState(plan));
+    const normalized = plans
+      .filter((plan) => planBelongsToActiveGoal(plan, activeGoal))
+      .map((plan) => normalizePlanReadState(plan));
     const weekStart = this.getWeekStart(new Date()).toISOString();
     const current = normalized.find((plan) => plan.weekStart === weekStart);
 
@@ -180,13 +192,18 @@ export class TrainingPlansService {
   }
 
   async findByWeek(userId: string, weekStart: string) {
+    const activeGoal = await findActiveGoal(this.goalRepository, userId);
+    if (!activeGoal) return null;
+
     const plan = await this.planRepository.findOne({
-      where: { userId, weekStart },
+      where: { userId, goalId: activeGoal.id, weekStart },
       relations: ['sessions'],
       order: SESSIONS_ORDER,
     });
 
-    return plan ? normalizePlanReadState(plan) : null;
+    if (!plan || !planBelongsToActiveGoal(plan, activeGoal)) return null;
+
+    return normalizePlanReadState(plan);
   }
 
   async getPattern(userId: string) {
