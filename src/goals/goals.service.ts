@@ -109,23 +109,17 @@ export class GoalsService {
   }
 
   async delete(id: string, userId: string) {
-    const result = await this.goalRepository.delete({ id, userId });
+    return this.goalRepository.manager.transaction(async (manager) => {
+      const result = await manager.delete(Goal, { id, userId });
 
-    if (result.affected === 0) {
-      throw new NotFoundException(`goal with id: ${id} not found`);
-    }
+      if (result.affected === 0) {
+        throw new NotFoundException(`goal with id: ${id} not found`);
+      }
 
-    try {
-      await this.trainingPlansService.deleteFuturePlansForGoal(
-        userId,
-        id,
-        new Date(),
-      );
-    } catch (err) {
-      console.error('Erro ao remover planos futuros da meta:', err);
-    }
+      await this.trainingPlansService.deletePlansForGoal(userId, id, manager);
 
-    return { deleted: true, id };
+      return { deleted: true, id };
+    });
   }
 
   private normalizeOptionalDate(value?: string | null): string | null {

@@ -7,6 +7,7 @@ import type { Activity } from 'src/activities/entities/activity.entity';
 import type { AthleteProfile } from './athlete-profile.service';
 import { TrainingPlan } from './entities/training-plan.entity';
 import { TrainingSession } from './entities/training-session.entity';
+import { WeeklyReview } from 'src/weekly-reviews/entities/weekly-review.entity';
 import type { PlanReview } from 'src/ai/ai.service';
 import { AiProviderStateService } from 'src/ai/ai-provider-state.service';
 
@@ -2369,5 +2370,242 @@ describe('backfill da anotação do plano', () => {
     expect(mocks.aiService.generatePlanReview).toHaveBeenCalledTimes(2);
 
     consoleError.mockRestore();
+  });
+});
+
+describe('exclusão de planos da meta', () => {
+  interface CascadeState {
+    plans: TrainingPlan[];
+    sessions: TrainingSession[];
+    reviews: WeeklyReview[];
+  }
+
+  function seedPlan(
+    id: string,
+    userId: string,
+    goalId: string,
+    weekStart: string,
+  ): { plan: TrainingPlan; session: TrainingSession; review: WeeklyReview } {
+    const session = {
+      id: `session-${id}`,
+      planId: id,
+      day: 'Seg',
+      dayOrder: 0,
+      type: 'easy',
+      plannedDistance: 5000,
+      plannedPace: 360,
+      completed: false,
+    } as TrainingSession;
+    const review = {
+      id: `review-${id}`,
+      userId,
+      planId: id,
+      weekStart,
+      status: 'final',
+    } as WeeklyReview;
+    return {
+      plan: { id, userId, goalId, weekStart } as TrainingPlan,
+      session,
+      review,
+    };
+  }
+
+  function createCascadeMocks(seed: CascadeState) {
+    const state: CascadeState = structuredClone(seed);
+
+    const withSessions = (item: TrainingPlan): TrainingPlan => ({
+      ...item,
+      sessions: state.sessions
+        .filter((session) => session.planId === item.id)
+        .sort((a, b) => a.dayOrder - b.dayOrder),
+    });
+
+    const planRepository = {
+      find: jest.fn((options: { where: Partial<TrainingPlan> }) =>
+        Promise.resolve(
+          state.plans
+            .filter((item) =>
+              Object.entries(options.where ?? {}).every(
+                ([key, value]) => item[key as keyof TrainingPlan] === value,
+              ),
+            )
+            .map(withSessions),
+        ),
+      ),
+      findOne: jest.fn((options: { where: Partial<TrainingPlan> }) => {
+        const found = state.plans.find((item) =>
+          Object.entries(options.where ?? {}).every(
+            ([key, value]) => item[key as keyof TrainingPlan] === value,
+          ),
+        );
+        return Promise.resolve(found ? withSessions(found) : null);
+      }),
+      save: jest.fn((item: TrainingPlan) => Promise.resolve(item)),
+      update: jest.fn(() => Promise.resolve({ affected: 1 })),
+    };
+
+    const manager = {
+      getRepository: jest.fn((entity: unknown) => {
+        if (entity !== TrainingPlan) {
+          throw new Error('repositório inesperado');
+        }
+        return {
+          delete: jest.fn((criteria: { userId: string; goalId: string }) => {
+            const removedIds = new Set(
+              state.plans
+                .filter(
+                  (item) =>
+                    item.userId === criteria.userId &&
+                    item.goalId === criteria.goalId,
+                )
+                .map((item) => item.id),
+            );
+            state.plans = state.plans.filter(
+              (item) => !removedIds.has(item.id),
+            );
+            state.sessions = state.sessions.filter(
+              (session) => !removedIds.has(session.planId),
+            );
+            state.reviews = state.reviews.filter(
+              (review) => !removedIds.has(review.planId),
+            );
+            return Promise.resolve({ affected: removedIds.size });
+          }),
+        };
+      }),
+    };
+
+    const sessionRepository = {
+      find: jest.fn(() => Promise.resolve(state.sessions)),
+      save: jest.fn((sessions: TrainingSession[]) => Promise.resolve(sessions)),
+    };
+
+    const service = new TrainingPlansService(
+      planRepository as any,
+      sessionRepository as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      { isConfigured: () => false } as any,
+      new AiProviderStateService(fakeRedis() as any),
+      {} as any,
+      {} as any,
+    );
+
+    return {
+      service,
+      planRepository,
+      manager,
+      get state() {
+        return state;
+      },
+    };
+  }
+
+  const PAST_WEEK = '2026-09-07T00:00:00.000Z';
+  const NEXT_WEEK = '2026-09-14T00:00:00.000Z';
+
+  it('remove todos os planos da meta com sessões e revisões em cascata', async () => {
+    const past = seedPlan('plan-past', 'user-1', 'goal-1', PAST_WEEK);
+    const future = seedPlan('plan-future', 'user-1', 'goal-1', NEXT_WEEK);
+    const mocks = createCascadeMocks({
+      plans: [past.plan, future.plan],
+      sessions: [past.session, future.session],
+      reviews: [past.review, future.review],
+    });
+
+    await mocks.service.deletePlansForGoal(
+      'user-1',
+      'goal-1',
+      mocks.manager as any,
+    );
+
+    expect(mocks.manager.getRepository).toHaveBeenCalledWith(TrainingPlan);
+    expect(mocks.state).toEqual({ plans: [], sessions: [], reviews: [] });
+  });
+
+  it('não devolve plano removido em findAll nem em findByWeek', async () => {
+    const past = seedPlan('plan-past', 'user-1', 'goal-1', PAST_WEEK);
+    const future = seedPlan('plan-future', 'user-1', 'goal-1', NEXT_WEEK);
+    const mocks = createCascadeMocks({
+      plans: [past.plan, future.plan],
+      sessions: [past.session, future.session],
+      reviews: [past.review, future.review],
+    });
+
+    expect(await mocks.service.findAll('user-1')).toHaveLength(2);
+    expect(await mocks.service.findByWeek('user-1', PAST_WEEK)).not.toBeNull();
+
+    await mocks.service.deletePlansForGoal(
+      'user-1',
+      'goal-1',
+      mocks.manager as any,
+    );
+
+    await expect(mocks.service.findAll('user-1')).resolves.toEqual([]);
+    await expect(
+      mocks.service.findByWeek('user-1', PAST_WEEK),
+    ).resolves.toBeNull();
+  });
+
+  it('remove só planos do usuário e da meta informados', async () => {
+    const targetPast = seedPlan(
+      'plan-target-past',
+      'user-1',
+      'goal-1',
+      PAST_WEEK,
+    );
+    const targetNext = seedPlan(
+      'plan-target-next',
+      'user-1',
+      'goal-1',
+      NEXT_WEEK,
+    );
+    const otherGoal = seedPlan(
+      'plan-other-goal',
+      'user-1',
+      'goal-2',
+      PAST_WEEK,
+    );
+    const otherUser = seedPlan(
+      'plan-other-user',
+      'user-2',
+      'goal-1',
+      PAST_WEEK,
+    );
+    const mocks = createCascadeMocks({
+      plans: [targetPast.plan, targetNext.plan, otherGoal.plan, otherUser.plan],
+      sessions: [
+        targetPast.session,
+        targetNext.session,
+        otherGoal.session,
+        otherUser.session,
+      ],
+      reviews: [
+        targetPast.review,
+        targetNext.review,
+        otherGoal.review,
+        otherUser.review,
+      ],
+    });
+
+    await mocks.service.deletePlansForGoal(
+      'user-1',
+      'goal-1',
+      mocks.manager as any,
+    );
+
+    expect(mocks.state.plans.map((item) => item.id)).toEqual([
+      'plan-other-goal',
+      'plan-other-user',
+    ]);
+    expect(mocks.state.sessions.map((item) => item.id)).toEqual([
+      'session-plan-other-goal',
+      'session-plan-other-user',
+    ]);
+    expect(mocks.state.reviews.map((item) => item.id)).toEqual([
+      'review-plan-other-goal',
+      'review-plan-other-user',
+    ]);
   });
 });
