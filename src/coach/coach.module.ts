@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { CoachService } from './coach.service';
 import { CoachController } from './coach.controller';
+import { ProposalValidationService } from './proposal-validation.service';
 import { CoachConversation } from './entities/coach-conversation.entity';
 import { CoachMessage } from './entities/coach-message.entity';
 import { Activity } from 'src/activities/entities/activity.entity';
@@ -30,7 +31,7 @@ import { HealthModule } from 'src/health/health.module';
     HealthModule,
   ],
   controllers: [CoachController],
-  providers: [CoachService, AthleteProfileService],
-  exports: [CoachService],
+  providers: [CoachService, ProposalValidationService, AthleteProfileService],
+  exports: [CoachService, ProposalValidationService],
 })
 export class CoachModule {}

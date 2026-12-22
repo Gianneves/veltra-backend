@@ -29,6 +29,13 @@ describe('AiModelRouter', () => {
     expect(decision.model).toBe('gpt-4o');
   });
 
+  it('uses the premium model for weekly reviews', () => {
+    const decision = router.decide({ task: 'weekly_review' });
+
+    expect(decision.tier).toBe('premium');
+    expect(decision.model).toBe('gpt-4o');
+  });
+
   it('keeps simple coach chat on the cheap tier', () => {
     const decision = router.decide({
       task: 'coach_reply',

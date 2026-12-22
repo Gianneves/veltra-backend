@@ -2,49 +2,32 @@ import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { FindOptionsOrder, In, MoreThanOrEqual, Repository } from 'typeorm';
 import { Activity } from 'src/activities/entities/activity.entity';
+import { AiProviderStateService } from 'src/ai/ai-provider-state.service';
 import { AiService, type CoachProposal } from 'src/ai/ai.service';
 import { Goal } from 'src/goals/entities/goal.entity';
-import { assessDistanceForAge, planAgeAdjustment } from 'src/health/age-policy';
+import { planAgeAdjustment } from 'src/health/age-policy';
 import { HealthAlertsService } from 'src/health/health-alerts.service';
 import { assessAdherence, type AdherenceVerdict } from 'src/insights/adherence';
 import {
   AthleteProfileService,
   type AthleteProfile,
 } from 'src/training-plans/athlete-profile.service';
-import {
-  TRAINING_SESSION_DAYS,
-  TRAINING_SESSION_TYPES,
-} from 'src/training-plans/dto/update-training-session.dto';
 import { TrainingPlan } from 'src/training-plans/entities/training-plan.entity';
 import { TrainingSession } from 'src/training-plans/entities/training-session.entity';
 import { CoachConversation } from './entities/coach-conversation.entity';
 import { CoachMessage } from './entities/coach-message.entity';
+import {
+  MALFORMED_PROPOSAL_MESSAGE,
+  ProposalValidationService,
+  type ProposalRejection,
+  type ValidatedProposal,
+} from './proposal-validation.service';
 
-export interface ValidatedProposal extends CoachProposal {
-  sessionId: string;
-  planId: string;
-  before: {
-    day: string;
-    type: string;
-    plannedDistance: number;
-    plannedPace: number;
-  };
-}
-
-export type ProposalRejectionCode =
-  | 'INVALID_SESSION'
-  | 'PAST_OR_REST'
-  | 'OUT_OF_RANGE'
-  | 'AGE_CAP'
-  | 'EMPTY_CHANGES'
-  | 'MALFORMED'
-  | 'DAY_COLLISION';
-
-export interface ProposalRejection {
-  session: number | null;
-  code: ProposalRejectionCode;
-  message: string;
-}
+export type {
+  ProposalRejection,
+  ProposalRejectionCode,
+  ValidatedProposal,
+} from './proposal-validation.service';
 
 export interface CoachReply {
   conversationId: string;
@@ -62,10 +45,9 @@ export interface CoachReply {
 const HISTORY_LIMIT = 20;
 const RECENT_ACTIVITY_LIMIT = 10;
 const UPCOMING_PLANS = 3;
-const MAX_DISTANCE_CHANGE = 0.25;
-const MAX_PACE_CHANGE = 0.1;
-const MAX_NOTES_LENGTH = 300;
 const NEW_CONVERSATION_TITLE = 'Nova conversa';
+const PROVIDER_NOTICE =
+  '_Tive uma instabilidade no coach agora. As respostas podem variar um pouco até o serviço voltar ao normal; seu plano e suas corridas não mudam._';
 
 // Sinais de que o texto prometeu mudanças no plano (e portanto deveria
 // existir um bloco <proposta> com botões nesta resposta).
@@ -136,6 +118,8 @@ export class CoachService {
     private readonly athleteProfileService: AthleteProfileService,
     private readonly aiService: AiService,
     private readonly healthAlertsService: HealthAlertsService,
+    private readonly aiProviderStateService: AiProviderStateService,
+    private readonly proposalValidationService: ProposalValidationService,
   ) {}
 
   async getOrCreateConversation(userId: string, conversationId?: string) {
@@ -250,7 +234,7 @@ export class CoachService {
         : result?.proposal
           ? [result.proposal]
           : [];
-    const validated = await this.validateProposals(
+    const validated = await this.proposalValidationService.validateProposals(
       userId,
       rawProposals,
       proposalSessions,
@@ -299,8 +283,7 @@ export class CoachService {
       rejections.push({
         session: null,
         code: 'MALFORMED',
-        message:
-          'Não entendi a mudança proposta (bloco inválido). Tente pedir de novo, ex.: "reduz o treino de Qua para 8 km". Nada foi alterado.',
+        message: MALFORMED_PROPOSAL_MESSAGE,
       });
     }
 
@@ -313,6 +296,19 @@ export class CoachService {
     ) {
       text +=
         '\n\n_Mostrei seu plano acima, mas não gerei nenhuma mudança — nada foi alterado. Se você quer ajustar algum treino, peça especificando, ex.: "reduz o easy de Qua para 5 km"._';
+    }
+
+    if (result?.provider === 'deepseek' && result.text?.trim()) {
+      const episode = await this.aiProviderStateService.primaryDown();
+      if (
+        episode &&
+        (await this.aiProviderStateService.consumeNotice(userId, episode.until))
+      ) {
+        text += `\n\n${PROVIDER_NOTICE}`;
+      }
+    } else if (result?.provider === 'openai') {
+      const episode = await this.aiProviderStateService.primaryDown();
+      if (!episode) await this.aiProviderStateService.clearNotice(userId);
     }
 
     if (rawProposals.length > 0) {
@@ -667,324 +663,11 @@ export class CoachService {
     if (raw.length === 0) return empty;
 
     console.warn('Retentativa de propostas do coach:', JSON.stringify({ raw }));
-    return this.validateProposals(userId, raw, proposalSessions);
-  }
-
-  private async validateProposals(
-    userId: string,
-    rawProposals: CoachProposal[],
-    proposalSessions: Map<number, string>,
-  ): Promise<{
-    proposals: ValidatedProposal[];
-    rejections: ProposalRejection[];
-  }> {
-    const proposals: ValidatedProposal[] = [];
-    const rejections: ProposalRejection[] = [];
-    const seenSessions = new Set<number>();
-
-    for (const item of rawProposals) {
-      if (seenSessions.has(item.session)) {
-        rejections.push({
-          session: item.session,
-          code: 'MALFORMED',
-          message: `Sessão [${item.session}] repetida no mesmo pedido — considerei só a primeira. Nada foi alterado para a repetição.`,
-        });
-        continue;
-      }
-      seenSessions.add(item.session);
-
-      const validated = await this.validateSingleProposal(
-        userId,
-        item,
-        proposalSessions,
-      );
-      if (validated.rejection) {
-        rejections.push(validated.rejection);
-        continue;
-      }
-      proposals.push(validated.proposal as ValidatedProposal);
-    }
-
-    // Simulação do estado final por plano: rejeita o que criaria dia duplicado
-    // com sessões existentes no plano (não só dentro do lote). Swaps passam,
-    // porque o estado final não tem duplicata.
-    const accepted = await this.rejectDayCollisions(proposals, rejections);
-
-    return { proposals: accepted, rejections };
-  }
-
-  private async rejectDayCollisions(
-    proposals: ValidatedProposal[],
-    rejections: ProposalRejection[],
-  ): Promise<ValidatedProposal[]> {
-    if (proposals.length === 0) return proposals;
-
-    const byPlan = new Map<string, ValidatedProposal[]>();
-    for (const proposal of proposals) {
-      const list = byPlan.get(proposal.planId) ?? [];
-      list.push(proposal);
-      byPlan.set(proposal.planId, list);
-    }
-
-    const accepted: ValidatedProposal[] = [];
-
-    for (const [planId, items] of byPlan) {
-      let siblings: TrainingSession[] = [];
-      try {
-        siblings = await this.sessionRepository.find({ where: { planId } });
-      } catch {
-        siblings = [];
-      }
-      if (siblings.length === 0) {
-        // Sem dados do plano (ex.: mocks): simula só com os itens do lote
-        // para ao menos detectar colisões dentro do próprio pedido.
-        siblings = items.map(
-          (item) =>
-            ({
-              id: item.sessionId,
-              day: item.before.day,
-              type: item.before.type,
-            }) as TrainingSession,
-        );
-      }
-
-      // Estado final simulado: dia -> sessionId. O dia é único no plano
-      // (uma linha por dia, treino ou descanso), então qualquer duplicata
-      // — inclusive com sessões fora do lote — rejeita o item.
-      // Dias de sessões fora do lote são fixos; itens do lote que trocam
-      // entre si (swap/rotação) passam, pois o dia de destino é liberado.
-      const finalDay = new Map<string, string>();
-      for (const sibling of siblings) {
-        finalDay.set(sibling.id, sibling.day);
-      }
-      for (const item of items) {
-        finalDay.set(item.sessionId, item.changes.day ?? item.before.day);
-      }
-
-      const claimed = new Map<string, string>();
-      for (const sibling of siblings) {
-        if (!items.some((item) => item.sessionId === sibling.id)) {
-          claimed.set(sibling.day, sibling.id);
-        }
-      }
-
-      for (const item of items) {
-        const day = finalDay.get(item.sessionId) as string;
-        if (claimed.has(day)) {
-          const occupant = siblings.find(
-            (s) =>
-              s.id !== item.sessionId &&
-              (finalDay.get(s.id) ?? s.day) === day &&
-              !items.some((other) => other.sessionId === s.id),
-          );
-          rejections.push({
-            session: item.session,
-            code: 'DAY_COLLISION',
-            message: occupant
-              ? `Sessão [${item.session}]: não propus mover para ${day} porque esse dia já tem treino no plano. Para trocar, preciso mover a outra sessão junto (swap) ou transformar um dos dois em descanso. Nada foi alterado.`
-              : `Sessão [${item.session}]: não propus mover para ${day} porque outra mudança do mesmo pedido já ocupa esse dia. Escolha outro dia. Nada foi alterado.`,
-          });
-          continue;
-        }
-        claimed.set(day, item.sessionId);
-        accepted.push(item);
-      }
-    }
-
-    return accepted;
-  }
-
-  private async validateSingleProposal(
-    userId: string,
-    proposal: CoachProposal,
-    proposalSessions: Map<number, string>,
-  ): Promise<{ proposal?: ValidatedProposal; rejection?: ProposalRejection }> {
-    const fail = (
-      code: ProposalRejectionCode,
-      message: string,
-    ): { rejection: ProposalRejection } => ({
-      rejection: { session: proposal.session, code, message },
-    });
-
-    const sessionId = proposalSessions.get(proposal.session);
-    if (!sessionId) {
-      return fail(
-        'INVALID_SESSION',
-        `Sessão [${proposal.session}] não existe nos treinos futuros listados (pode ser passada ou número errado). Confira os números [N] da semana e peça de novo. Nada foi alterado.`,
-      );
-    }
-
-    const session = await this.sessionRepository.findOne({
-      where: { id: sessionId },
-      relations: ['plan'],
-    });
-
-    if (!session || session.plan?.userId !== userId) {
-      return fail(
-        'INVALID_SESSION',
-        `Sessão [${proposal.session}] não encontrada no seu plano. Nada foi alterado.`,
-      );
-    }
-
-    const sessionDate = new Date(session.plan.weekStart);
-    sessionDate.setDate(sessionDate.getDate() + session.dayOrder);
-    sessionDate.setHours(0, 0, 0, 0);
-
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    if (sessionDate < today) {
-      return fail(
-        'PAST_OR_REST',
-        `Sessão [${proposal.session}] já passou e não pode ser alterada. Posso ajustar só treinos futuros. Nada foi alterado.`,
-      );
-    }
-
-    const isRest = session.type === 'rest';
-    const targetType =
-      proposal.changes.type &&
-      TRAINING_SESSION_TYPES.includes(proposal.changes.type)
-        ? proposal.changes.type
-        : session.type;
-    const deactivating = !isRest && targetType === 'rest';
-    const activating = isRest && targetType !== 'rest';
-
-    const changes: CoachProposal['changes'] = {};
-    let outOfRange = false;
-    let ageCapped = false;
-
-    if (
-      proposal.changes.type &&
-      TRAINING_SESSION_TYPES.includes(proposal.changes.type)
-    ) {
-      changes.type = proposal.changes.type;
-    }
-
-    if (
-      proposal.changes.day &&
-      TRAINING_SESSION_DAYS.includes(proposal.changes.day)
-    ) {
-      changes.day = proposal.changes.day;
-    }
-
-    // Distância: o limite de ±25% só vale para ajuste de treino existente.
-    // Ao ativar um descanso não há base anterior (volume mantido por treino),
-    // então aceita distância absoluta e valida só o teto por idade.
-    if (proposal.changes.plannedDistance !== undefined) {
-      const plannedDistance = proposal.changes.plannedDistance;
-      if (activating) {
-        if (plannedDistance > 0 && plannedDistance <= 100000) {
-          changes.plannedDistance = plannedDistance;
-        } else {
-          outOfRange = true;
-        }
-      } else if (deactivating) {
-        // Desativar zera a distância no apply; valor enviado é ignorado.
-      } else if (session.plannedDistance > 0) {
-        if (
-          plannedDistance >=
-            session.plannedDistance * (1 - MAX_DISTANCE_CHANGE) &&
-          plannedDistance <= session.plannedDistance * (1 + MAX_DISTANCE_CHANGE)
-        ) {
-          changes.plannedDistance = plannedDistance;
-        } else {
-          outOfRange = true;
-        }
-      } else {
-        outOfRange = true;
-      }
-    }
-
-    if (changes.plannedDistance !== undefined) {
-      const age = await this.athleteProfileService.getAge(userId);
-      if (age !== undefined) {
-        const distanceKm = changes.plannedDistance / 1000;
-        const assessment = assessDistanceForAge(distanceKm, age);
-        const adjustment = planAgeAdjustment(age);
-        const exceedsAgeCap =
-          adjustment?.maxLongRunKm !== undefined &&
-          distanceKm > adjustment.maxLongRunKm;
-
-        if (!assessment.allowed || exceedsAgeCap) {
-          changes.plannedDistance = undefined;
-          ageCapped = true;
-        }
-      }
-    }
-
-    if (proposal.changes.plannedPace !== undefined) {
-      const plannedPace = proposal.changes.plannedPace;
-      if (activating) {
-        if (plannedPace > 0 && plannedPace <= 900) {
-          changes.plannedPace = plannedPace;
-        } else {
-          outOfRange = true;
-        }
-      } else if (deactivating) {
-        // Ignorado: descanso tem pace zerado.
-      } else if (session.plannedPace > 0) {
-        if (
-          plannedPace >= session.plannedPace * (1 - MAX_PACE_CHANGE) &&
-          plannedPace <= session.plannedPace * (1 + MAX_PACE_CHANGE)
-        ) {
-          changes.plannedPace = plannedPace;
-        } else {
-          outOfRange = true;
-        }
-      } else {
-        outOfRange = true;
-      }
-    }
-
-    if (proposal.changes.notes) {
-      changes.notes = proposal.changes.notes.slice(0, MAX_NOTES_LENGTH);
-    }
-
-    if (
-      activating &&
-      (changes.plannedDistance === undefined ||
-        changes.plannedPace === undefined)
-    ) {
-      return fail(
-        'EMPTY_CHANGES',
-        `Sessão [${proposal.session}]: para ativar o descanso de ${session.day} como treino preciso de tipo, distância e pace (a distância/pace viajam com o treino de origem, sem recálculo). Nada foi alterado — pode detalhar?`,
-      );
-    }
-
-    if (Object.keys(changes).length === 0) {
-      if (ageCapped) {
-        return fail(
-          'AGE_CAP',
-          `Sessão [${proposal.session}]: não propus a distância por segurança para a sua idade. Nada foi alterado — quer uma opção dentro do limite?`,
-        );
-      }
-      if (outOfRange) {
-        return fail(
-          'OUT_OF_RANGE',
-          `Sessão [${proposal.session}]: não propus porque passou do limite seguro (±25% distância, ±10% pace). Nada foi alterado — quer que eu proponha dentro do limite?`,
-        );
-      }
-      return fail(
-        'EMPTY_CHANGES',
-        `Sessão [${proposal.session}]: não identifiquei mudança válida (tipo, distância, pace, dia ou observação). Nada foi alterado — pode detalhar o ajuste?`,
-      );
-    }
-
-    return {
-      proposal: {
-        session: proposal.session,
-        sessionId: session.id,
-        planId: session.planId,
-        before: {
-          day: session.day,
-          type: session.type,
-          plannedDistance: session.plannedDistance,
-          plannedPace: session.plannedPace,
-        },
-        changes,
-        reason: proposal.reason,
-      },
-    };
+    return this.proposalValidationService.validateProposals(
+      userId,
+      raw,
+      proposalSessions,
+    );
   }
 
   private describeWeek(planWeekStart: Date, currentWeekStart: Date): string {
