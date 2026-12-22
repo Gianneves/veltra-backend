@@ -1585,6 +1585,15 @@ describe('HealthGuidanceService', () => {
   });
 
   it('tolera Redis fora e os campos do relato impedem a duplicidade', async () => {
+    const session = sessionRow({
+      id: 'return-1',
+      planId: 'plan-1',
+      day: 'Qua',
+      dayOrder: 2,
+      type: 'recovery',
+      completed: true,
+    });
+
     await build(
       [
         pendingReport({
@@ -1594,33 +1603,41 @@ describe('HealthGuidanceService', () => {
         }),
       ],
       [],
-      [
-        sessionRow({
-          id: 'return-1',
-          planId: 'plan-1',
-          day: 'Qua',
-          dayOrder: 2,
-          type: 'recovery',
-          completed: true,
-        }),
-      ],
+      [session],
     );
     redisService.setNx.mockRejectedValue(new Error('redis fora'));
 
     await service.listReports('user-1', CONVERSATION_ID);
-    const firstMessageId = messageRepository.rows()[0].id;
-    const firstAskedAt = reportRepository.rows()[0].followUpAskedAt;
-    expect(firstAskedAt).toBeInstanceOf(Date);
+    const savedMessage = messageRepository.rows()[0];
+    const savedReport = reportRepository.rows()[0];
+    expect(savedReport.followUpMessageId).toBe(savedMessage.id);
+    expect(savedReport.followUpAskedAt).toBeInstanceOf(Date);
 
-    // Simula uma leitura concorrente que ainda viu o relato em awaiting_return
-    // depois da primeira gravação; os campos preenchidos impedem nova pergunta.
-    reportRepository.rows()[0].status = 'awaiting_return';
+    // Uma leitura concorrente que ainda vê o relato em awaiting_return com os
+    // campos já preenchidos não grava outra pergunta.
+    await build(
+      [
+        pendingReport({
+          id: REPORT_ID,
+          status: 'awaiting_return',
+          returnSessionId: 'return-1',
+          followUpMessageId: savedMessage.id,
+          followUpAskedAt: savedReport.followUpAskedAt,
+        }),
+      ],
+      [savedMessage],
+      [session],
+    );
+    redisService.setNx.mockRejectedValue(new Error('redis fora'));
+
     await service.listReports('user-1', CONVERSATION_ID);
 
     expect(messageRepository.rows()).toHaveLength(1);
-    expect(messageRepository.save).toHaveBeenCalledTimes(1);
-    expect(reportRepository.rows()[0].followUpMessageId).toBe(firstMessageId);
-    expect(reportRepository.rows()[0].followUpAskedAt).toBe(firstAskedAt);
+    expect(messageRepository.save).not.toHaveBeenCalled();
+    expect(reportRepository.rows()[0].followUpMessageId).toBe(savedMessage.id);
+    expect(reportRepository.rows()[0].followUpAskedAt).toEqual(
+      savedReport.followUpAskedAt,
+    );
   });
 
   it('promove awaiting_return ao ler GET /health-guidance/reports/active', async () => {
@@ -1739,6 +1756,49 @@ describe('HealthGuidanceService', () => {
       question: null,
     });
     expect(reportRepository.create).not.toHaveBeenCalled();
+  });
+
+  it('promove awaiting_return antigo mesmo com relato em guidance mais recente na leitura do plano', async () => {
+    await build(
+      [
+        pendingReport({
+          id: SECOND_REPORT_ID,
+          status: 'guidance',
+          risk: 'self_care',
+          createdAt: new Date('2026-12-14T10:00:00Z'),
+        }),
+        pendingReport({
+          id: REPORT_ID,
+          status: 'awaiting_return',
+          returnSessionId: 'return-1',
+          createdAt: new Date('2026-12-13T10:00:00Z'),
+        }),
+      ],
+      [],
+      [
+        sessionRow({
+          id: 'return-1',
+          planId: 'plan-1',
+          day: 'Qua',
+          dayOrder: 2,
+          type: 'recovery',
+          completed: true,
+        }),
+      ],
+    );
+
+    const view = await service.getActiveReport('user-1');
+
+    expect(view).toMatchObject({
+      id: SECOND_REPORT_ID,
+      status: 'guidance',
+      question: null,
+    });
+    expect(
+      reportRepository.rows().find((row) => row.id === REPORT_ID)?.status,
+    ).toBe('awaiting_follow_up');
+    expect(messageRepository.rows()).toHaveLength(1);
+    expect(messageRepository.rows()[0].content).toBe(FOLLOW_UP_QUESTION);
   });
 
   it('fecha o relato awaiting_follow_up, grava followUpAnsweredAt e recalcula o risco na resposta', async () => {

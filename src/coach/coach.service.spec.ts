@@ -1919,6 +1919,7 @@ describe('CoachService', () => {
     expect(prompt).toContain('retomar o plano');
     expect(prompt).toContain('ajustar de novo');
     expect(prompt).toContain('session_change');
+    expect(prompt).not.toContain('"kind":"return_session"');
     expect(result.message.content).toContain('retome o plano');
     expect(healthGuidanceService.attachReport).toHaveBeenCalledWith(
       'user-1',
@@ -2031,5 +2032,8 @@ describe('CoachService', () => {
     expect(
       healthGuidanceService.buildReturnSessionProposal,
     ).not.toHaveBeenCalled();
+    expect(systemPromptFrom(aiService.generateCoachReplyStream)).not.toContain(
+      '"kind":"return_session"',
+    );
   });
 });

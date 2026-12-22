@@ -333,10 +333,10 @@ export class HealthGuidanceService {
 
     for (const report of reports) {
       await this.advanceReport(userId, report);
-      if (report.status !== 'closed') return this.toView(report);
     }
 
-    return null;
+    const open = reports.find((report) => report.status !== 'closed');
+    return open ? this.toView(open) : null;
   }
 
   /**

@@ -235,7 +235,7 @@ export class CoachService {
       conv.id,
       content,
     );
-    const followUpAnswer = activeReport?.status === 'awaiting_follow_up';
+    const isFollowUpAnswer = activeReport?.status === 'awaiting_follow_up';
 
     const { context, proposalSessions, referenceSession } =
       await this.buildContext(userId);
@@ -254,9 +254,11 @@ export class CoachService {
     const allowProposals =
       this.healthGuidanceService.allowsPlanProposals(report);
     const allowReturnSession = report?.status === 'guidance';
-    const safety = report?.risk ? safetyInstructions(report.risk) : null;
+    const safety = report?.risk
+      ? safetyInstructions(report.risk, allowReturnSession)
+      : null;
     const followUp =
-      followUpAnswer && report?.risk
+      isFollowUpAnswer && report?.risk
         ? followUpAnswerInstructions(report.risk)
         : null;
 
