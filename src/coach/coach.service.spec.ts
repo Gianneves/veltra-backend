@@ -1888,4 +1888,152 @@ describe('CoachService', () => {
     expect(messageRepository.delete).not.toHaveBeenCalled();
     expect(conversationRepository.delete).not.toHaveBeenCalled();
   });
+
+  it('inclui a orientação de próximo passo na resposta ao follow-up', async () => {
+    healthGuidanceService.attachReport.mockResolvedValue(
+      healthReport({
+        status: 'awaiting_follow_up',
+        risk: 'self_care',
+        followUpMessageId: 'msg-follow-up',
+      }),
+    );
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ status: 'closed', risk: 'self_care' }),
+    );
+    aiService.generateCoachReplyStream.mockResolvedValue({
+      text: 'Que bom que a dor passou. Volte leve e retome o plano aos poucos.',
+      proposal: null,
+      proposals: [],
+      malformed: false,
+    });
+
+    const result = await service.streamMessage(
+      'user-1',
+      'A dor passou e me senti bem na sessão de retorno.',
+      'conv-1',
+      jest.fn(),
+    );
+
+    const prompt = systemPromptFrom(aiService.generateCoachReplyStream);
+    expect(prompt).toContain('Não repita a pergunta');
+    expect(prompt).toContain('retomar o plano');
+    expect(prompt).toContain('ajustar de novo');
+    expect(prompt).toContain('session_change');
+    expect(prompt).not.toContain('"kind":"return_session"');
+    expect(result.message.content).toContain('retome o plano');
+    expect(healthGuidanceService.attachReport).toHaveBeenCalledWith(
+      'user-1',
+      'conv-1',
+      'A dor passou e me senti bem na sessão de retorno.',
+    );
+  });
+
+  it('não expõe propostas quando a resposta ao follow-up escala para professional', async () => {
+    healthGuidanceService.attachReport.mockResolvedValue(
+      healthReport({
+        status: 'awaiting_follow_up',
+        risk: 'self_care',
+        followUpMessageId: 'msg-follow-up',
+      }),
+    );
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ status: 'closed', risk: 'professional' }),
+    );
+    aiService.generateCoachReplyStream.mockResolvedValue({
+      text: 'A dor que piorou pede uma avaliação profissional antes de treinar de novo.',
+      proposal: {
+        session: 1,
+        changes: { plannedDistance: 8000 },
+        reason: 'reduzir volume',
+      },
+      proposals: [
+        {
+          session: 1,
+          changes: { plannedDistance: 8000 },
+          reason: 'reduzir volume',
+        },
+      ],
+      malformed: false,
+    });
+
+    const result = await service.streamMessage(
+      'user-1',
+      'A sessão de retorno foi mal e a dor piorou.',
+      'conv-1',
+      jest.fn(),
+    );
+
+    expect(result.proposals).toEqual([]);
+    expect(result.proposal).toBeNull();
+    expect(result.rejections).toEqual([]);
+    expect(aiService.generateCoachReplyStream).toHaveBeenCalledTimes(1);
+    const prompt = systemPromptFrom(aiService.generateCoachReplyStream);
+    expect(prompt).toContain('Não repita a pergunta');
+    expect(prompt).toContain('pede avaliação profissional');
+    expect(result.message.content).not.toContain('não gerei nenhuma mudança');
+  });
+
+  it('aceita session_change e não expõe return_session na resposta de melhora', async () => {
+    healthGuidanceService.attachReport.mockResolvedValue(
+      healthReport({
+        status: 'awaiting_follow_up',
+        risk: 'self_care',
+        followUpMessageId: 'msg-follow-up',
+      }),
+    );
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ status: 'closed', risk: 'self_care' }),
+    );
+    aiService.generateCoachReplyStream.mockResolvedValue({
+      text: 'Que bom que melhorou. Posso aliviar um pouco o próximo treino.',
+      proposal: {
+        session: 1,
+        changes: { plannedDistance: 8000 },
+        reason: 'retomar leve',
+      },
+      proposals: [
+        {
+          session: 1,
+          changes: { plannedDistance: 8000 },
+          reason: 'retomar leve',
+        },
+        {
+          kind: 'return_session',
+          changes: {},
+          reason: 'voltar com calma',
+        },
+      ],
+      malformed: false,
+    });
+
+    const result = await service.streamMessage(
+      'user-1',
+      'A dor passou e me senti melhor.',
+      'conv-1',
+      jest.fn(),
+    );
+
+    expect(result.proposals).toHaveLength(1);
+    expect(result.proposals[0]).toMatchObject({
+      session: 1,
+      sessionId: 'session-1',
+      kind: 'session_change',
+      reportId: 'report-1',
+      changes: { plannedDistance: 8000 },
+    });
+    expect(result.rejections).toHaveLength(1);
+    expect(result.rejections[0]).toMatchObject({
+      session: null,
+      code: 'MALFORMED',
+    });
+    expect(
+      result.proposals.some((proposal) => proposal.kind === 'return_session'),
+    ).toBe(false);
+    expect(
+      healthGuidanceService.buildReturnSessionProposal,
+    ).not.toHaveBeenCalled();
+    expect(systemPromptFrom(aiService.generateCoachReplyStream)).not.toContain(
+      '"kind":"return_session"',
+    );
+  });
 });

@@ -8,7 +8,10 @@ import { Goal } from 'src/goals/entities/goal.entity';
 import { planAgeAdjustment } from 'src/health/age-policy';
 import { HealthAlertsService } from 'src/health/health-alerts.service';
 import { HealthGuidanceService } from 'src/health-guidance/health-guidance.service';
-import { safetyInstructions } from 'src/health-guidance/health-guidance-prompt';
+import {
+  followUpAnswerInstructions,
+  safetyInstructions,
+} from 'src/health-guidance/health-guidance-prompt';
 import type { HealthRiskSessionReference } from 'src/health-guidance/health-risk-context';
 import { assessAdherence, type AdherenceVerdict } from 'src/insights/adherence';
 import {
@@ -232,6 +235,7 @@ export class CoachService {
       conv.id,
       content,
     );
+    const isFollowUpAnswer = activeReport?.status === 'awaiting_follow_up';
 
     const { context, proposalSessions, referenceSession } =
       await this.buildContext(userId);
@@ -249,10 +253,19 @@ export class CoachService {
       : null;
     const allowProposals =
       this.healthGuidanceService.allowsPlanProposals(report);
-    const safety = report?.risk ? safetyInstructions(report.risk) : null;
+    const allowReturnSession = report?.status === 'guidance';
+    const safety = report?.risk
+      ? safetyInstructions(report.risk, allowReturnSession)
+      : null;
+    const followUp =
+      isFollowUpAnswer && report?.risk
+        ? followUpAnswerInstructions(report.risk)
+        : null;
 
     const result = await this.aiService.generateCoachReplyStream(
-      [COACH_SYSTEM_PROMPT, safety, context].filter(Boolean).join('\n\n'),
+      [COACH_SYSTEM_PROMPT, safety, followUp, context]
+        .filter(Boolean)
+        .join('\n\n'),
       history,
       content,
       onToken,
@@ -279,7 +292,7 @@ export class CoachService {
         proposalSessions,
         {
           requireOpenSession: Boolean(report),
-          allowReturnSession: Boolean(report),
+          allowReturnSession,
         },
       );
       proposals = validated.proposals;
@@ -303,7 +316,7 @@ export class CoachService {
           proposalSessions,
           rejections,
           Boolean(report),
-          Boolean(report),
+          allowReturnSession,
         );
         proposals = [...proposals, ...retry.proposals];
         // Mesma validação pode repetir a rejeição (ex.: o retry insistiu no

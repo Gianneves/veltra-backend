@@ -11,6 +11,7 @@ import { hasHealthSignal } from 'src/ai/model-router';
 import { CoachMessage } from 'src/coach/entities/coach-message.entity';
 import type { ValidatedProposal } from 'src/coach/proposal-validation.service';
 import { assessDistanceForAge } from 'src/health/age-policy';
+import { RedisService } from 'src/redis/redis.service';
 import { AthleteProfileService } from 'src/training-plans/athlete-profile.service';
 import { TrainingSession } from 'src/training-plans/entities/training-session.entity';
 import { TrainingPlansService } from 'src/training-plans/training-plans.service';
@@ -66,6 +67,10 @@ const NO_REST_DAY_MESSAGE =
   'Não encontrei um dia de descanso futuro nesta semana nem na próxima para a sessão de retorno. Nada foi alterado.';
 const RETURN_SESSION_AGE_CAP_MESSAGE =
   'Sessão de retorno: não propus 3 km por segurança para a sua idade. Nada foi alterado — quer uma opção dentro do limite?';
+const FOLLOW_UP_QUESTION =
+  'Como você se sentiu na sessão de retorno? A dor voltou, aumentou ou passou?';
+const FOLLOW_UP_LOCK_PREFIX = 'health-guidance:follow-up:';
+const FOLLOW_UP_LOCK_TTL_SECONDS = 60;
 
 export interface ReturnSessionRejection {
   code: 'NO_REST_DAY' | 'AGE_CAP';
@@ -88,6 +93,7 @@ export class HealthGuidanceService {
     private readonly athleteProfileService: AthleteProfileService,
     private readonly aiService: AiService,
     private readonly trainingPlansService: TrainingPlansService,
+    private readonly redisService: RedisService,
   ) {}
 
   /**
@@ -142,9 +148,10 @@ export class HealthGuidanceService {
     const risk = maxRisk(report.risk ?? null, assessed ?? 'professional');
 
     report.risk = risk;
-    // Fechar em T02 vale só para o relato em `guidance`; os estados da sessão
-    // de retorno e do acompanhamento são tratados nas T04–T05.
-    if (risk !== 'self_care' && report.status === 'guidance') {
+    if (report.status === 'awaiting_follow_up') {
+      report.status = 'closed';
+      report.followUpAnsweredAt = new Date();
+    } else if (risk !== 'self_care' && report.status === 'guidance') {
       report.status = 'closed';
     }
 
@@ -308,30 +315,117 @@ export class HealthGuidanceService {
     });
 
     for (const report of reports) {
-      if (report.status !== 'awaiting_return') continue;
-
-      let shouldClose = !report.returnSessionId;
-      if (!shouldClose && report.returnSessionId) {
-        const session = await this.sessionRepository.findOne({
-          where: { id: report.returnSessionId, plan: { userId } },
-          relations: ['plan'],
-        });
-        if (
-          !session ||
-          session.type === 'rest' ||
-          (session.plan && session.plan.userId !== userId)
-        ) {
-          shouldClose = true;
-        }
-      }
-
-      if (shouldClose) {
-        report.status = 'closed';
-        await this.reportRepository.save(report);
-      }
+      await this.advanceReport(userId, report);
     }
 
     return reports.map((report) => this.toView(report));
+  }
+
+  /**
+   * Relato não fechado mais recente do atleta para a página do plano. A
+   * leitura avança o relato como a da conversa e nunca cria relato novo.
+   */
+  async getActiveReport(userId: string): Promise<GuidanceReportView | null> {
+    const reports = await this.reportRepository.find({
+      where: { userId, status: Not('closed') },
+      order: { createdAt: 'DESC' },
+    });
+
+    for (const report of reports) {
+      await this.advanceReport(userId, report);
+    }
+
+    const open = reports.find((report) => report.status !== 'closed');
+    return open ? this.toView(open) : null;
+  }
+
+  /**
+   * Rotina de leitura do relato `awaiting_return`: fecha quando a sessão
+   * sumiu ou virou descanso; com a sessão de retorno concluída, grava uma vez
+   * a pergunta do coach e promove para `awaiting_follow_up`.
+   */
+  private async advanceReport(
+    userId: string,
+    report: DiscomfortReport,
+  ): Promise<void> {
+    if (report.status !== 'awaiting_return') return;
+
+    if (!report.returnSessionId) {
+      report.status = 'closed';
+      await this.reportRepository.save(report);
+      return;
+    }
+
+    const session = await this.sessionRepository.findOne({
+      where: { id: report.returnSessionId, plan: { userId } },
+      relations: ['plan'],
+    });
+    if (
+      !session ||
+      session.type === 'rest' ||
+      (session.plan && session.plan.userId !== userId)
+    ) {
+      report.status = 'closed';
+      await this.reportRepository.save(report);
+      return;
+    }
+
+    if (!session.completed) return;
+    await this.askFollowUp(userId, report);
+  }
+
+  private async askFollowUp(
+    userId: string,
+    report: DiscomfortReport,
+  ): Promise<void> {
+    const askedAt = new Date();
+    let lockAcquired = true;
+    try {
+      lockAcquired = await this.redisService.setNx(
+        `${FOLLOW_UP_LOCK_PREFIX}${report.id}`,
+        String(askedAt.getTime()),
+        FOLLOW_UP_LOCK_TTL_SECONDS,
+      );
+    } catch {
+      lockAcquired = true;
+    }
+    if (!lockAcquired) return;
+
+    const updated = await this.reportRepository.manager.transaction(
+      async (manager) => {
+        const repository = manager.getRepository(DiscomfortReport);
+        const locked = await repository.findOne({
+          where: { id: report.id, userId },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (!locked) return null;
+        if (
+          locked.status !== 'awaiting_return' ||
+          locked.followUpAskedAt ||
+          locked.followUpMessageId
+        ) {
+          return locked;
+        }
+
+        const messages = manager.getRepository(CoachMessage);
+        const question = messages.create({
+          conversationId: locked.conversationId,
+          role: 'coach',
+          content: FOLLOW_UP_QUESTION,
+        });
+        const saved = await messages.save(question);
+
+        locked.status = 'awaiting_follow_up';
+        locked.followUpMessageId = saved.id;
+        locked.followUpAskedAt = askedAt;
+        return repository.save(locked);
+      },
+    );
+    if (!updated) return;
+
+    report.status = updated.status;
+    report.followUpMessageId = updated.followUpMessageId;
+    report.followUpAskedAt = updated.followUpAskedAt;
   }
 
   /**
@@ -522,7 +616,8 @@ export class HealthGuidanceService {
       returnSessionId: report.returnSessionId ?? null,
       guidanceMessageId: report.guidanceMessageId ?? null,
       followUpMessageId: report.followUpMessageId ?? null,
-      question: null,
+      question:
+        report.status === 'awaiting_follow_up' ? FOLLOW_UP_QUESTION : null,
       decisions: (report.decisions ?? []) as GuidanceDecision[],
       followUpAskedAt: report.followUpAskedAt?.toISOString() ?? null,
       followUpAnsweredAt: report.followUpAnsweredAt?.toISOString() ?? null,
