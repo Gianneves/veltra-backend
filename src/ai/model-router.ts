@@ -9,6 +9,7 @@ export type AiTask =
   | 'plan_review'
   | 'weekly_review'
   | 'coach_reply'
+  | 'health_guidance'
   | 'generic';
 
 export type RoutingMode = 'auto' | 'cheap' | 'premium';
@@ -47,6 +48,7 @@ export const MAX_TOKENS_BY_TASK: Record<AiTask, number> = {
   plan_review: 2000,
   weekly_review: 2000,
   coach_reply: 1400,
+  health_guidance: 300,
   generic: 700,
 };
 
@@ -113,6 +115,10 @@ export class AiModelRouter {
 
     if (signals.task === 'weekly_review') {
       return this.decision('premium', 'weekly_balance_analysis');
+    }
+
+    if (signals.task === 'health_guidance') {
+      return this.decision('premium', 'health_risk_classification');
     }
 
     if (healthSignal) {

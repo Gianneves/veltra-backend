@@ -50,6 +50,17 @@ function systemPromptFrom(mock: jest.Mock): string {
   return firstCall[0];
 }
 
+function healthReport(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'report-1',
+    userId: 'user-1',
+    conversationId: 'conv-1',
+    status: 'guidance',
+    risk: null,
+    ...overrides,
+  };
+}
+
 function fakeRedis() {
   const values = new Map<string, string>();
   return {
@@ -99,6 +110,8 @@ describe('CoachService', () => {
   let healthAlertsService: { getAlerts: jest.Mock };
   let healthGuidanceService: {
     attachReport: jest.Mock;
+    classifyReport: jest.Mock;
+    allowsPlanProposals: jest.Mock;
     deleteReportsForConversations: jest.Mock;
   };
   let redis: ReturnType<typeof fakeRedis>;
@@ -168,6 +181,14 @@ describe('CoachService', () => {
     healthAlertsService = { getAlerts: jest.fn().mockResolvedValue([]) };
     healthGuidanceService = {
       attachReport: jest.fn().mockResolvedValue(null),
+      classifyReport: jest.fn(
+        (_userId: string, report: Record<string, unknown>) =>
+          Promise.resolve(report),
+      ),
+      allowsPlanProposals: jest.fn(
+        (report: { risk?: string | null } | null) =>
+          !report || report.risk === 'self_care',
+      ),
       deleteReportsForConversations: jest.fn().mockResolvedValue(undefined),
     };
     redis = fakeRedis();
@@ -1374,14 +1395,11 @@ describe('CoachService', () => {
     );
   });
 
-  it('não expõe propostas enquanto o relato está sem classificação', async () => {
-    healthGuidanceService.attachReport.mockResolvedValue({
-      id: 'report-1',
-      userId: 'user-1',
-      conversationId: 'conv-1',
-      status: 'guidance',
-      risk: null,
-    });
+  it('não expõe propostas quando a classificação bloqueia o relato', async () => {
+    healthGuidanceService.attachReport.mockResolvedValue(healthReport());
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ status: 'closed', risk: 'professional' }),
+    );
     aiService.generateCoachReplyStream.mockResolvedValue({
       text: 'Pare e não force. Se a dor continuar, procure uma avaliação profissional.',
       proposal: {
@@ -1421,13 +1439,10 @@ describe('CoachService', () => {
   });
 
   it('mantém a resposta sem proposta em uma mensagem de continuação do relato, mesmo sem palavra-chave', async () => {
-    healthGuidanceService.attachReport.mockResolvedValue({
-      id: 'report-1',
-      userId: 'user-1',
-      conversationId: 'conv-1',
-      status: 'guidance',
-      risk: null,
-    });
+    healthGuidanceService.attachReport.mockResolvedValue(healthReport());
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ status: 'closed', risk: 'professional' }),
+    );
     aiService.generateCoachReplyStream.mockResolvedValue({
       text: 'Entendi. Continue de olho e me avise se voltar.',
       proposal: null,
@@ -1455,6 +1470,174 @@ describe('CoachService', () => {
     );
     expect(result.proposals).toHaveLength(0);
     expect(aiService.generateCoachReplyStream).toHaveBeenCalledTimes(1);
+  });
+
+  it('suprime propostas e orienta emergência no relato de urgência', async () => {
+    healthGuidanceService.attachReport.mockResolvedValue(healthReport());
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ status: 'closed', risk: 'emergency' }),
+    );
+    aiService.generateCoachReplyStream.mockResolvedValue({
+      text: 'Pare agora e procure atendimento de emergência.',
+      proposal: {
+        session: 1,
+        changes: { plannedDistance: 8000 },
+        reason: 'reduzir volume',
+      },
+      proposals: [
+        {
+          session: 1,
+          changes: { plannedDistance: 8000 },
+          reason: 'reduzir volume',
+        },
+      ],
+      malformed: false,
+    });
+
+    const result = await service.streamMessage(
+      'user-1',
+      'Sinto dor no peito e falta de ar.',
+      'conv-1',
+      jest.fn(),
+    );
+
+    expect(result.proposals).toEqual([]);
+    expect(result.proposal).toBeNull();
+    expect(result.rejections).toEqual([]);
+    expect(aiService.generateCoachReplyStream).toHaveBeenCalledTimes(1);
+    expect(
+      healthGuidanceService.classifyReport.mock.invocationCallOrder[0],
+    ).toBeLessThan(
+      aiService.generateCoachReplyStream.mock.invocationCallOrder[0],
+    );
+
+    const prompt = systemPromptFrom(aiService.generateCoachReplyStream);
+    expect(prompt).toContain('classificado como urgência');
+    expect(prompt).toContain('parar, não continuar o treino');
+    expect(prompt).toContain('atendimento de emergência');
+    expect(prompt).not.toContain('classificado como cuidado leve');
+
+    const savedCoachMessage = (
+      messageRepository.save.mock.calls[1] as [
+        { proposals?: unknown; rejections?: unknown },
+      ]
+    )[0];
+    expect(savedCoachMessage.proposals).toBeNull();
+    expect(savedCoachMessage.rejections).toBeNull();
+    expect(result.message.content).not.toContain('não gerei nenhuma mudança');
+  });
+
+  it('suprime propostas e orienta avaliação no relato professional', async () => {
+    healthGuidanceService.attachReport.mockResolvedValue(healthReport());
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ status: 'closed', risk: 'professional' }),
+    );
+    aiService.generateCoachReplyStream.mockResolvedValue({
+      text: 'Procure uma avaliação antes de voltar a treinar.',
+      proposal: null,
+      proposals: [
+        {
+          session: 1,
+          changes: { plannedDistance: 8000 },
+          reason: 'reduzir volume',
+        },
+      ],
+      malformed: false,
+    });
+
+    const result = await service.streamMessage(
+      'user-1',
+      'A dor no joelho persiste há uma semana.',
+      'conv-1',
+      jest.fn(),
+    );
+
+    expect(result.proposals).toEqual([]);
+    expect(result.proposal).toBeNull();
+    expect(aiService.generateCoachReplyStream).toHaveBeenCalledTimes(1);
+
+    const prompt = systemPromptFrom(aiService.generateCoachReplyStream);
+    expect(prompt).toContain('pede avaliação profissional');
+    expect(prompt).toContain(
+      'procurar ajuda profissional antes de voltar a treinar',
+    );
+    expect(prompt).not.toContain('classificado como urgência');
+  });
+
+  it('expõe a proposta validada quando o relato é cuidado leve', async () => {
+    healthGuidanceService.attachReport.mockResolvedValue(healthReport());
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ risk: 'self_care' }),
+    );
+    aiService.generateCoachReplyStream.mockResolvedValue({
+      text: 'Dá para aliviar um pouco o volume desta semana.',
+      proposal: {
+        session: 1,
+        changes: { plannedDistance: 8000 },
+        reason: 'reduzir volume',
+      },
+      proposals: [
+        {
+          session: 1,
+          changes: { plannedDistance: 8000 },
+          reason: 'reduzir volume',
+        },
+      ],
+      malformed: false,
+    });
+
+    const result = await service.streamMessage(
+      'user-1',
+      'Senti um desconforto leve no fim da corrida.',
+      'conv-1',
+      jest.fn(),
+    );
+
+    expect(result.proposals).toHaveLength(1);
+    expect(result.proposals[0]).toMatchObject({
+      session: 1,
+      changes: { plannedDistance: 8000 },
+    });
+
+    const prompt = systemPromptFrom(aiService.generateCoachReplyStream);
+    expect(prompt).toContain('classificado como cuidado leve');
+    expect(prompt).toContain('pode propor ajuste no plano');
+    expect(prompt).toContain('sem diagnóstico, prescrição ou tratamento');
+  });
+
+  it('não expõe propostas quando o relato escala para professional', async () => {
+    healthGuidanceService.attachReport.mockResolvedValue(
+      healthReport({ risk: 'self_care' }),
+    );
+    healthGuidanceService.classifyReport.mockResolvedValue(
+      healthReport({ status: 'closed', risk: 'professional' }),
+    );
+    aiService.generateCoachReplyStream.mockResolvedValue({
+      text: 'A dor que piora pede uma avaliação profissional.',
+      proposal: null,
+      proposals: [
+        {
+          session: 1,
+          changes: { plannedDistance: 8000 },
+          reason: 'reduzir volume',
+        },
+      ],
+      malformed: false,
+    });
+
+    const result = await service.streamMessage(
+      'user-1',
+      'A dor voltou e agora piorou.',
+      'conv-1',
+      jest.fn(),
+    );
+
+    expect(result.proposals).toEqual([]);
+    expect(result.proposal).toBeNull();
+    expect(result.message.content).not.toContain('não gerei nenhuma mudança');
+    expect(systemPromptFrom(aiService.generateCoachReplyStream)).toContain(
+      'pede avaliação profissional',
+    );
   });
 
   it('deletes all conversations and messages for the user', async () => {

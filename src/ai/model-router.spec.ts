@@ -36,6 +36,14 @@ describe('AiModelRouter', () => {
     expect(decision.model).toBe('gpt-4o');
   });
 
+  it('uses the premium model for the health risk classification', () => {
+    const decision = router.decide({ task: 'health_guidance' });
+
+    expect(decision.tier).toBe('premium');
+    expect(decision.model).toBe('gpt-4o');
+    expect(decision.reason).toBe('health_risk_classification');
+  });
+
   it('keeps simple coach chat on the cheap tier', () => {
     const decision = router.decide({
       task: 'coach_reply',
