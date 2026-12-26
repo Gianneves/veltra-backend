@@ -63,11 +63,22 @@ function createService(options?: {
   const sessionRepository = {
     find: jest.fn(
       (findOptions?: {
-        where?: { activityId?: string; plan?: { userId?: string } };
+        where?: {
+          activityId?: string;
+          planId?: string;
+          type?: string;
+          plan?: { userId?: string };
+        };
       }) => {
         const where = findOptions?.where;
         const sessions = (options?.sessions ?? []).filter((session) => {
           if (where?.activityId && session.activityId !== where.activityId) {
+            return false;
+          }
+          if (where?.planId && session.planId !== where.planId) {
+            return false;
+          }
+          if (where?.type && session.type !== where.type) {
             return false;
           }
           if (
@@ -944,6 +955,55 @@ describe('ActivityMatcherService', () => {
       expect(goal.threeKmVerifiedAt).toBeInstanceOf(Date);
       expect(goal.benchmarkRetryAt).toBeNull();
       expect(session.notes).toBe('Sessão de benchmark.');
+    });
+
+    it('sucesso em nova sessão limpa a orientação da sessão anterior do plano', async () => {
+      const failed = benchmarkSession({
+        id: 'session-benchmark-old',
+        notes: `Sessão de benchmark. ${BENCHMARK_RETRY_NOTE}`,
+      });
+      const session = benchmarkSession({ id: 'session-benchmark-new' });
+      const otherPlan = benchmarkSession({
+        id: 'session-benchmark-other-plan',
+        planId: 'plan-2',
+        notes: `Sessão de benchmark. ${BENCHMARK_RETRY_NOTE}`,
+      });
+      const plan = {
+        ...benchmarkPlan(session),
+        sessions: [failed, session],
+      } as TrainingPlan;
+      const goal = {
+        id: 'goal-1',
+        userId: 'user-1',
+        threeKmTime: 1200,
+        threeKmVerifiedAt: null,
+        benchmarkRetryAt: new Date('2026-09-16T10:00:00.000Z'),
+      } as Goal;
+      const activity = makeActivity({
+        user: { id: 'user-1' } as never,
+        distance: 3000,
+        moving_time: 900,
+        laps: [],
+      });
+      const { service, sessionRepository } = createService({
+        linkPlan: plan,
+        sessions: [failed, session, otherPlan],
+        goal,
+        activity,
+      });
+
+      await service.linkActivityToSession(
+        'user-1',
+        'plan-1',
+        'session-benchmark-new',
+        'activity-1',
+      );
+
+      expect(goal.benchmarkRetryAt).toBeNull();
+      expect(session.completed).toBe(true);
+      expect(failed.notes).toBe('Sessão de benchmark.');
+      expect(otherPlan.notes).toContain(BENCHMARK_RETRY_NOTE);
+      expect(sessionRepository.save).toHaveBeenCalledWith(failed);
     });
   });
 });
