@@ -3,6 +3,7 @@ import { Goal } from './entities/goal.entity';
 import { TrainingPlan } from 'src/training-plans/entities/training-plan.entity';
 import { TrainingSession } from 'src/training-plans/entities/training-session.entity';
 import { WeeklyReview } from 'src/weekly-reviews/entities/weekly-review.entity';
+import { PlanCalibration } from 'src/training-plans/entities/plan-calibration.entity';
 import { TrainingPlansService } from 'src/training-plans/training-plans.service';
 import type {
   AthleteProfile,
@@ -20,6 +21,7 @@ interface DbState {
   plans: TrainingPlan[];
   sessions: TrainingSession[];
   reviews: WeeklyReview[];
+  calibrations: PlanCalibration[];
 }
 
 function goal(id: string, userId: string): Goal {
@@ -58,6 +60,20 @@ function review(id: string, userId: string, planId: string): WeeklyReview {
   } as WeeklyReview;
 }
 
+function calibration(
+  id: string,
+  userId: string,
+  planId: string,
+): PlanCalibration {
+  return {
+    id,
+    userId,
+    planId,
+    weekStart: '2026-10-05T00:00:00.000Z',
+    status: 'partial',
+  } as PlanCalibration;
+}
+
 function createMemoryDb(initial: DbState) {
   let state: DbState = structuredClone(initial);
   let failPlanDelete = false;
@@ -81,6 +97,9 @@ function createMemoryDb(initial: DbState) {
       (item) => !removedIds.has(item.planId),
     );
     state.reviews = state.reviews.filter(
+      (item) => !removedIds.has(item.planId),
+    );
+    state.calibrations = state.calibrations.filter(
       (item) => !removedIds.has(item.planId),
     );
     return removedIds.size;
@@ -207,6 +226,10 @@ describe('GoalsService.delete', () => {
         review('review-past', 'user-1', 'plan-past'),
         review('review-future', 'user-1', 'plan-future'),
       ],
+      calibrations: [
+        calibration('cal-past', 'user-1', 'plan-past'),
+        calibration('cal-future', 'user-1', 'plan-future'),
+      ],
     };
     const { db, service } = createService(initial);
 
@@ -226,6 +249,7 @@ describe('GoalsService.delete', () => {
     expect(db.state.plans).toEqual([]);
     expect(db.state.sessions).toEqual([]);
     expect(db.state.reviews).toEqual([]);
+    expect(db.state.calibrations).toEqual([]);
   });
 
   it('propaga o erro e aborta a transação sem remover nada quando a exclusão dos planos falha', async () => {
@@ -243,6 +267,7 @@ describe('GoalsService.delete', () => {
         review('review-past', 'user-1', 'plan-past'),
         review('review-future', 'user-1', 'plan-future'),
       ],
+      calibrations: [calibration('cal-future', 'user-1', 'plan-future')],
     };
     const { db, service } = createService(initial);
     db.failPlanDelete = true;
@@ -290,6 +315,12 @@ describe('GoalsService.delete', () => {
         review('review-goal-2', 'user-1', 'plan-goal-2'),
         review('review-user-2', 'user-2', 'plan-user-2-same-goal'),
       ],
+      calibrations: [
+        calibration('cal-goal-1', 'user-1', 'plan-goal-1'),
+        calibration('cal-goal-1-future', 'user-1', 'plan-goal-1-future'),
+        calibration('cal-goal-2', 'user-1', 'plan-goal-2'),
+        calibration('cal-user-2', 'user-2', 'plan-user-2-same-goal'),
+      ],
     };
     const { db, service } = createService(initial);
 
@@ -311,6 +342,10 @@ describe('GoalsService.delete', () => {
       'review-goal-2',
       'review-user-2',
     ]);
+    expect(db.state.calibrations.map((item) => item.id)).toEqual([
+      'cal-goal-2',
+      'cal-user-2',
+    ]);
   });
 
   it('devolve 404 para meta de outro atleta ou inexistente sem remover dados', async () => {
@@ -321,6 +356,7 @@ describe('GoalsService.delete', () => {
       ],
       sessions: [session('session-goal-1', 'plan-goal-1')],
       reviews: [review('review-goal-1', 'user-1', 'plan-goal-1')],
+      calibrations: [calibration('cal-goal-1', 'user-1', 'plan-goal-1')],
     };
     const { db, service } = createService(initial);
 
@@ -335,6 +371,41 @@ describe('GoalsService.delete', () => {
       expect((error as { getStatus: () => number }).getStatus()).toBe(404);
       expect(db.state).toEqual(initial);
     }
+  });
+
+  it('excluir a Meta remove plano e Calibração em cascata sem recriação', async () => {
+    const initial: DbState = {
+      goals: [goal('goal-1', 'user-1'), goal('goal-2', 'user-2')],
+      plans: [
+        plan('plan-goal-1', 'user-1', 'goal-1', '2026-10-05T00:00:00.000Z'),
+        plan('plan-goal-2', 'user-2', 'goal-2', '2026-10-05T00:00:00.000Z'),
+      ],
+      sessions: [
+        session('session-goal-1', 'plan-goal-1'),
+        session('session-goal-2', 'plan-goal-2'),
+      ],
+      reviews: [
+        review('review-goal-1', 'user-1', 'plan-goal-1'),
+        review('review-goal-2', 'user-2', 'plan-goal-2'),
+      ],
+      calibrations: [
+        calibration('cal-goal-1', 'user-1', 'plan-goal-1'),
+        calibration('cal-goal-2', 'user-2', 'plan-goal-2'),
+      ],
+    };
+    const { db, service } = createService(initial);
+
+    const result = await service.delete('goal-1', 'user-1');
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(result).toEqual({ deleted: true, id: 'goal-1' });
+    expect(db.state.plans.map((item) => item.id)).toEqual(['plan-goal-2']);
+    expect(db.state.calibrations.map((item) => item.id)).toEqual([
+      'cal-goal-2',
+    ]);
+    expect(
+      db.state.calibrations.some((item) => item.planId === 'plan-goal-1'),
+    ).toBe(false);
   });
 });
 
