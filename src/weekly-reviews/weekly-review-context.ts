@@ -628,7 +628,7 @@ export function buildWeeklyReviewContext(
   });
 }
 
-function canonicalize(value: unknown): unknown {
+export function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value
       .map(canonicalize)
