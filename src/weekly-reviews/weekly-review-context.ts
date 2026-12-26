@@ -744,7 +744,9 @@ export function buildWeeklyReviewInputHash(
       sessoes: week.sessions.map(hashSession),
     })),
     conquistas: input.achievements,
-    resumoRicoDeCorridasRecentes: input.recentActivitySummary ?? null,
+    ...(input.recentActivitySummary
+      ? { resumoRicoDeCorridasRecentes: input.recentActivitySummary }
+      : {}),
   };
 
   return createHash('sha256')
