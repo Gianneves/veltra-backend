@@ -258,6 +258,74 @@ describe('goal-assessment', () => {
     ).toBe(4);
   });
 
+  it('conta só os dias escolhidos e não injeta o longão fora deles', () => {
+    const p = profile({
+      level: 'novice',
+      recentForm: recentForm({ hasData: true, runs: 9, runsPerWeek: 2.4 }),
+    });
+
+    const notCounted = evaluateGoalAssessment({
+      draft: draft({
+        runDays: ['Seg', 'Ter', 'Qui'],
+        longRunDay: 'Sáb',
+      }),
+      profile: p,
+      weeksToGoal: 12,
+    });
+    expect(
+      notCounted.inconsistencies.some((item) => item.code === 'TRAINING_DAYS'),
+    ).toBe(false);
+
+    const over = evaluateGoalAssessment({
+      draft: draft({
+        runDays: ['Seg', 'Ter', 'Qui', 'Sex'],
+        longRunDay: 'Sáb',
+      }),
+      profile: p,
+      weeksToGoal: 12,
+    });
+    const item = over.inconsistencies.find(
+      (entry) => entry.code === 'TRAINING_DAYS',
+    );
+    expect(item?.conservative).toEqual({
+      daysPerWeek: 3,
+      runDays: ['Seg', 'Ter', 'Qui'],
+    });
+  });
+
+  it('não promete Sessão de benchmark ao avançado que mantém o Benchmark', () => {
+    const equivalent = resolveThreeKmEquivalent(calculateVdot(5, 1500))!;
+    const p = profile({
+      level: 'advanced',
+      recentForm: recentForm({
+        hasData: true,
+        runs: 12,
+        runsPerWeek: 4,
+      }),
+      recentBestEfforts: [
+        {
+          distanceKm: 5,
+          timeSeconds: 1500,
+          paceSecondsPerKm: 300,
+          source: 'laps',
+          achievedAt: '2026-09-10T12:00:00.000Z',
+        },
+      ],
+    });
+
+    const result = evaluateGoalAssessment({
+      draft: draft({ threeKmTime: Math.ceil(equivalent * 0.95) - 1 }),
+      profile: p,
+      weeksToGoal: 12,
+    });
+    const item = result.inconsistencies.find(
+      (entry) => entry.code === 'BENCHMARK_INCONSISTENT',
+    );
+
+    expect(item).toBeDefined();
+    expect(item?.message).not.toContain('Sessão de benchmark');
+  });
+
   it('aplica conservador por padrão, respeita keep e rejeita escolha inválida', () => {
     const assessment = {
       evidence: {

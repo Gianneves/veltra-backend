@@ -203,9 +203,10 @@ export class GoalsService {
     goal.longestRunTime = adjusted.longestRunTime;
     goal.runDays = adjusted.runDays;
     goal.longRunDay = adjusted.longRunDay;
-    goal.daysPerWeek = adjusted.runDays
-      ? adjusted.runDays.length
-      : adjusted.daysPerWeek;
+    goal.daysPerWeek =
+      updateGoalDto.runDays !== undefined
+        ? (adjusted.runDays?.length ?? adjusted.daysPerWeek)
+        : adjusted.daysPerWeek;
 
     const savedGoal = await this.goalRepository.save(goal);
 
@@ -255,12 +256,33 @@ export class GoalsService {
       new Date(),
       { recentOnly: true },
     );
+    const start = await this.assessmentStartDate(userId, existing, draft);
     const assessment = evaluateGoalAssessment({
       draft,
       profile,
-      weeksToGoal: this.weeksToGoal(draft),
+      weeksToGoal: this.weeksToGoal(draft, start),
     });
     return { profile, assessment };
+  }
+
+  private async assessmentStartDate(
+    userId: string,
+    existing: Goal | null,
+    draft: GoalDraft,
+  ): Promise<Date> {
+    const cycleStart = this.cycleStartDate({
+      startDate: draft.startDate ?? null,
+    });
+    if (cycleStart) return cycleStart;
+
+    const currentWeek = this.getWeekStart(new Date());
+    if (!existing) return currentWeek;
+
+    const hasCompleted = await this.trainingPlansService.hasCompletedSessions(
+      userId,
+      currentWeek,
+    );
+    return hasCompleted ? this.nextMonday() : currentWeek;
   }
 
   private toProfileGoal(
@@ -300,6 +322,9 @@ export class GoalsService {
       return value !== undefined ? (value as T) : fallback;
     };
 
+    const runDays =
+      source.runDays !== undefined ? source.runDays : goal?.runDays;
+
     return {
       title: pick('title', goal?.title ?? ''),
       targetDistance: pick('targetDistance', goal?.targetDistance ?? 0),
@@ -325,10 +350,15 @@ export class GoalsService {
         source.longestRunTime !== undefined
           ? source.longestRunTime
           : goal?.longestRunTime,
-      runDays: source.runDays !== undefined ? source.runDays : goal?.runDays,
+      runDays,
       longRunDay:
         source.longRunDay !== undefined ? source.longRunDay : goal?.longRunDay,
-      daysPerWeek: pick('daysPerWeek', goal?.daysPerWeek ?? 3),
+      daysPerWeek:
+        source.daysPerWeek !== undefined
+          ? source.daysPerWeek
+          : source.runDays !== undefined
+            ? source.runDays.length
+            : (goal?.daysPerWeek ?? 3),
     };
   }
 
@@ -352,13 +382,9 @@ export class GoalsService {
       : null;
   }
 
-  private weeksToGoal(draft: GoalDraft): number | null {
+  private weeksToGoal(draft: GoalDraft, start: Date): number | null {
     const target = new Date(draft.targetDate);
     if (Number.isNaN(target.getTime())) return null;
-    const start =
-      this.cycleStartDate({
-        startDate: draft.startDate ?? null,
-      } as Goal) ?? this.getWeekStart(new Date());
     return Math.max(
       Math.ceil((target.getTime() - start.getTime()) / WEEK_MS),
       1,
@@ -372,7 +398,9 @@ export class GoalsService {
     return date.toISOString();
   }
 
-  private cycleStartDate(goal: Goal): Date | undefined {
+  private cycleStartDate(goal: {
+    startDate?: string | null;
+  }): Date | undefined {
     if (!goal.startDate) return undefined;
 
     const date = new Date(goal.startDate);
