@@ -71,7 +71,7 @@ export class CoachUpdatesService {
     }
 
     const marks = await this.markRepository.find({ where: { userId } });
-    return { hasUnread: this.hasUnread(snapshots, marks) };
+    return { hasUnread: this.hasUnread(snapshots, this.versionsFrom(marks)) };
   }
 
   async markSeen(
@@ -104,9 +104,7 @@ export class CoachUpdatesService {
     if (firstAccess) return { hasUnread: false };
 
     const marks = await this.markRepository.find({ where: { userId } });
-    const versions = new Map(
-      marks.map((mark) => [this.markKey(mark), mark.version]),
-    );
+    const versions = this.versionsFrom(marks);
     for (const snapshot of selected.values()) {
       versions.set(this.markKey(snapshot), snapshot.version);
     }
@@ -251,14 +249,14 @@ export class CoachUpdatesService {
     );
   }
 
+  private versionsFrom(marks: CoachUpdateMark[]): Map<string, string> {
+    return new Map(marks.map((mark) => [this.markKey(mark), mark.version]));
+  }
+
   private hasUnread(
     snapshots: CoachUpdateSnapshot[],
-    marks: CoachUpdateMark[] | Map<string, string>,
+    versions: Map<string, string>,
   ): boolean {
-    const versions =
-      marks instanceof Map
-        ? marks
-        : new Map(marks.map((mark) => [this.markKey(mark), mark.version]));
     return snapshots.some(
       (snapshot) => versions.get(this.markKey(snapshot)) !== snapshot.version,
     );

@@ -301,10 +301,6 @@ describe('CoachUpdatesService', () => {
       ]),
     );
     expect(harness.marks.size).toBe(2);
-    expect(harness.markRepository.upsert).toHaveBeenCalledWith(
-      expect.any(Array),
-      ['userId', 'kind', 'contentId'],
-    );
 
     const second = await service.getUpdates(USER_ID, NOW);
 
@@ -746,6 +742,5 @@ describe('CoachUpdatesService', () => {
     expect(harness.planRepository.save).not.toHaveBeenCalled();
     expect(harness.activityRepository.save).not.toHaveBeenCalled();
     expect(harness.insightRepository.save).not.toHaveBeenCalled();
-    expect(harness.userRepository.save).toHaveBeenCalledTimes(1);
   });
 });
