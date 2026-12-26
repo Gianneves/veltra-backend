@@ -13,6 +13,7 @@ import { DeepSeekProvider } from './deepseek-provider';
 import { OpenAiProvider } from './openai-provider';
 import type { RedisService } from 'src/redis/redis.service';
 import type { AiTier, AiTask, ModelDecision } from './model-router';
+import { CRITICAL_EVIDENCE_RULES } from './evidence-rules';
 
 type FakeProvider = {
   decide: jest.Mock<ModelDecision, [AiProviderRequest]>;
@@ -314,6 +315,22 @@ describe('AiService', () => {
       lastContent: 'como estou?',
     });
     expect(tokens).toEqual(['Resposta do coach']);
+  });
+
+  it('inclui as regras críticas compartilhadas nos prompts de Insight, revisão do plano e Balanço', async () => {
+    await service.generateActivityInsight('contexto da corrida');
+    await service.generatePlanReview('contexto do plano');
+    await service.generateWeeklyReview('contexto do balanço');
+
+    const calls = completeCalls(provider);
+    const tasks = calls.map(([request]) => request.task);
+    expect(tasks).toEqual(['activity_insight', 'plan_review', 'weekly_review']);
+    for (const [request] of calls) {
+      expect(request.messages[0].content).toContain(CRITICAL_EVIDENCE_RULES);
+    }
+    expect(CRITICAL_EVIDENCE_RULES).toMatch(/frequência cardíaca/i);
+    expect(CRITICAL_EVIDENCE_RULES).toMatch(/esforço relativo/i);
+    expect(CRITICAL_EVIDENCE_RULES).toMatch(/voltas/i);
   });
 
   it('devolve null quando o parser do balanço semanal não recebe o JSON esperado', async () => {

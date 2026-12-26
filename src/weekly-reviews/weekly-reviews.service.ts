@@ -6,6 +6,12 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { And, In, LessThan, MoreThanOrEqual, Repository } from 'typeorm';
 import { Activity } from 'src/activities/entities/activity.entity';
+import {
+  RECENT_ACTIVITY_LIMIT,
+  RECENT_ACTIVITY_WINDOW_DAYS,
+  buildRecentActivitySummary,
+  type RecentActivitySummary,
+} from 'src/activities/recent-activity-summary';
 import { RUN_SPORTS } from 'src/activities/run-sports';
 import { AchievementsService } from 'src/achievements/achievements.service';
 import {
@@ -110,6 +116,7 @@ interface WeeklyReviewInput {
   profile: AthleteProfile;
   achievements: WeeklyReviewAchievement[];
   nextWeeks: WeeklyReviewHashWeek[];
+  recentActivitySummary: RecentActivitySummary;
 }
 
 interface WeeklyReviewRead {
@@ -620,7 +627,7 @@ export class WeeklyReviewsService {
 
     if (review.status !== 'partial') return;
 
-    const currentInput = await this.collectInput(userId, window);
+    const currentInput = await this.collectInput(userId, window, now);
     const hash = this.currentInputHash(plan, window, activities, currentInput);
 
     if (finalize || review.inputHash !== hash) {
@@ -665,20 +672,44 @@ export class WeeklyReviewsService {
   private async collectInput(
     userId: string,
     window: WeeklyReviewWindow,
+    now: Date = new Date(),
   ): Promise<WeeklyReviewInput> {
     const goal = await findActiveGoal(this.goalRepository, userId);
-    const [profile, achievementResult, nextWeeks] = await Promise.all([
-      this.athleteProfileService.build(userId, goal ?? undefined),
-      this.achievementsService.getAchievements(userId),
-      this.nextWeeksFor(userId, window.weekStart, goal),
-    ]);
+    const [profile, achievementResult, nextWeeks, recentActivities] =
+      await Promise.all([
+        this.athleteProfileService.build(userId, goal ?? undefined),
+        this.achievementsService.getAchievements(userId),
+        this.nextWeeksFor(userId, window.weekStart, goal),
+        this.recentActivitiesFor(userId, now),
+      ]);
+    const recentActivitySummary = buildRecentActivitySummary({
+      activities: recentActivities,
+      profile,
+      now,
+    });
 
     return {
       goal,
       profile,
       achievements: resolveWeeklyReviewAchievements(achievementResult, window),
       nextWeeks,
+      recentActivitySummary,
     };
+  }
+
+  private recentActivitiesFor(userId: string, now: Date): Promise<Activity[]> {
+    const since = new Date(now.getTime());
+    since.setDate(since.getDate() - RECENT_ACTIVITY_WINDOW_DAYS);
+
+    return this.activityRepository.find({
+      where: {
+        user: { id: userId },
+        sport_type: In(RUN_SPORTS),
+        start_date: MoreThanOrEqual(since),
+      },
+      order: { start_date: 'DESC' },
+      take: RECENT_ACTIVITY_LIMIT,
+    });
   }
 
   private async nextWeeksFor(
@@ -723,6 +754,7 @@ export class WeeklyReviewsService {
       goal: input.goal,
       profile: input.profile,
       achievements: input.achievements,
+      recentActivitySummary: input.recentActivitySummary,
       nextWeeks: input.nextWeeks,
     });
   }
@@ -783,7 +815,7 @@ export class WeeklyReviewsService {
         window.weekEnd,
       );
       const [inputData, healthAlerts] = await Promise.all([
-        this.collectInput(userId, window),
+        this.collectInput(userId, window, now),
         this.healthAlertsService.getAlerts(userId).catch(() => []),
       ]);
       const metrics = buildWeeklyReviewMetrics({
@@ -815,6 +847,7 @@ export class WeeklyReviewsService {
         planAdjustment,
         healthAlerts,
         achievements,
+        recentActivitySummary: inputData.recentActivitySummary,
         proposalTargets,
       });
 

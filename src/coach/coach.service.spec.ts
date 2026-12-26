@@ -3,6 +3,7 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import { Activity } from 'src/activities/entities/activity.entity';
 import { AiProviderStateService } from 'src/ai/ai-provider-state.service';
 import { AiService } from 'src/ai/ai.service';
+import { CRITICAL_EVIDENCE_RULES } from 'src/ai/evidence-rules';
 import { Goal } from 'src/goals/entities/goal.entity';
 import { HealthAlertsService } from 'src/health/health-alerts.service';
 import { HealthGuidanceService } from 'src/health-guidance/health-guidance.service';
@@ -267,6 +268,85 @@ describe('CoachService', () => {
     ];
     expect(updateArgs[0]).toBe('conv-1');
     expect(updateArgs[1].updatedAt).toBeInstanceOf(Date);
+  });
+
+  it('inclui o resumo rico das corridas recentes no contexto do chat', async () => {
+    const recentDate = new Date();
+    recentDate.setDate(recentDate.getDate() - 1);
+    activityRepository.find.mockResolvedValue([
+      {
+        id: 'activity-rich',
+        name: 'Corrida com dados',
+        type: 'Run',
+        sport_type: 'Run',
+        distance: 10000,
+        moving_time: 3300,
+        average_heartrate: 152,
+        max_heartrate: 176,
+        total_elevation_gain: 85,
+        average_cadence: 178,
+        suffer_score: 142,
+        start_date_local: recentDate,
+        start_date: recentDate,
+        laps: [{ distance: 5000, moving_time: 1650, elapsed_time: 1650 }],
+      },
+    ]);
+
+    await service.streamMessage('user-1', 'Como foi?', 'conv-1', jest.fn());
+
+    const prompt = systemPromptFrom(aiService.generateCoachReplyStream);
+    const marker = 'Resumo rico de corridas recentes (JSON):\n';
+    const index = prompt.indexOf(marker);
+    expect(index).toBeGreaterThanOrEqual(0);
+    const block = JSON.parse(
+      prompt.slice(index + marker.length).split('\n')[0],
+    ) as {
+      corridas: Array<Record<string, unknown>>;
+      melhoresTemposRecentes: unknown[];
+    };
+    expect(block.corridas[0]).toMatchObject({
+      nome: 'Corrida com dados',
+      fcMedia: 152,
+      esforcoRelativo: 142,
+    });
+    expect(block.corridas[0].voltas).toMatchObject({ quantidade: 1 });
+    expect(Array.isArray(block.melhoresTemposRecentes)).toBe(true);
+    const [query] = activityRepository.find.mock.calls[0] as [
+      { where: { user: { id: string } }; take: number },
+    ];
+    expect(query.where.user).toEqual({ id: 'user-1' });
+    expect(query.take).toBe(10);
+  });
+
+  it('inclui as regras críticas no prompt do chat', async () => {
+    await service.streamMessage('user-1', 'Como estou?', 'conv-1', jest.fn());
+
+    const prompt = systemPromptFrom(aiService.generateCoachReplyStream);
+    expect(prompt).toContain(CRITICAL_EVIDENCE_RULES);
+  });
+
+  it('mantém a proposta do chat sujeita à validação existente', async () => {
+    aiService.generateCoachReplyStream.mockResolvedValue({
+      text: 'Sugiro aumentar.',
+      proposal: {
+        session: 1,
+        changes: { plannedDistance: 20000, plannedPace: 250 },
+        reason: 'Aumento forte',
+      },
+    });
+
+    const result = await service.streamMessage(
+      'user-1',
+      'Posso aumentar bastante?',
+      'conv-1',
+      jest.fn(),
+    );
+
+    const prompt = systemPromptFrom(aiService.generateCoachReplyStream);
+    expect(prompt).toContain(CRITICAL_EVIDENCE_RULES);
+    expect(result.proposal).toBeNull();
+    expect(result.proposals).toHaveLength(0);
+    expect(result.rejections[0].code).toBe('OUT_OF_RANGE');
   });
 
   it('responde em pt-BR quando a IA não devolve resposta', async () => {

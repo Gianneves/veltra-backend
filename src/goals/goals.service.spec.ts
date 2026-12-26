@@ -178,6 +178,8 @@ function createService(initial: DbState) {
     {} as any,
     {} as any,
     {} as any,
+    {} as any,
+    {} as any,
   );
   const service = new GoalsService(
     db.goalRepository as any,

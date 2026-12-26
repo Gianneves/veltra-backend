@@ -74,6 +74,30 @@ describe('ActivitiesService', () => {
     });
   });
 
+  it('salva suffer_score na criação quando presente', async () => {
+    activityRepository.findOneBy.mockResolvedValue(null);
+
+    const saved = await service.create(
+      {
+        activityStravaId: 456,
+        elapsed_time: 1800,
+        moving_time: 1700,
+        name: 'Corrida',
+        type: 'Run',
+        sport_type: 'Run',
+        distance: 5000,
+        suffer_score: 95,
+      },
+      { id: 'user-1' } as never,
+      false,
+    );
+
+    expect(activityRepository.save).toHaveBeenCalledWith(
+      expect.objectContaining({ suffer_score: 95 }),
+    );
+    expect(saved.suffer_score).toBe(95);
+  });
+
   describe('upsert', () => {
     const baseDto = {
       activityStravaId: 123,
@@ -126,6 +150,39 @@ describe('ActivitiesService', () => {
 
       expect(saved?.average_heartrate).toBe(160);
       expect(saved?.max_heartrate).toBe(178);
+    });
+
+    it('preserva suffer_score no upsert quando o DTO não traz o campo', async () => {
+      const existing = { activityStravaId: 123, suffer_score: 88 };
+      activityRepository.findOne.mockResolvedValue(existing);
+
+      const saved = await service.upsert(baseDto, { id: 'user-1' } as never);
+
+      expect(activityRepository.save).toHaveBeenCalledWith(existing);
+      expect(saved?.suffer_score).toBe(88);
+    });
+
+    it('não sobrescreve suffer_score com null no upsert', async () => {
+      const existing = { activityStravaId: 123, suffer_score: 88 };
+      activityRepository.findOne.mockResolvedValue(existing);
+
+      const saved = await service.upsert(
+        { ...baseDto, suffer_score: null as unknown as number },
+        { id: 'user-1' } as never,
+      );
+
+      expect(saved?.suffer_score).toBe(88);
+    });
+
+    it('atualiza suffer_score no upsert quando o DTO traz o valor', async () => {
+      const existing = { activityStravaId: 123, suffer_score: 88 };
+      activityRepository.findOne.mockResolvedValue(existing);
+
+      const saved = await service.upsert({ ...baseDto, suffer_score: 132 }, {
+        id: 'user-1',
+      } as never);
+
+      expect(saved?.suffer_score).toBe(132);
     });
 
     it('não atualiza atividade de outro atleta e devolve null', async () => {

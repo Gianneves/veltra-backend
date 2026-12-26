@@ -1,3 +1,7 @@
+import {
+  EMPTY_RECENT_ACTIVITY_SUMMARY,
+  type RecentActivitySummary,
+} from 'src/activities/recent-activity-summary';
 import { planAgeAdjustment } from 'src/health/age-policy';
 import type { Goal } from 'src/goals/entities/goal.entity';
 import type { AthleteProfile } from './athlete-profile.service';
@@ -51,10 +55,13 @@ export function buildPlanReviewContext(
   assessment: RaceTargetAssessment | undefined,
   patternNote: string | undefined,
   weeks: PlanReviewWeek[],
+  recentActivitySummary?: RecentActivitySummary | null,
 ): string {
   const pattern = profile.pattern;
 
   return JSON.stringify({
+    resumoRicoDeCorridasRecentes:
+      recentActivitySummary ?? EMPTY_RECENT_ACTIVITY_SUMMARY,
     atleta: {
       nivel: profile.level,
       temHistorico: profile.hasData,

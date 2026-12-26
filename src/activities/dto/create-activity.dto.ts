@@ -70,4 +70,8 @@ export class CreateActivityDto {
 
   @IsNumber()
   max_watts?: number;
+
+  @IsNumber()
+  @IsOptional()
+  suffer_score?: number;
 }

@@ -1,7 +1,13 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Repository } from 'typeorm';
+import { In, MoreThanOrEqual, Repository } from 'typeorm';
 import { Activity } from 'src/activities/entities/activity.entity';
+import {
+  RECENT_ACTIVITY_LIMIT,
+  RECENT_ACTIVITY_WINDOW_DAYS,
+  buildRecentActivitySummary,
+} from 'src/activities/recent-activity-summary';
+import { RUN_SPORTS } from 'src/activities/run-sports';
 import {
   AiService,
   parseActivityInsight,
@@ -186,10 +192,31 @@ export class InsightsService {
 
     let profile: AthleteProfile | null = null;
     try {
-      profile = await this.athleteProfileService.build(userId);
+      profile = await this.athleteProfileService.build(
+        userId,
+        goal ?? undefined,
+      );
     } catch {
       profile = null;
     }
+
+    const now = new Date();
+    const since = new Date(now.getTime());
+    since.setDate(since.getDate() - RECENT_ACTIVITY_WINDOW_DAYS);
+    const recentActivities = await this.activityRepository.find({
+      where: {
+        user: { id: userId },
+        sport_type: In(RUN_SPORTS),
+        start_date: MoreThanOrEqual(since),
+      },
+      order: { start_date: 'DESC' },
+      take: RECENT_ACTIVITY_LIMIT,
+    });
+    const recentActivitySummary = buildRecentActivitySummary({
+      activities: recentActivities,
+      profile,
+      now,
+    });
 
     return buildActivityInsightContext({
       activity,
@@ -199,6 +226,7 @@ export class InsightsService {
       plan: session?.plan ?? null,
       goal,
       profile,
+      recentActivitySummary,
     });
   }
 

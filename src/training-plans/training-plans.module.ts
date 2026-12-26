@@ -4,6 +4,7 @@ import { TrainingPlansService } from './training-plans.service';
 import { TrainingPlansController } from './training-plans.controller';
 import { TrainingPlan } from './entities/training-plan.entity';
 import { TrainingSession } from './entities/training-session.entity';
+import { PlanCalibration } from './entities/plan-calibration.entity';
 import { AthleteProfileService } from './athlete-profile.service';
 import { ActivityMatcherService } from './activity-matcher.service';
 import { VolumeAdjustmentService } from './volume-adjustment.service';
@@ -21,6 +22,7 @@ import { User } from 'src/users/entities/user.entity';
       Activity,
       Goal,
       User,
+      PlanCalibration,
     ]),
     AuthModule,
     AiModule,

@@ -1,6 +1,7 @@
 import {
   Controller,
   Get,
+  HttpCode,
   Post,
   Put,
   Body,
@@ -12,6 +13,7 @@ import type { Request } from 'express';
 import { TrainingPlansService } from './training-plans.service';
 import { UpdateTrainingSessionDto } from './dto/update-training-session.dto';
 import { BatchUpdateSessionsDto } from './dto/batch-update-sessions.dto';
+import { DecideCalibrationDto } from './dto/decide-calibration.dto';
 import { AuthSessionService } from 'src/auth/auth-session.service';
 
 @Controller('training-plans')
@@ -49,6 +51,35 @@ export class TrainingPlansController {
   async regenerate(@Req() req: Request) {
     const userId = await this.sessionService.resolveUserId(req);
     return this.trainingPlansService.regenerateForUser(userId);
+  }
+
+  @Get('calibration')
+  async getCalibration(@Req() req: Request) {
+    const userId = await this.sessionService.resolveUserId(req);
+    return this.trainingPlansService.getCalibration(userId);
+  }
+
+  @Post('calibration/retry')
+  @HttpCode(200)
+  async retryCalibration(@Req() req: Request) {
+    const userId = await this.sessionService.resolveUserId(req);
+    return this.trainingPlansService.retryCalibration(userId);
+  }
+
+  @Post('calibration/:calibrationId/decision')
+  @HttpCode(200)
+  async decideCalibration(
+    @Param('calibrationId') calibrationId: string,
+    @Body() data: DecideCalibrationDto,
+    @Req() req: Request,
+  ) {
+    const userId = await this.sessionService.resolveUserId(req);
+    return this.trainingPlansService.decideCalibration(
+      userId,
+      calibrationId,
+      data?.decision,
+      data?.reason,
+    );
   }
 
   @Put(':planId/sessions/batch')

@@ -88,6 +88,27 @@ describe('StravaSyncController', () => {
     expect(result).toEqual({ synced: 1, matched: 1, days: 7 });
   });
 
+  it('mantém suffer_score do detalhe no resync', async () => {
+    const { controller, stravaService, activitiesService } = buildController();
+    stravaService.fetchAllActivities.mockResolvedValue([
+      summary({ id: 555, has_heartrate: true }),
+    ]);
+    stravaService.fetchActivityById.mockResolvedValue({
+      average_heartrate: 148,
+      suffer_score: 118,
+    });
+
+    await controller.resync({} as never, { days: 7 });
+
+    expect(activitiesService.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        activityStravaId: 555,
+        suffer_score: 118,
+      }),
+      expect.objectContaining({ id: 'user-1' }),
+    );
+  });
+
   it('não busca o detalhe quando has_heartrate é falso', async () => {
     const { controller, stravaService, activitiesService } = buildController();
     stravaService.fetchAllActivities.mockResolvedValue([

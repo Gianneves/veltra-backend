@@ -93,6 +93,48 @@ describe('buildActivityInsightContext', () => {
     expect(context).toContain('Perfil recente do atleta');
   });
 
+  it('inclui o resumo rico no contexto do Insight', () => {
+    const recentActivitySummary = {
+      corridas: [
+        {
+          data: '2026-05-01',
+          nome: 'Corrida',
+          distanciaKm: 10.3,
+          tempoSegundos: 3600,
+          paceSegKm: 349.5,
+          fcMedia: 150,
+          fcMaxima: 170,
+          elevacaoM: 30,
+          cadencia: 85,
+          esforcoRelativo: 'ausente',
+          voltas: 'ausente',
+        },
+      ],
+      melhoresTemposRecentes: [
+        {
+          origem: 'laps',
+          distanciaKm: 5,
+          tempoSegundos: 1700,
+          paceSegKm: 340,
+          data: '2026-04-20',
+        },
+      ],
+    };
+
+    const context = buildActivityInsightContext({
+      activity,
+      features: makeFeatures(),
+      runType: 'easy',
+      session: null,
+      goal: null,
+      profile: null,
+      recentActivitySummary,
+    });
+
+    expect(context).toContain('Resumo rico de corridas recentes (JSON):');
+    expect(context).toContain(JSON.stringify(recentActivitySummary));
+  });
+
   it('flags free runs without a planned session', () => {
     const context = buildActivityInsightContext({
       activity,

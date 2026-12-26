@@ -14,7 +14,28 @@ import {
 } from 'typeorm';
 import { TrainingPlan } from './entities/training-plan.entity';
 import { TrainingSession } from './entities/training-session.entity';
+import { PlanCalibration } from './entities/plan-calibration.entity';
+import { RedisService } from 'src/redis/redis.service';
+import {
+  applyCalibrationAgePolicy,
+  buildCalibrationInputHash,
+  buildCalibrationMissingEvidence,
+  buildPlanCalibrationContent,
+  formatLocalCalibrationDate,
+  parseCalibrationLocalDate,
+  hasCalibrationEvidence,
+  isCalibrationTargetSession,
+  type PlanCalibrationContent,
+  type PlanCalibrationPaces,
+  type PlanCalibrationSessionSnapshot,
+  type PlanCalibrationView,
+} from './plan-calibration';
 import { Activity } from 'src/activities/entities/activity.entity';
+import {
+  RECENT_ACTIVITY_LIMIT,
+  RECENT_ACTIVITY_WINDOW_DAYS,
+  buildRecentActivitySummary,
+} from 'src/activities/recent-activity-summary';
 import { RUN_SPORTS } from 'src/activities/run-sports';
 import { Goal } from 'src/goals/entities/goal.entity';
 import { AiService } from 'src/ai/ai.service';
@@ -127,6 +148,11 @@ const MIN_EASY_KM = 3;
 const MAX_QUALITY_MAIN_RATIO = 0.2;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
+export const PLAN_CALIBRATION_LOCK_PREFIX = 'plan-calibration:attempt:';
+export const PLAN_CALIBRATION_LOCK_TTL_SECONDS = 60;
+
+const CALIBRATION_QUALITY_TYPES = ['interval', 'tempo', 'fartlek'];
+
 const SESSIONS_ORDER = {
   sessions: { dayOrder: 'ASC' },
 } as unknown as FindOptionsOrder<TrainingPlan>;
@@ -147,6 +173,9 @@ export class TrainingPlansService {
     private readonly aiProviderState: AiProviderStateService,
     private readonly activityMatcher: ActivityMatcherService,
     private readonly dataSource: DataSource,
+    @InjectRepository(PlanCalibration)
+    private readonly planCalibrationRepository: Repository<PlanCalibration>,
+    private readonly redis: RedisService,
   ) {}
 
   async findCurrent(userId: string) {
@@ -728,6 +757,24 @@ export class TrainingPlansService {
     this.backfillRecentActivities(goal.userId, startWeek);
 
     return { plans };
+  }
+
+  private recentActivitiesFor(
+    userId: string,
+    now: Date = new Date(),
+  ): Promise<Activity[]> {
+    const since = new Date(now.getTime());
+    since.setDate(since.getDate() - RECENT_ACTIVITY_WINDOW_DAYS);
+
+    return this.activityRepository.find({
+      where: {
+        user: { id: userId },
+        sport_type: In(RUN_SPORTS),
+        start_date: MoreThanOrEqual(since),
+      },
+      order: { start_date: 'DESC' },
+      take: RECENT_ACTIVITY_LIMIT,
+    });
   }
 
   private backfillRecentActivities(userId: string, startWeek: Date): void {
@@ -1875,12 +1922,19 @@ export class TrainingPlansService {
     });
     if (!goal) return;
 
+    const now = new Date();
     const profile = await this.athleteProfileService.build(
       plan.userId,
       goal,
-      new Date(),
+      now,
       { recentOnly: true },
     );
+    const recentActivities = await this.recentActivitiesFor(plan.userId, now);
+    const recentActivitySummary = buildRecentActivitySummary({
+      activities: recentActivities,
+      profile,
+      now,
+    });
 
     const remainingWeeks = Math.max(
       Math.ceil(
@@ -1924,6 +1978,7 @@ export class TrainingPlansService {
       assessment,
       undefined,
       [week],
+      recentActivitySummary,
     );
 
     const review = await this.aiService.generatePlanReview(context);
@@ -1965,6 +2020,13 @@ export class TrainingPlansService {
   ) {
     if (!this.aiService.isConfigured() || plans.length === 0) return;
 
+    const now = new Date();
+    const recentActivities = await this.recentActivitiesFor(goal.userId, now);
+    const recentActivitySummary = buildRecentActivitySummary({
+      activities: recentActivities,
+      profile,
+      now,
+    });
     const context = buildPlanReviewContext(
       goal,
       profile,
@@ -1972,6 +2034,7 @@ export class TrainingPlansService {
       assessment,
       patternNote,
       summaries,
+      recentActivitySummary,
     );
 
     const review = await this.aiService.generatePlanReview(context);
@@ -1985,4 +2048,957 @@ export class TrainingPlansService {
 
     await this.applyPlanAnnotations(annotations);
   }
+
+  // ---------------------------------------------------------------------------
+  // Calibração do plano (F07-T05)
+  // ---------------------------------------------------------------------------
+
+  async getCalibration(
+    userId: string,
+    now: Date = new Date(),
+  ): Promise<PlanCalibrationView> {
+    const { goal, plans, week1 } = await this.resolveCalibrationContext(userId);
+    if (!goal || !week1) {
+      return {
+        state: 'no_plan',
+        weekStart: null,
+        missingEvidence: null,
+        applicable: false,
+        calibration: null,
+      };
+    }
+
+    const weekStart = formatLocalCalibrationDate(week1.weekStart);
+    const weekOneStart = parseCalibrationLocalDate(week1.weekStart);
+    if (now.getTime() < weekOneStart.getTime()) {
+      return {
+        state: 'not_started',
+        weekStart,
+        missingEvidence: null,
+        applicable: false,
+        calibration: null,
+      };
+    }
+
+    const row = await this.findCalibrationRow(week1.id, userId);
+    if (row) {
+      if (row.status === 'partial') {
+        const weekOneEnd = new Date(weekOneStart.getTime());
+        weekOneEnd.setDate(weekOneEnd.getDate() + 7);
+        if (now.getTime() >= weekOneEnd.getTime()) {
+          return this.finalizeCalibration({
+            row,
+            userId,
+            goal,
+            plans,
+            week1,
+            weekStart,
+            now,
+          });
+        }
+        return this.refreshPartialCalibration({
+          row,
+          userId,
+          goal,
+          plans,
+          week1,
+          weekStart,
+          now,
+        });
+      }
+
+      return this.viewForCalibrationRow(
+        row,
+        weekStart,
+        this.isCalibrationApplicable(row, plans, week1, now),
+      );
+    }
+
+    const missingEvidence = buildCalibrationMissingEvidence(week1.sessions);
+    if (!hasCalibrationEvidence(week1.sessions)) {
+      return {
+        state: 'not_enough_evidence',
+        weekStart,
+        missingEvidence,
+        applicable: false,
+        calibration: null,
+      };
+    }
+
+    const planId = week1.id;
+    if (!(await this.tryAcquireCalibrationLock(planId))) {
+      const concurrent = await this.findCalibrationRow(planId, userId);
+      if (concurrent) {
+        return this.viewForCalibrationRow(
+          concurrent,
+          weekStart,
+          this.isCalibrationApplicable(concurrent, plans, week1, now),
+        );
+      }
+      return {
+        state: 'failed',
+        weekStart,
+        missingEvidence: null,
+        applicable: false,
+        calibration: null,
+      };
+    }
+
+    try {
+      const weekOneEnd = new Date(weekOneStart.getTime());
+      weekOneEnd.setDate(weekOneEnd.getDate() + 7);
+      const finalize = now.getTime() >= weekOneEnd.getTime();
+      const generated = await this.generateCalibrationRow({
+        existing: null,
+        userId,
+        goal,
+        plans,
+        week1,
+        now,
+        finalize,
+      });
+      return this.viewForCalibrationRow(
+        generated,
+        weekStart,
+        this.isCalibrationApplicable(generated, plans, week1, now),
+      );
+    } finally {
+      await this.releaseCalibrationLock(planId);
+    }
+  }
+
+  async retryCalibration(
+    userId: string,
+    now: Date = new Date(),
+  ): Promise<PlanCalibrationView> {
+    const { goal, plans, week1 } = await this.resolveCalibrationContext(userId);
+    if (!goal || !week1) {
+      return {
+        state: 'no_plan',
+        weekStart: null,
+        missingEvidence: null,
+        applicable: false,
+        calibration: null,
+      };
+    }
+
+    const weekStart = formatLocalCalibrationDate(week1.weekStart);
+    const weekOneStart = parseCalibrationLocalDate(week1.weekStart);
+    if (now.getTime() < weekOneStart.getTime()) {
+      return {
+        state: 'not_started',
+        weekStart,
+        missingEvidence: null,
+        applicable: false,
+        calibration: null,
+      };
+    }
+
+    const row = await this.findCalibrationRow(week1.id, userId);
+    if (
+      row &&
+      (row.status === 'final' ||
+        row.status === 'applied' ||
+        row.status === 'rejected')
+    ) {
+      return this.viewForCalibrationRow(
+        row,
+        weekStart,
+        this.isCalibrationApplicable(row, plans, week1, now),
+      );
+    }
+
+    const missingEvidence = buildCalibrationMissingEvidence(week1.sessions);
+    if (!row && !hasCalibrationEvidence(week1.sessions)) {
+      return {
+        state: 'not_enough_evidence',
+        weekStart,
+        missingEvidence,
+        applicable: false,
+        calibration: null,
+      };
+    }
+
+    const planId = week1.id;
+    if (!(await this.tryAcquireCalibrationLock(planId))) {
+      if (row) {
+        return this.viewForCalibrationRow(
+          row,
+          weekStart,
+          this.isCalibrationApplicable(row, plans, week1, now),
+        );
+      }
+      return {
+        state: 'failed',
+        weekStart,
+        missingEvidence: null,
+        applicable: false,
+        calibration: null,
+      };
+    }
+
+    try {
+      const weekOneEnd = new Date(weekOneStart.getTime());
+      weekOneEnd.setDate(weekOneEnd.getDate() + 7);
+      const finalize = now.getTime() >= weekOneEnd.getTime();
+      const generated = await this.generateCalibrationRow({
+        existing: row,
+        userId,
+        goal,
+        plans,
+        week1,
+        now,
+        finalize,
+      });
+      return this.viewForCalibrationRow(
+        generated,
+        weekStart,
+        this.isCalibrationApplicable(generated, plans, week1, now),
+      );
+    } finally {
+      await this.releaseCalibrationLock(planId);
+    }
+  }
+
+  async decideCalibration(
+    userId: string,
+    calibrationId: string,
+    decision: unknown,
+    reason?: unknown,
+    now: Date = new Date(),
+  ): Promise<PlanCalibrationView> {
+    if (!isCalibrationUuid(calibrationId)) {
+      throw new NotFoundException({
+        code: 'CALIBRATION_NOT_FOUND',
+        message: 'Calibração do plano não encontrada.',
+      });
+    }
+
+    const saved = await this.planCalibrationRepository.manager.transaction(
+      async (manager) => {
+        const repository = manager.getRepository(PlanCalibration);
+        const locked = await repository.findOne({
+          where: { id: calibrationId, userId },
+          lock: { mode: 'pessimistic_write' },
+        });
+
+        if (!locked) {
+          throw new NotFoundException({
+            code: 'CALIBRATION_NOT_FOUND',
+            message: 'Calibração do plano não encontrada.',
+          });
+        }
+
+        const validated = this.validateCalibrationDecision(decision, reason);
+
+        if (locked.status === 'applied' || locked.status === 'rejected') {
+          throw new BadRequestException({
+            code: 'CALIBRATION_DECIDED',
+            message: 'Esta Calibração do plano já foi decidida.',
+          });
+        }
+
+        if (
+          (locked.status !== 'partial' && locked.status !== 'final') ||
+          !locked.content
+        ) {
+          throw new BadRequestException({
+            code: 'CALIBRATION_NOT_READY',
+            message:
+              'Esta Calibração do plano ainda não tem uma proposta para decidir.',
+          });
+        }
+
+        const { goal, plans, week1 } =
+          await this.resolveCalibrationContext(userId);
+        if (
+          !goal ||
+          !week1 ||
+          week1.id !== locked.planId ||
+          !this.hasCalibrationTargetSession(plans, week1, now)
+        ) {
+          throw new BadRequestException({
+            code: 'CALIBRATION_NOT_APPLICABLE',
+            message:
+              'Esta Calibração do plano não está mais disponível para decisão.',
+          });
+        }
+
+        locked.status = 'rejected';
+        locked.decisionReason = validated.reason;
+        locked.decidedAt = now;
+        return repository.save(locked);
+      },
+    );
+
+    return this.viewForCalibrationRow(
+      saved,
+      formatLocalCalibrationDate(saved.weekStart),
+      false,
+    );
+  }
+
+  private async resolveCalibrationContext(userId: string): Promise<{
+    goal: Goal | null;
+    plans: TrainingPlan[];
+    week1: TrainingPlan | null;
+  }> {
+    const goal = await findActiveGoal(this.goalRepository, userId);
+    if (!goal) return { goal: null, plans: [], week1: null };
+
+    const found = await this.planRepository.find({
+      where: { userId, goalId: goal.id },
+      relations: ['sessions'],
+      order: { weekStart: 'ASC' },
+    });
+    const plans = found
+      .filter((plan) => planBelongsToActiveGoal(plan, goal))
+      .sort(
+        (a, b) =>
+          parseCalibrationLocalDate(a.weekStart).getTime() -
+          parseCalibrationLocalDate(b.weekStart).getTime(),
+      );
+
+    return { goal, plans, week1: plans[0] ?? null };
+  }
+
+  private findCalibrationRow(
+    planId: string,
+    userId: string,
+  ): Promise<PlanCalibration | null> {
+    return this.planCalibrationRepository.findOne({
+      where: { planId, userId },
+    });
+  }
+
+  private hasCalibrationTargetSession(
+    plans: TrainingPlan[],
+    week1: TrainingPlan,
+    now: Date,
+  ): boolean {
+    return plans.some((plan) =>
+      (plan.sessions ?? []).some((session) =>
+        isCalibrationTargetSession(plan, session, week1.weekStart, now),
+      ),
+    );
+  }
+
+  private isCalibrationApplicable(
+    row: PlanCalibration,
+    plans: TrainingPlan[],
+    week1: TrainingPlan,
+    now: Date,
+  ): boolean {
+    if (row.status !== 'partial' && row.status !== 'final') return false;
+    return this.hasCalibrationTargetSession(plans, week1, now);
+  }
+
+  private viewForCalibrationRow(
+    row: PlanCalibration,
+    weekStart: string,
+    applicable: boolean,
+  ): PlanCalibrationView {
+    return {
+      state: row.status,
+      weekStart,
+      missingEvidence: null,
+      applicable,
+      calibration: {
+        id: row.id,
+        weekStart: row.weekStart,
+        status: row.status,
+        generatedAt: row.generatedAt
+          ? new Date(row.generatedAt).toISOString()
+          : null,
+        finalizedAt: row.finalizedAt
+          ? new Date(row.finalizedAt).toISOString()
+          : null,
+        content: row.content ?? null,
+        decision:
+          row.decidedAt &&
+          (row.status === 'applied' || row.status === 'rejected')
+            ? {
+                decision: row.status,
+                reason: row.decisionReason ?? null,
+                decidedAt: new Date(row.decidedAt).toISOString(),
+              }
+            : null,
+      },
+    };
+  }
+
+  private async refreshPartialCalibration(input: {
+    row: PlanCalibration;
+    userId: string;
+    goal: Goal;
+    plans: TrainingPlan[];
+    week1: TrainingPlan;
+    weekStart: string;
+    now: Date;
+  }): Promise<PlanCalibrationView> {
+    const { row, userId, goal, plans, week1, weekStart, now } = input;
+    const planId = week1.id;
+
+    if (!(await this.tryAcquireCalibrationLock(planId))) {
+      return this.viewForCalibrationRow(
+        row,
+        weekStart,
+        this.isCalibrationApplicable(row, plans, week1, now),
+      );
+    }
+
+    try {
+      const draft = await this.prepareCalibrationDraft(
+        userId,
+        goal,
+        plans,
+        week1,
+        now,
+      );
+      if (draft.inputHash === row.inputHash) {
+        return this.viewForCalibrationRow(
+          row,
+          weekStart,
+          this.isCalibrationApplicable(row, plans, week1, now),
+        );
+      }
+
+      const content = this.buildCalibrationContentFromProfile(
+        draft.profile,
+        goal,
+        plans,
+        week1,
+        now,
+      );
+      row.status = 'partial';
+      row.content = content;
+      row.inputHash = draft.inputHash;
+      row.generatedAt = now;
+      row.finalizedAt = null;
+      const saved = await this.planCalibrationRepository.save(row);
+      return this.viewForCalibrationRow(
+        saved ?? row,
+        weekStart,
+        this.isCalibrationApplicable(saved ?? row, plans, week1, now),
+      );
+    } catch (err) {
+      console.error(
+        'Erro ao atualizar Calibração do plano:',
+        (err as Error).message,
+      );
+      const failed = await this.markCalibrationFailed(row);
+      return this.viewForCalibrationRow(
+        failed,
+        weekStart,
+        this.isCalibrationApplicable(failed, plans, week1, now),
+      );
+    } finally {
+      await this.releaseCalibrationLock(planId);
+    }
+  }
+
+  private async finalizeCalibration(input: {
+    row: PlanCalibration;
+    userId: string;
+    goal: Goal;
+    plans: TrainingPlan[];
+    week1: TrainingPlan;
+    weekStart: string;
+    now: Date;
+  }): Promise<PlanCalibrationView> {
+    const { row, userId, goal, plans, week1, weekStart, now } = input;
+    const planId = week1.id;
+
+    if (!(await this.tryAcquireCalibrationLock(planId))) {
+      return this.viewForCalibrationRow(
+        row,
+        weekStart,
+        this.isCalibrationApplicable(row, plans, week1, now),
+      );
+    }
+
+    try {
+      const generated = await this.generateCalibrationRow({
+        existing: row,
+        userId,
+        goal,
+        plans,
+        week1,
+        now,
+        finalize: true,
+      });
+      return this.viewForCalibrationRow(
+        generated,
+        weekStart,
+        this.isCalibrationApplicable(generated, plans, week1, now),
+      );
+    } finally {
+      await this.releaseCalibrationLock(planId);
+    }
+  }
+
+  private async generateCalibrationRow(input: {
+    existing: PlanCalibration | null;
+    userId: string;
+    goal: Goal;
+    plans: TrainingPlan[];
+    week1: TrainingPlan;
+    now: Date;
+    finalize: boolean;
+  }): Promise<PlanCalibration> {
+    const { existing, userId, goal, plans, week1, now, finalize } = input;
+    const row =
+      existing ??
+      this.planCalibrationRepository.create({
+        userId,
+        planId: week1.id,
+        weekStart: week1.weekStart,
+        status: 'partial',
+      });
+
+    try {
+      const draft = await this.prepareCalibrationDraft(
+        userId,
+        goal,
+        plans,
+        week1,
+        now,
+      );
+      const content = this.buildCalibrationContentFromProfile(
+        draft.profile,
+        goal,
+        plans,
+        week1,
+        now,
+      );
+      row.status = finalize ? 'final' : 'partial';
+      row.content = content;
+      row.inputHash = draft.inputHash;
+      row.generatedAt = now;
+      row.finalizedAt = finalize ? now : null;
+      const saved = await this.planCalibrationRepository.save(row);
+      return saved ?? row;
+    } catch (err) {
+      console.error(
+        'Erro ao gerar Calibração do plano:',
+        (err as Error).message,
+      );
+      return this.markCalibrationFailed(row);
+    }
+  }
+
+  private async markCalibrationFailed(
+    row: PlanCalibration,
+  ): Promise<PlanCalibration> {
+    row.status = 'failed';
+    row.content = null;
+    row.inputHash = null;
+    row.generatedAt = null;
+    row.finalizedAt = null;
+    const saved = await this.planCalibrationRepository.save(row);
+    return saved ?? row;
+  }
+
+  private async prepareCalibrationDraft(
+    userId: string,
+    goal: Goal,
+    plans: TrainingPlan[],
+    week1: TrainingPlan,
+    now: Date,
+  ): Promise<{ profile: AthleteProfile; inputHash: string }> {
+    const profile = await this.athleteProfileService.build(userId, goal, now, {
+      recentOnly: true,
+    });
+    const sessions = week1.sessions ?? [];
+    const activityIds = sessions
+      .map((session) => session.activityId)
+      .filter((id): id is string => Boolean(id));
+    let activities: Activity[] = [];
+    if (activityIds.length > 0) {
+      activities = await this.activityRepository.find({
+        where: { id: In(activityIds), user: { id: userId } },
+      });
+    }
+
+    const futurePlans = plans.filter(
+      (plan) =>
+        parseCalibrationLocalDate(plan.weekStart).getTime() >
+        parseCalibrationLocalDate(week1.weekStart).getTime(),
+    );
+
+    const inputHash = buildCalibrationInputHash({
+      goal,
+      profile,
+      weekOne: {
+        weekStart: week1.weekStart,
+        sessions,
+        activities,
+      },
+      futurePlans: futurePlans.map((plan) => ({
+        weekStart: plan.weekStart,
+        frozenAt: calibrationPlanFrozenAt(plan),
+        sessions: plan.sessions ?? [],
+      })),
+      policy: {
+        age: profile.age ?? null,
+        adjustment: planAgeAdjustment(profile.age) ?? null,
+      },
+      now,
+    });
+
+    return { profile, inputHash };
+  }
+
+  private buildCalibrationContentFromProfile(
+    profile: AthleteProfile,
+    goal: Goal,
+    plans: TrainingPlan[],
+    week1: TrainingPlan,
+    now: Date,
+  ): PlanCalibrationContent {
+    const weekOneStart = parseCalibrationLocalDate(week1.weekStart);
+    const totalWeeks = Math.max(
+      Math.ceil(
+        (new Date(goal.targetDate).getTime() - weekOneStart.getTime()) /
+          WEEK_MS,
+      ),
+      1,
+    );
+    const { paces: pacesAfter } = this.buildPaces(goal, profile, totalWeeks);
+    const pacesBefore = this.deriveCalibrationPacesBefore(
+      plans,
+      pacesAfter,
+      goal,
+    );
+    const volume = this.buildVolumePlan({
+      profile,
+      raceKm: goal.targetDistance / 1000,
+      totalWeeks,
+    });
+    const resolvedReferenceKm =
+      profile.referenceLongestKm && profile.referenceLongestKm > 0
+        ? profile.referenceLongestKm
+        : singleSessionReferenceLongestKm({
+            longest90dKm: profile.recentLongest90dKm ?? 0,
+            longStartKm: volume.longStartKm,
+          });
+    const ageAdjustment = planAgeAdjustment(profile.age);
+    const ageMaxLongRunKm = ageAdjustment?.maxLongRunKm;
+    const ageMaxWeeklyKm = ageAdjustment?.maxWeeklyKm;
+    const fastStart =
+      profile.hasData &&
+      (profile.level === 'intermediate' || profile.level === 'advanced');
+    const pattern = profile.pattern;
+    const preferences = this.buildWorkoutPreferences(pattern);
+    const raceKm = goal.targetDistance / 1000;
+
+    const phaseIndexes: Record<PlanPhase, number>[] = [];
+    const counters: Record<PlanPhase, number> = {
+      base: 0,
+      build: 0,
+      peak: 0,
+      taper: 0,
+    };
+    for (let weekIndex = 0; weekIndex < totalWeeks; weekIndex++) {
+      const phase = resolvePhase(weekIndex, totalWeeks, fastStart);
+      phaseIndexes.push({ ...counters });
+      counters[phase] += 1;
+    }
+
+    const proposed = new Map<string, PlanCalibrationSessionSnapshot>();
+
+    for (const plan of plans) {
+      const planStart = parseCalibrationLocalDate(plan.weekStart);
+      const weekIndex = Math.round(
+        (planStart.getTime() - weekOneStart.getTime()) / WEEK_MS,
+      );
+      if (weekIndex <= 0 || calibrationPlanFrozenAt(plan)) continue;
+      const targetSessions = (plan.sessions ?? []).filter((session) =>
+        isCalibrationTargetSession(plan, session, week1.weekStart, now),
+      );
+      if (targetSessions.length === 0) continue;
+      if (weekIndex >= totalWeeks) continue;
+
+      const phase = resolvePhase(weekIndex, totalWeeks, fastStart);
+      const isDeload = isDeloadWeek(weekIndex, totalWeeks);
+      const weeklyKm = volume.weeklyKm[weekIndex] ?? 0;
+      const longKm = volume.longKm[weekIndex] ?? 0;
+      const layout = this.calibrationWeekLayout(plan);
+      const qualityCount = layout.filter(
+        (entry) => entry.role === 'quality1' || entry.role === 'quality2',
+      ).length;
+      const selected = this.fitWorkoutsToHistory(
+        selectWeekWorkouts({
+          level: profile.level,
+          phase,
+          phaseWeekIndex: phaseIndexes[weekIndex]?.[phase] ?? 0,
+          globalWeekIndex: weekIndex,
+          raceKm,
+          hasSecondaryDay: qualityCount >= 2,
+          deload: isDeload,
+          preferences,
+        }),
+        pacesAfter,
+        pattern,
+        profile.level,
+        phase,
+        isDeload,
+      );
+      const workouts = this.calibrationWorkouts(
+        plan,
+        selected,
+        pacesAfter,
+        pattern,
+        profile.level,
+        phase,
+        isDeload,
+      );
+      const generated = this.buildWeekSessions({
+        goal,
+        phase,
+        isDeload,
+        weeklyKm,
+        longKm,
+        layout,
+        workouts,
+        paces: pacesAfter,
+        pattern,
+        maxHeartRate: profile.maxHeartRate ?? profile.predictedMaxHeartRate,
+        weekStart: planStart,
+        weekIndex,
+        guardReferenceKm: resolvedReferenceKm,
+        ageMaxLongRunKm,
+        ageMaxWeeklyKm,
+      });
+      const adjusted = applyCalibrationAgePolicy(generated, {
+        guardReferenceKm: resolvedReferenceKm,
+        ageMaxLongRunKm,
+        ageMaxWeeklyKm,
+      });
+      const byDay = new Map(adjusted.map((session) => [session.day, session]));
+
+      for (const target of targetSessions) {
+        const gen = byDay.get(target.day);
+        if (!gen || gen.type !== target.type || !target.id) continue;
+        proposed.set(target.id, {
+          day: target.day,
+          type: target.type,
+          plannedDistance: gen.plannedDistance,
+          plannedPace: gen.plannedPace,
+          notes: gen.notes ?? null,
+        });
+      }
+    }
+
+    return buildPlanCalibrationContent({
+      weekOneStart: week1.weekStart,
+      now,
+      pacesBefore,
+      pacesAfter,
+      plans: plans.map((plan) => ({
+        weekStart: plan.weekStart,
+        frozenAt: calibrationPlanFrozenAt(plan),
+        sessions: plan.sessions ?? [],
+      })),
+      proposed,
+    });
+  }
+
+  private calibrationWeekLayout(plan: TrainingPlan): WeekLayout[] {
+    const sessions = [...(plan.sessions ?? [])].sort(
+      (a, b) => (a.dayOrder ?? 0) - (b.dayOrder ?? 0),
+    );
+    let qualityIndex = 0;
+
+    return sessions.map((session) => {
+      let role: SessionRole = 'easy';
+      if (session.type === 'rest') role = 'rest';
+      else if (session.type === 'long_run') role = 'long';
+      else if (session.type === 'recovery') role = 'recovery';
+      else if (session.type === 'easy') role = 'easy';
+      else if (session.type === 'race') role = 'rest';
+      else if (
+        CALIBRATION_QUALITY_TYPES.includes(session.type) ||
+        session.type === 'benchmark'
+      ) {
+        role = qualityIndex === 0 ? 'quality1' : 'quality2';
+        qualityIndex += 1;
+      }
+      return { day: session.day, role };
+    });
+  }
+
+  private calibrationWorkouts(
+    plan: TrainingPlan,
+    selected: { primary: QualityWorkout; secondary?: QualityWorkout },
+    paces: PaceSet,
+    pattern: TrainingPattern | undefined,
+    level: AthleteLevel,
+    phase: PlanPhase,
+    isDeload: boolean,
+  ): { primary: QualityWorkout; secondary?: QualityWorkout } {
+    const existingQuality = [...(plan.sessions ?? [])]
+      .filter((session) => CALIBRATION_QUALITY_TYPES.includes(session.type))
+      .sort((a, b) => (a.dayOrder ?? 0) - (b.dayOrder ?? 0));
+
+    const candidateFor = (
+      type: string,
+      preferred?: QualityWorkout,
+    ): QualityWorkout => {
+      if (preferred && preferred.type === type) return preferred;
+      const pools = [
+        ...phaseWorkoutPool(level, phase),
+        ...workoutsOfType(type as 'interval' | 'tempo' | 'fartlek'),
+      ];
+      const found = pools.find((workout) => workout.type === type);
+      if (found) return found;
+      return (
+        preferred ??
+        phaseWorkoutPool(level, phase)[0] ??
+        workoutsOfType('interval')[0]
+      );
+    };
+
+    let primary = selected.primary;
+    let secondary = selected.secondary;
+    if (existingQuality[0]) {
+      primary = candidateFor(existingQuality[0].type, selected.primary);
+    }
+    if (existingQuality[1]) {
+      secondary = candidateFor(
+        existingQuality[1].type,
+        selected.secondary ?? primary,
+      );
+    }
+
+    return this.fitWorkoutsToHistory(
+      { primary, secondary },
+      paces,
+      pattern,
+      level,
+      phase,
+      isDeload,
+    );
+  }
+
+  private deriveCalibrationPacesBefore(
+    plans: TrainingPlan[],
+    afterPaces: PaceSet,
+    goal: Goal,
+  ): PlanCalibrationPaces {
+    const sessions = plans.flatMap((plan) => plan.sessions ?? []);
+    const median = (values: number[]): number | undefined => {
+      const valid = values.filter(
+        (value) => Number.isFinite(value) && value > 0,
+      );
+      if (valid.length === 0) return undefined;
+      const sorted = [...valid].sort((a, b) => a - b);
+      const middle = Math.floor(sorted.length / 2);
+      const value =
+        sorted.length % 2 === 0
+          ? (sorted[middle - 1] + sorted[middle]) / 2
+          : sorted[middle];
+      return Math.round(value);
+    };
+    const collect = (types: string[]) =>
+      sessions
+        .filter(
+          (session) =>
+            types.includes(session.type) &&
+            (session.plannedPace ?? 0) > 0 &&
+            session.type !== 'rest',
+        )
+        .map((session) => Math.round(session.plannedPace ?? 0));
+
+    const easy = median(collect(['easy', 'long_run'])) ?? afterPaces.easy;
+    const recovery = median(collect(['recovery'])) ?? afterPaces.recovery;
+    const threshold =
+      median(collect(['tempo', 'fartlek'])) ?? afterPaces.threshold;
+    const interval =
+      median(collect(['interval', 'benchmark'])) ?? afterPaces.interval;
+    const racePace =
+      median(collect(['race'])) ??
+      (goal.targetTime && goal.targetTime > 0 && goal.targetDistance > 0
+        ? Math.round(goal.targetTime / (goal.targetDistance / 1000))
+        : afterPaces.goal);
+    const rep =
+      afterPaces.interval > 0
+        ? Math.round(interval * (afterPaces.rep / afterPaces.interval))
+        : afterPaces.rep;
+
+    return {
+      easy,
+      recovery,
+      threshold,
+      interval,
+      rep,
+      goal: racePace,
+    };
+  }
+
+  private validateCalibrationDecision(
+    decision: unknown,
+    reason: unknown,
+  ): { reason: string | null } {
+    if (decision !== 'rejected') {
+      throw new BadRequestException({
+        code: 'INVALID_CALIBRATION_DECISION',
+        message: 'Escolha uma decisão válida para a Calibração do plano.',
+      });
+    }
+
+    let normalized: string | null = null;
+    if (reason !== undefined) {
+      if (typeof reason !== 'string') {
+        throw new BadRequestException({
+          code: 'INVALID_CALIBRATION_DECISION',
+          message:
+            'O motivo da recusa deve ser um texto de até 500 caracteres.',
+        });
+      }
+      const trimmed = reason.trim();
+      if (trimmed.length > 500) {
+        throw new BadRequestException({
+          code: 'INVALID_CALIBRATION_DECISION',
+          message: 'O motivo da recusa deve ter até 500 caracteres.',
+        });
+      }
+      normalized = trimmed.length > 0 ? trimmed : null;
+    }
+
+    return { reason: normalized };
+  }
+
+  private async tryAcquireCalibrationLock(planId: string): Promise<boolean> {
+    try {
+      return await this.redis.setNx(
+        `${PLAN_CALIBRATION_LOCK_PREFIX}${planId}`,
+        String(Date.now()),
+        PLAN_CALIBRATION_LOCK_TTL_SECONDS,
+      );
+    } catch {
+      return true;
+    }
+  }
+
+  private async releaseCalibrationLock(planId: string): Promise<void> {
+    try {
+      await this.redis.del(`${PLAN_CALIBRATION_LOCK_PREFIX}${planId}`);
+    } catch {
+      // Redis fora é tolerado; o TTL de 60 s libera a trava sozinho.
+    }
+  }
+}
+
+function calibrationPlanFrozenAt(plan: TrainingPlan): Date | string | null {
+  return (
+    (plan as TrainingPlan & { frozenAt?: Date | string | null }).frozenAt ??
+    null
+  );
+}
+
+function isCalibrationUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+    value,
+  );
 }

@@ -390,12 +390,21 @@ export class ActivityMatcherService {
       goal.benchmarkRetryAt = null;
       await this.goalRepository.save(goal);
 
-      if (session.notes?.includes(BENCHMARK_RETRY_NOTE)) {
-        session.notes = session.notes
+      const benchmarkSessions = await this.sessionRepository.find({
+        where: { planId: session.planId, type: 'benchmark' },
+      });
+      const sessionsById = new Map<string, TrainingSession>();
+      sessionsById.set(session.id, session);
+      for (const item of benchmarkSessions ?? []) {
+        sessionsById.set(item.id, item);
+      }
+      for (const item of sessionsById.values()) {
+        if (!item.notes?.includes(BENCHMARK_RETRY_NOTE)) continue;
+        item.notes = item.notes
           .replace(BENCHMARK_RETRY_NOTE, '')
           .replace(/\s+/g, ' ')
           .trim();
-        await this.sessionRepository.save(session);
+        await this.sessionRepository.save(item);
       }
       return;
     }
