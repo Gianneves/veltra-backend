@@ -5183,6 +5183,68 @@ describe('TrainingPlansService — Calibração do plano (F07-T05)', () => {
     expect(JSON.stringify(concurrent.plans)).toBe(concurrentSnapshot);
     expect(concurrent.rows[0].status).toBe('partial');
 
+    const vanishedSessionRow = calibrationRow(
+      '01900000-0000-7000-8000-000000000093',
+      'plan-cal-week1',
+      {
+        content: {
+          summary: 'proposta antiga',
+          changes: {
+            paces: { before: PACES, after: PACES },
+            weeks: [
+              {
+                weekStart: WEEK2_DATE.toISOString(),
+                plannedKmBefore: 30,
+                plannedKmAfter: 31,
+                longRunKmBefore: 8,
+                longRunKmAfter: 8,
+                sessions: [
+                  {
+                    sessionId: 'sessao-que-sumiu',
+                    day: 'Seg',
+                    type: 'easy',
+                    before: {
+                      type: 'easy',
+                      day: 'Seg',
+                      plannedDistance: 4000,
+                      plannedPace: 420,
+                      notes: 'antiga',
+                    },
+                    after: {
+                      type: 'easy',
+                      day: 'Seg',
+                      plannedDistance: 5000,
+                      plannedPace: 410,
+                      notes: 'nova',
+                    },
+                    changes: { plannedDistance: 5000 },
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+    );
+    const vanished = calibrationHarness({
+      calibrations: [vanishedSessionRow],
+    });
+    const vanishedSnapshot = JSON.stringify(vanished.plans);
+    const vanishedErr = await catchError(() =>
+      vanished.service.decideCalibration(
+        'user-1',
+        vanishedSessionRow.id,
+        'applied',
+        undefined,
+        NOW_OPEN,
+      ),
+    );
+    expect(vanishedErr.getResponse()).toMatchObject({
+      code: 'CALIBRATION_NOT_APPLICABLE',
+    });
+    expect(JSON.stringify(vanished.plans)).toBe(vanishedSnapshot);
+    expect(vanished.rows[0].status).toBe('partial');
+
     const noTargetsSessions = defaultWeek2Sessions().map((session) => ({
       ...session,
       completed: session.type !== 'rest',

@@ -2370,26 +2370,24 @@ export class TrainingPlansService {
       where: { userId, goalId: goal.id },
       order: { weekStart: 'ASC' },
     });
-    const ordered = listed
-      .filter((plan) => planBelongsToActiveGoal(plan, goal))
-      .sort(
-        (a, b) =>
-          parseCalibrationLocalDate(a.weekStart).getTime() -
-          parseCalibrationLocalDate(b.weekStart).getTime(),
-      );
+    const ordered = orderedActiveGoalPlans(listed, goal);
     if (ordered.length === 0) throw this.calibrationNotApplicable();
     if (ordered[0].id !== locked.planId) {
       throw this.calibrationNotApplicable();
     }
 
-    const plans: TrainingPlan[] = [];
+    const lockedPlans: TrainingPlan[] = [];
     for (const listedPlan of ordered) {
       const plan = await planRepository.findOne({
         where: { id: listedPlan.id, userId },
         lock: { mode: 'pessimistic_write' },
       });
       if (!plan) throw this.calibrationNotApplicable();
-      plans.push(plan);
+      lockedPlans.push(plan);
+    }
+    const plans = orderedActiveGoalPlans(lockedPlans, goal);
+    if (plans.length !== ordered.length || plans[0]?.id !== locked.planId) {
+      throw this.calibrationNotApplicable();
     }
 
     for (const plan of plans) {
@@ -2403,6 +2401,24 @@ export class TrainingPlansService {
     const week1 = plans[0];
     if (!week1 || !this.hasCalibrationTargetSession(plans, week1, now)) {
       throw this.calibrationNotApplicable();
+    }
+
+    // Sessões/planos alvo que sumiram ou mudaram de dono desde a proposta
+    // tornam a Calibração inaplicável; mudanças de conteúdo são recalculadas
+    // no estado atual logo abaixo.
+    for (const week of locked.content.changes?.weeks ?? []) {
+      const plan = plans.find(
+        (item) =>
+          formatLocalCalibrationDate(item.weekStart) ===
+          formatLocalCalibrationDate(week.weekStart),
+      );
+      if (!plan) throw this.calibrationNotApplicable();
+      const sessionIds = new Set(
+        (plan.sessions ?? []).map((session) => session.id),
+      );
+      if (week.sessions.some((session) => !sessionIds.has(session.sessionId))) {
+        throw this.calibrationNotApplicable();
+      }
     }
 
     const draft = await this.prepareCalibrationDraft(
@@ -2427,14 +2443,17 @@ export class TrainingPlansService {
       changedSessions: TrainingSession[];
     }> = [];
 
-    for (const weekDiff of content.changes.weeks) {
-      const plan = plans.find(
-        (item) =>
-          formatLocalCalibrationDate(item.weekStart) ===
-          formatLocalCalibrationDate(weekDiff.weekStart),
+    for (const plan of plans) {
+      const hasTargetSessions = (plan.sessions ?? []).some((session) =>
+        isCalibrationTargetSession(plan, session, week1.weekStart, now),
       );
-      if (!plan) throw this.calibrationNotApplicable();
+      if (!hasTargetSessions) continue;
 
+      const weekDiff = content.changes.weeks.find(
+        (week) =>
+          formatLocalCalibrationDate(week.weekStart) ===
+          formatLocalCalibrationDate(plan.weekStart),
+      );
       const application = applyCalibrationDiffToPlan(
         {
           weekStart: plan.weekStart,
@@ -2450,15 +2469,16 @@ export class TrainingPlansService {
         this.assertDistanceForAge(changed, false, age);
       }
       this.assertWeekAgeLimits(application.sessions, age);
-      touched.push({
-        plan,
-        finalSessions: application.sessions,
-        changedSessions: application.changedSessions,
-      });
+      if (application.changedSessions.length > 0) {
+        touched.push({
+          plan,
+          finalSessions: application.sessions,
+          changedSessions: application.changedSessions,
+        });
+      }
     }
 
     for (const item of touched) {
-      if (item.changedSessions.length === 0) continue;
       await sessionRepository.save(item.changedSessions);
       await this.savePlannedWeeklyKm(manager, item.plan, item.finalSessions);
     }
@@ -2482,13 +2502,7 @@ export class TrainingPlansService {
       relations: ['sessions'],
       order: { weekStart: 'ASC' },
     });
-    const plans = found
-      .filter((plan) => planBelongsToActiveGoal(plan, goal))
-      .sort(
-        (a, b) =>
-          parseCalibrationLocalDate(a.weekStart).getTime() -
-          parseCalibrationLocalDate(b.weekStart).getTime(),
-      );
+    const plans = orderedActiveGoalPlans(found, goal);
 
     return { goal, plans, week1: plans[0] ?? null };
   }
@@ -3122,6 +3136,19 @@ export class TrainingPlansService {
       // Redis fora é tolerado; o TTL de 60 s libera a trava sozinho.
     }
   }
+}
+
+function orderedActiveGoalPlans(
+  plans: TrainingPlan[],
+  goal: Goal,
+): TrainingPlan[] {
+  return plans
+    .filter((plan) => planBelongsToActiveGoal(plan, goal))
+    .sort(
+      (a, b) =>
+        parseCalibrationLocalDate(a.weekStart).getTime() -
+        parseCalibrationLocalDate(b.weekStart).getTime(),
+    );
 }
 
 function calibrationPlanFrozenAt(plan: TrainingPlan): Date | string | null {

@@ -358,8 +358,7 @@ export function applyCalibrationDiffToPlan<T extends CalibrationSessionLike>(
   sessions: T[],
   weekDiff: PlanCalibrationWeekDiff | null | undefined,
 ): CalibrationPlanApplication<T> {
-  const copies = sessions.map((session) => ({ ...session }));
-  const finalSessions = copies;
+  const finalSessions = sessions.map((session) => ({ ...session }));
   const diffs = weekDiff?.sessions ?? [];
   if (!weekDiff || plan?.frozenAt) {
     return {
@@ -370,7 +369,7 @@ export function applyCalibrationDiffToPlan<T extends CalibrationSessionLike>(
     };
   }
 
-  const byId = new Map(copies.map((session) => [session.id, session]));
+  const byId = new Map(finalSessions.map((session) => [session.id, session]));
   const changedSessions: T[] = [];
   const missingSessionIds: string[] = [];
 
