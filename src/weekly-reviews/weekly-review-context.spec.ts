@@ -1,4 +1,5 @@
 import type { Activity } from 'src/activities/entities/activity.entity';
+import { buildRecentActivitySummary } from 'src/activities/recent-activity-summary';
 import type { BestEffort, Trophy } from 'src/achievements/achievement-rules';
 import type { Goal } from 'src/goals/entities/goal.entity';
 import type { AthleteProfile } from 'src/training-plans/athlete-profile.service';
@@ -206,6 +207,36 @@ describe('weekly-review-context', () => {
     expect(result.extraActivities).toBe(1);
     expect(result.noRuns).toBe(false);
     expect(result.noRunSessions).toBe(false);
+  });
+
+  it('conta a Sessão de benchmark como qualidade nas métricas', () => {
+    const sessions = [
+      session({
+        id: 'benchmark',
+        type: 'benchmark',
+        plannedDistance: 6500,
+        plannedPace: 340,
+        completed: true,
+        activityId: 'activity-bench',
+        actualDistance: 6600,
+        actualPace: 345,
+      }),
+      session({
+        id: 'easy',
+        plannedDistance: 5000,
+        plannedPace: 380,
+      }),
+    ];
+    const activities = [activity({ id: 'activity-bench', distance: 6600 })];
+
+    const result = metrics(sessions, activities);
+
+    expect(result.quality).toEqual({
+      planned: 1,
+      completed: 1,
+      missed: 0,
+      swapped: 0,
+    });
   });
 
   it('separa atividades extras e ignora descanso', () => {
@@ -483,6 +514,87 @@ describe('weekly-review-context', () => {
         ],
       }),
     ).not.toBe(baseHash);
+  });
+
+  it('inclui o resumo rico no contexto e no hash do Balanço', () => {
+    const recentActivitySummary = buildRecentActivitySummary({
+      activities: [activity()],
+      profile,
+      now: AFTER_WEEK,
+    });
+
+    const context = JSON.parse(
+      buildWeeklyReviewContext({
+        weekStart: WEEK_START,
+        weekEnd: WEEK_END,
+        now: AFTER_WEEK,
+        plan,
+        sessions: [],
+        activities: [],
+        metrics: metrics([], []),
+        profile,
+        achievements: [],
+        recentActivitySummary,
+      }),
+    ) as { resumoRicoDeCorridasRecentes: unknown };
+
+    expect(context.resumoRicoDeCorridasRecentes).toEqual(recentActivitySummary);
+
+    const base = {
+      weekStart: WEEK_START,
+      weekEnd: WEEK_END,
+      plan,
+      sessions: [],
+      activities: [],
+      goal,
+      profile,
+      achievements: [],
+    };
+    const withSummary = buildWeeklyReviewInputHash({
+      ...base,
+      recentActivitySummary,
+    });
+    expect(withSummary).not.toBe(
+      buildWeeklyReviewInputHash({
+        ...base,
+        recentActivitySummary: null,
+      }),
+    );
+  });
+
+  it('muda o hash do Balanço quando o resumo rico muda', () => {
+    const base = {
+      weekStart: WEEK_START,
+      weekEnd: WEEK_END,
+      plan,
+      sessions: [],
+      activities: [],
+      goal,
+      profile,
+      achievements: [],
+    };
+    const first = buildRecentActivitySummary({
+      activities: [activity()],
+      profile,
+      now: AFTER_WEEK,
+    });
+    const second = buildRecentActivitySummary({
+      activities: [activity({ name: 'Corrida alterada', suffer_score: 120 })],
+      profile,
+      now: AFTER_WEEK,
+    });
+
+    expect(
+      buildWeeklyReviewInputHash({
+        ...base,
+        recentActivitySummary: first,
+      }),
+    ).not.toBe(
+      buildWeeklyReviewInputHash({
+        ...base,
+        recentActivitySummary: second,
+      }),
+    );
   });
 
   it('numera só as sessões futuras das três semanas seguintes, com descanso para ativação e treino para desativação', () => {

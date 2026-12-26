@@ -1,6 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { Activity } from 'src/activities/entities/activity.entity';
+import { buildRecentActivitySummary } from 'src/activities/recent-activity-summary';
 import { AchievementsService } from 'src/achievements/achievements.service';
 import { AiService } from 'src/ai/ai.service';
 import { ProposalValidationService } from 'src/coach/proposal-validation.service';
@@ -12,6 +13,7 @@ import { TrainingPlan } from 'src/training-plans/entities/training-plan.entity';
 import { TrainingSession } from 'src/training-plans/entities/training-session.entity';
 import { WeeklyReview } from './entities/weekly-review.entity';
 import { WeeklyReviewsService } from './weekly-reviews.service';
+import { buildWeeklyReviewInputHash } from './weekly-review-context';
 
 const NOW = new Date(2026, 11, 2, 12, 0, 0); // quarta-feira, 02/12/2026
 const WEEK_START = new Date(2026, 10, 30); // segunda-feira, 30/11/2026
@@ -19,6 +21,7 @@ const WEEK_START_ISO = WEEK_START.toISOString();
 const PREV_WEEK_START = new Date(2026, 10, 23); // segunda-feira, 23/11/2026
 const PREV_WEEK_START_ISO = PREV_WEEK_START.toISOString();
 const NEXT_WEEK_START_ISO = new Date(2026, 11, 7).toISOString();
+const WEEK_END = new Date(2026, 11, 7); // segunda-feira seguinte, 07/12/2026
 const AFTER_WEEK = new Date(2026, 11, 8, 9, 0, 0); // terça seguinte, 08/12/2026
 const REVIEW_ID = '0190a000-0000-7000-8000-000000000001';
 
@@ -600,6 +603,93 @@ describe('WeeklyReviewsService', () => {
     expect(second.review?.id).toBe(third.review?.id);
     expect(second.review?.lateActivities).toBeNull();
     expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(1);
+  });
+
+  it('passa o resumo rico montado ao contexto e ao hash', async () => {
+    await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    await flush();
+
+    const [contextArg] = aiService.generateWeeklyReview.mock.calls[0] as [
+      string,
+    ];
+    const context = JSON.parse(contextArg) as {
+      resumoRicoDeCorridasRecentes: {
+        corridas: Array<{ nome: string }>;
+        melhoresTemposRecentes: unknown[];
+      };
+    };
+    expect(context.resumoRicoDeCorridasRecentes.corridas[0].nome).toBe(
+      'Longão',
+    );
+    expect(
+      Array.isArray(
+        context.resumoRicoDeCorridasRecentes.melhoresTemposRecentes,
+      ),
+    ).toBe(true);
+
+    const summary = buildRecentActivitySummary({
+      activities: [activity],
+      profile: profile as never,
+      now: NOW,
+    });
+    expect(storedReview?.inputHash).toBe(
+      buildWeeklyReviewInputHash({
+        weekStart: WEEK_START,
+        weekEnd: WEEK_END,
+        plan,
+        sessions: plan.sessions ?? [],
+        activities: [activity],
+        goal: activeGoal,
+        profile: profile as never,
+        achievements: [],
+        recentActivitySummary: summary,
+        nextWeeks: [],
+      }),
+    );
+  });
+
+  it('atualiza o Balanço partial quando o resumo rico muda e preserva o final', async () => {
+    await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    await flush();
+
+    expect(storedReview?.status).toBe('partial');
+    const firstHash = storedReview?.inputHash;
+
+    activityRepository.find.mockResolvedValue([
+      { ...activity, suffer_score: 150 },
+    ]);
+
+    const regenerating = await service.getForWeek(
+      'user-1',
+      WEEK_START_ISO,
+      NOW,
+    );
+    expect(regenerating.state).toBe('pending');
+    expect(storedReview?.inputHash).toBe(firstHash);
+    await flush();
+
+    const updated = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    expect(updated.state).toBe('partial');
+    expect(storedReview?.inputHash).not.toBe(firstHash);
+    expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(2);
+
+    storedReview = {
+      ...storedReview!,
+      status: 'final',
+      finalizedAt: NOW,
+      inputHash: 'hash-final',
+    };
+    activityRepository.find.mockResolvedValue([
+      { ...activity, suffer_score: 210 },
+    ]);
+
+    const final = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    await flush();
+
+    expect(final.state).toBe('final');
+    expect(storedReview?.status).toBe('final');
+    expect(storedReview?.inputHash).toBe('hash-final');
+    expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(2);
   });
 
   it('regera a mesma revisão quando uma atividade nova muda o hash', async () => {

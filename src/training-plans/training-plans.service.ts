@@ -15,6 +15,11 @@ import {
 import { TrainingPlan } from './entities/training-plan.entity';
 import { TrainingSession } from './entities/training-session.entity';
 import { Activity } from 'src/activities/entities/activity.entity';
+import {
+  RECENT_ACTIVITY_LIMIT,
+  RECENT_ACTIVITY_WINDOW_DAYS,
+  buildRecentActivitySummary,
+} from 'src/activities/recent-activity-summary';
 import { RUN_SPORTS } from 'src/activities/run-sports';
 import { Goal } from 'src/goals/entities/goal.entity';
 import { AiService } from 'src/ai/ai.service';
@@ -728,6 +733,24 @@ export class TrainingPlansService {
     this.backfillRecentActivities(goal.userId, startWeek);
 
     return { plans };
+  }
+
+  private recentActivitiesFor(
+    userId: string,
+    now: Date = new Date(),
+  ): Promise<Activity[]> {
+    const since = new Date(now.getTime());
+    since.setDate(since.getDate() - RECENT_ACTIVITY_WINDOW_DAYS);
+
+    return this.activityRepository.find({
+      where: {
+        user: { id: userId },
+        sport_type: In(RUN_SPORTS),
+        start_date: MoreThanOrEqual(since),
+      },
+      order: { start_date: 'DESC' },
+      take: RECENT_ACTIVITY_LIMIT,
+    });
   }
 
   private backfillRecentActivities(userId: string, startWeek: Date): void {
@@ -1875,12 +1898,19 @@ export class TrainingPlansService {
     });
     if (!goal) return;
 
+    const now = new Date();
     const profile = await this.athleteProfileService.build(
       plan.userId,
       goal,
-      new Date(),
+      now,
       { recentOnly: true },
     );
+    const recentActivities = await this.recentActivitiesFor(plan.userId, now);
+    const recentActivitySummary = buildRecentActivitySummary({
+      activities: recentActivities,
+      profile,
+      now,
+    });
 
     const remainingWeeks = Math.max(
       Math.ceil(
@@ -1924,6 +1954,7 @@ export class TrainingPlansService {
       assessment,
       undefined,
       [week],
+      recentActivitySummary,
     );
 
     const review = await this.aiService.generatePlanReview(context);
@@ -1965,6 +1996,13 @@ export class TrainingPlansService {
   ) {
     if (!this.aiService.isConfigured() || plans.length === 0) return;
 
+    const now = new Date();
+    const recentActivities = await this.recentActivitiesFor(goal.userId, now);
+    const recentActivitySummary = buildRecentActivitySummary({
+      activities: recentActivities,
+      profile,
+      now,
+    });
     const context = buildPlanReviewContext(
       goal,
       profile,
@@ -1972,6 +2010,7 @@ export class TrainingPlansService {
       assessment,
       patternNote,
       summaries,
+      recentActivitySummary,
     );
 
     const review = await this.aiService.generatePlanReview(context);
