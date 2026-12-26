@@ -129,7 +129,7 @@ export interface CalibrationPlansInput {
   sessions?: CalibrationSessionLike[];
 }
 
-function parseLocalDate(value: string | Date): Date {
+export function parseCalibrationLocalDate(value: string | Date): Date {
   let date: Date;
   if (value instanceof Date) {
     date = new Date(value.getTime());
@@ -147,7 +147,7 @@ function parseLocalDate(value: string | Date): Date {
 }
 
 export function formatLocalCalibrationDate(value: string | Date): string {
-  const date = parseLocalDate(value);
+  const date = parseCalibrationLocalDate(value);
   if (Number.isNaN(date.getTime())) return '';
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, '0');
@@ -164,8 +164,8 @@ export function isCalibrationTargetSession(
   if (plan.frozenAt) return false;
   if (!session || session.type === 'rest' || session.completed) return false;
 
-  const planStart = parseLocalDate(plan.weekStart);
-  const weekOne = parseLocalDate(weekOneStart);
+  const planStart = parseCalibrationLocalDate(plan.weekStart);
+  const weekOne = parseCalibrationLocalDate(weekOneStart);
   if (
     Number.isNaN(planStart.getTime()) ||
     Number.isNaN(weekOne.getTime()) ||
@@ -176,7 +176,7 @@ export function isCalibrationTargetSession(
 
   const sessionDate = new Date(planStart.getTime());
   sessionDate.setDate(sessionDate.getDate() + (session.dayOrder ?? 0));
-  const today = parseLocalDate(now);
+  const today = parseCalibrationLocalDate(now);
   if (Number.isNaN(sessionDate.getTime()) || Number.isNaN(today.getTime())) {
     return false;
   }
@@ -278,13 +278,13 @@ function normalizedHashActivities(
  * política de idade. Sessões que deixam de ser alvo mudam o conjunto e o hash.
  */
 export function buildCalibrationInputHash(input: CalibrationHashInput): string {
-  const weekOneStart = parseLocalDate(input.weekOne.weekStart);
+  const weekOneStart = parseCalibrationLocalDate(input.weekOne.weekStart);
   const now = input.now ?? new Date();
   const futurePlans = [...(input.futurePlans ?? [])]
     .sort(
       (a, b) =>
-        parseLocalDate(a.weekStart).getTime() -
-        parseLocalDate(b.weekStart).getTime(),
+        parseCalibrationLocalDate(a.weekStart).getTime() -
+        parseCalibrationLocalDate(b.weekStart).getTime(),
     )
     .map((plan) => {
       const frozenAt = plan.frozenAt
@@ -459,16 +459,16 @@ function paceSnapshot(paces: PlanCalibrationPaces): PlanCalibrationPaces {
 export function buildPlanCalibrationContent(
   input: PlanCalibrationContentInput,
 ): PlanCalibrationContent {
-  const weekOne = parseLocalDate(input.weekOneStart);
+  const weekOne = parseCalibrationLocalDate(input.weekOneStart);
   const weeks: PlanCalibrationWeekDiff[] = [];
   const sortedPlans = [...input.plans].sort(
     (a, b) =>
-      parseLocalDate(a.weekStart).getTime() -
-      parseLocalDate(b.weekStart).getTime(),
+      parseCalibrationLocalDate(a.weekStart).getTime() -
+      parseCalibrationLocalDate(b.weekStart).getTime(),
   );
 
   for (const plan of sortedPlans) {
-    const planStart = parseLocalDate(plan.weekStart);
+    const planStart = parseCalibrationLocalDate(plan.weekStart);
     if (
       Number.isNaN(planStart.getTime()) ||
       planStart.getTime() <= weekOne.getTime() ||

@@ -22,6 +22,7 @@ import {
   buildCalibrationMissingEvidence,
   buildPlanCalibrationContent,
   formatLocalCalibrationDate,
+  parseCalibrationLocalDate,
   hasCalibrationEvidence,
   isCalibrationTargetSession,
   type PlanCalibrationContent,
@@ -2068,7 +2069,7 @@ export class TrainingPlansService {
     }
 
     const weekStart = formatLocalCalibrationDate(week1.weekStart);
-    const weekOneStart = this.parseCalibrationLocalDate(week1.weekStart);
+    const weekOneStart = parseCalibrationLocalDate(week1.weekStart);
     if (now.getTime() < weekOneStart.getTime()) {
       return {
         state: 'not_started',
@@ -2135,9 +2136,9 @@ export class TrainingPlansService {
         );
       }
       return {
-        state: 'not_enough_evidence',
+        state: 'failed',
         weekStart,
-        missingEvidence,
+        missingEvidence: null,
         applicable: false,
         calibration: null,
       };
@@ -2182,7 +2183,7 @@ export class TrainingPlansService {
     }
 
     const weekStart = formatLocalCalibrationDate(week1.weekStart);
-    const weekOneStart = this.parseCalibrationLocalDate(week1.weekStart);
+    const weekOneStart = parseCalibrationLocalDate(week1.weekStart);
     if (now.getTime() < weekOneStart.getTime()) {
       return {
         state: 'not_started',
@@ -2228,9 +2229,9 @@ export class TrainingPlansService {
         );
       }
       return {
-        state: 'not_enough_evidence',
+        state: 'failed',
         weekStart,
-        missingEvidence,
+        missingEvidence: null,
         applicable: false,
         calibration: null,
       };
@@ -2273,8 +2274,6 @@ export class TrainingPlansService {
       });
     }
 
-    const validated = this.validateCalibrationDecision(decision, reason);
-
     const saved = await this.planCalibrationRepository.manager.transaction(
       async (manager) => {
         const repository = manager.getRepository(PlanCalibration);
@@ -2289,6 +2288,8 @@ export class TrainingPlansService {
             message: 'Calibração do plano não encontrada.',
           });
         }
+
+        const validated = this.validateCalibrationDecision(decision, reason);
 
         if (locked.status === 'applied' || locked.status === 'rejected') {
           throw new BadRequestException({
@@ -2352,34 +2353,13 @@ export class TrainingPlansService {
     });
     const plans = found
       .filter((plan) => planBelongsToActiveGoal(plan, goal))
-      .map((plan) => ({
-        ...plan,
-        sessions: [...(plan.sessions ?? [])].sort(
-          (a, b) => (a.dayOrder ?? 0) - (b.dayOrder ?? 0),
-        ),
-      }))
       .sort(
         (a, b) =>
-          this.parseCalibrationLocalDate(a.weekStart).getTime() -
-          this.parseCalibrationLocalDate(b.weekStart).getTime(),
+          parseCalibrationLocalDate(a.weekStart).getTime() -
+          parseCalibrationLocalDate(b.weekStart).getTime(),
       );
 
     return { goal, plans, week1: plans[0] ?? null };
-  }
-
-  private parseCalibrationLocalDate(value: string | Date): Date {
-    let date: Date;
-    if (value instanceof Date) {
-      date = new Date(value.getTime());
-    } else if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-      const [year, month, day] = value.split('-').map(Number);
-      date = new Date(year, month - 1, day);
-    } else {
-      date = new Date(value);
-    }
-    if (Number.isNaN(date.getTime())) return new Date(Number.NaN);
-    date.setHours(0, 0, 0, 0);
-    return date;
   }
 
   private findCalibrationRow(
@@ -2642,8 +2622,8 @@ export class TrainingPlansService {
 
     const futurePlans = plans.filter(
       (plan) =>
-        this.parseCalibrationLocalDate(plan.weekStart).getTime() >
-        this.parseCalibrationLocalDate(week1.weekStart).getTime(),
+        parseCalibrationLocalDate(plan.weekStart).getTime() >
+        parseCalibrationLocalDate(week1.weekStart).getTime(),
     );
 
     const inputHash = buildCalibrationInputHash({
@@ -2656,7 +2636,7 @@ export class TrainingPlansService {
       },
       futurePlans: futurePlans.map((plan) => ({
         weekStart: plan.weekStart,
-        frozenAt: plan.frozenAt ?? null,
+        frozenAt: calibrationPlanFrozenAt(plan),
         sessions: plan.sessions ?? [],
       })),
       policy: {
@@ -2676,7 +2656,7 @@ export class TrainingPlansService {
     week1: TrainingPlan,
     now: Date,
   ): PlanCalibrationContent {
-    const weekOneStart = this.parseCalibrationLocalDate(week1.weekStart);
+    const weekOneStart = parseCalibrationLocalDate(week1.weekStart);
     const totalWeeks = Math.max(
       Math.ceil(
         (new Date(goal.targetDate).getTime() - weekOneStart.getTime()) /
@@ -2728,11 +2708,11 @@ export class TrainingPlansService {
     const proposed = new Map<string, PlanCalibrationSessionSnapshot>();
 
     for (const plan of plans) {
-      const planStart = this.parseCalibrationLocalDate(plan.weekStart);
+      const planStart = parseCalibrationLocalDate(plan.weekStart);
       const weekIndex = Math.round(
         (planStart.getTime() - weekOneStart.getTime()) / WEEK_MS,
       );
-      if (weekIndex <= 0 || plan.frozenAt) continue;
+      if (weekIndex <= 0 || calibrationPlanFrozenAt(plan)) continue;
       const targetSessions = (plan.sessions ?? []).filter((session) =>
         isCalibrationTargetSession(plan, session, week1.weekStart, now),
       );
@@ -2817,7 +2797,7 @@ export class TrainingPlansService {
       pacesAfter,
       plans: plans.map((plan) => ({
         weekStart: plan.weekStart,
-        frozenAt: plan.frozenAt ?? null,
+        frozenAt: calibrationPlanFrozenAt(plan),
         sessions: plan.sessions ?? [],
       })),
       proposed,
@@ -3008,6 +2988,13 @@ export class TrainingPlansService {
       // Redis fora é tolerado; o TTL de 60 s libera a trava sozinho.
     }
   }
+}
+
+function calibrationPlanFrozenAt(plan: TrainingPlan): Date | string | null {
+  return (
+    (plan as TrainingPlan & { frozenAt?: Date | string | null }).frozenAt ??
+    null
+  );
 }
 
 function isCalibrationUuid(value: string): boolean {

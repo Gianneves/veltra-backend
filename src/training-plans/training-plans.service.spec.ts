@@ -4110,6 +4110,21 @@ describe('TrainingPlansService — Calibração do plano (F07-T05)', () => {
   });
 
   it('retry rejeita trava ocupada, tolera Redis fora e libera a trava ao fim', async () => {
+    const noRowBusy = calibrationHarness();
+    await noRowBusy.redis.setNx(
+      'plan-calibration:attempt:plan-cal-week1',
+      'ocupada',
+      60,
+    );
+    const noRowBusyView = await noRowBusy.service.getCalibration(
+      'user-1',
+      NOW_OPEN,
+    );
+    expect(noRowBusyView.state).toBe('failed');
+    expect(noRowBusyView.missingEvidence).toBeNull();
+    expect(noRowBusyView.calibration).toBeNull();
+    expect(noRowBusy.calibrationRepository.save).not.toHaveBeenCalled();
+
     const failedRow = calibrationRow(
       '01900000-0000-7000-8000-000000000021',
       'plan-cal-week1',
@@ -4285,6 +4300,20 @@ describe('TrainingPlansService — Calibração do plano (F07-T05)', () => {
     }
     expect(harness.rows[0].status).toBe('partial');
     expect(harness.calibrationRepository.save).not.toHaveBeenCalled();
+
+    const invalidOtherUser = await catchError(() =>
+      harness.service.decideCalibration(
+        'user-1',
+        otherUserRow.id,
+        'applied',
+        123,
+        NOW_OPEN,
+      ),
+    );
+    expect(invalidOtherUser.getStatus()).toBe(404);
+    expect(invalidOtherUser.getResponse()).toMatchObject({
+      code: 'CALIBRATION_NOT_FOUND',
+    });
   });
 
   it('recusa decisão repetida com CALIBRATION_DECIDED e estado sem proposta com CALIBRATION_NOT_READY', async () => {
