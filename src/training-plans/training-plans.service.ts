@@ -2406,7 +2406,15 @@ export class TrainingPlansService {
     // Sessões/planos alvo que sumiram ou mudaram de dono desde a proposta
     // tornam a Calibração inaplicável; mudanças de conteúdo são recalculadas
     // no estado atual logo abaixo.
-    for (const week of locked.content.changes?.weeks ?? []) {
+    const proposal = locked.content;
+    if (!proposal) {
+      throw new BadRequestException({
+        code: 'CALIBRATION_NOT_READY',
+        message:
+          'Esta Calibração do plano ainda não tem uma proposta para decidir.',
+      });
+    }
+    for (const week of proposal.changes?.weeks ?? []) {
       const plan = plans.find(
         (item) =>
           formatLocalCalibrationDate(item.weekStart) ===
