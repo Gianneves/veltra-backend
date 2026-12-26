@@ -48,6 +48,9 @@ const PLAN_REVIEW_JSON = JSON.stringify({
 const MATCH_JSON = JSON.stringify({ sessionId: 'session-1', reason: 'ok' });
 
 const HEALTH_RISK_JSON = JSON.stringify({ risk: 'self_care' });
+const GOAL_ASSESSMENT_JSON = JSON.stringify({
+  summary: 'Sua meta está coerente com o histórico.',
+});
 
 const WEEKLY_REVIEW_JSON = JSON.stringify({
   overview: 'Semana bem conduzida.',
@@ -85,6 +88,8 @@ function textForTask(task: AiTask): string {
       return MATCH_JSON;
     case 'health_guidance':
       return HEALTH_RISK_JSON;
+    case 'goal_assessment':
+      return GOAL_ASSESSMENT_JSON;
     case 'coach_reply':
       return 'Resposta do coach';
     default:
@@ -255,6 +260,17 @@ describe('AiService', () => {
       lastContent: 'contexto do relato',
     });
 
+    await service.generateGoalAssessment('contexto da avaliação');
+    expectRequest(lastComplete(), {
+      task: 'goal_assessment',
+      temperature: 0.2,
+      maxTokens: 500,
+      timeoutMs: 20000,
+      systemStartsWith:
+        'Você é o Veltra Coach, treinador de corrida experiente. Redija a Avaliação',
+      lastContent: 'contexto da avaliação',
+    });
+
     const systemPrompt = 'Prompt do coach';
     const history = [
       { role: 'user' as const, content: 'oi' },
@@ -304,6 +320,31 @@ describe('AiService', () => {
     provider.complete.mockResolvedValue(result('não é json'));
 
     await expect(service.generateWeeklyReview('contexto')).resolves.toBeNull();
+  });
+
+  it('lê o resumo da Avaliação e devolve null para saída inválida', async () => {
+    provider.complete.mockResolvedValueOnce(result(GOAL_ASSESSMENT_JSON));
+
+    await expect(service.generateGoalAssessment('contexto')).resolves.toEqual({
+      summary: 'Sua meta está coerente com o histórico.',
+    });
+
+    provider.decide.mockReturnValue({
+      tier: 'premium',
+      model: 'gpt-4o',
+      reason: 'test',
+    });
+    provider.complete.mockResolvedValueOnce(
+      result('```json\n{"summary":"  "}\n```', 'premium'),
+    );
+    await expect(
+      service.generateGoalAssessment('contexto'),
+    ).resolves.toBeNull();
+
+    provider.complete.mockResolvedValueOnce(result('não é json', 'premium'));
+    await expect(
+      service.generateGoalAssessment('contexto'),
+    ).resolves.toBeNull();
   });
 
   it('devolve null quando a classificação não traz um risco conhecido', async () => {
@@ -585,6 +626,9 @@ describe('AiService com failover', () => {
       'session-1',
     );
     await expect(service.assessHealthRisk('relato')).resolves.toBe('self_care');
+    expect((await service.generateGoalAssessment('avaliação'))?.summary).toBe(
+      'Sua meta está coerente com o histórico.',
+    );
     const reply = await service.generateCoachReplyStream(
       'Prompt',
       [],
@@ -594,7 +638,7 @@ describe('AiService com failover', () => {
 
     expect(reply?.text).toBe('Resposta do coach');
     expect(reply?.provider).toBe('deepseek');
-    expect(secondary.complete).toHaveBeenCalledTimes(5);
+    expect(secondary.complete).toHaveBeenCalledTimes(6);
     expect(secondary.stream).toHaveBeenCalledTimes(1);
   });
 
@@ -814,6 +858,9 @@ describe('AiService com failover', () => {
       service.classifyActivityMatch('pareamento'),
     ).resolves.toBeNull();
     await expect(service.assessHealthRisk('relato')).resolves.toBeNull();
+    await expect(
+      service.generateGoalAssessment('avaliação'),
+    ).resolves.toBeNull();
     await expect(
       service.generateCoachReplyStream('Prompt', [], 'oi', () => undefined),
     ).resolves.toBeNull();

@@ -12,6 +12,7 @@ import type { Request } from 'express';
 import { GoalsService } from './goals.service';
 import { CreateGoalDto } from './dto/create-goal.dto';
 import { UpdateGoalDto } from './dto/update-goal.dto';
+import { AssessGoalDto } from './dto/assess-goal.dto';
 import { AuthSessionService } from 'src/auth/auth-session.service';
 
 @Controller('goals')
@@ -31,6 +32,12 @@ export class GoalsController {
   async findOne(@Param('id') id: string, @Req() req: Request) {
     const userId = await this.sessionService.resolveUserId(req);
     return this.goalsService.findOne(id, userId);
+  }
+
+  @Post('assessment')
+  async assess(@Body() assessGoalDto: AssessGoalDto, @Req() req: Request) {
+    const userId = await this.sessionService.resolveUserId(req);
+    return this.goalsService.assess(userId, assessGoalDto);
   }
 
   @Post()
