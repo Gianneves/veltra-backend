@@ -24,7 +24,7 @@ describe('InsightsService', () => {
     create: jest.Mock;
     save: jest.Mock;
   };
-  let activityRepository: { findOne: jest.Mock };
+  let activityRepository: { findOne: jest.Mock; find: jest.Mock };
   let sessionRepository: { findOne: jest.Mock; find: jest.Mock };
   let goalRepository: { findOne: jest.Mock };
   let athleteProfileService: { build: jest.Mock };
@@ -44,7 +44,10 @@ describe('InsightsService', () => {
         }),
       ),
     };
-    activityRepository = { findOne: jest.fn().mockResolvedValue(null) };
+    activityRepository = {
+      findOne: jest.fn().mockResolvedValue(null),
+      find: jest.fn().mockResolvedValue([]),
+    };
     sessionRepository = {
       findOne: jest.fn().mockResolvedValue(null),
       find: jest.fn().mockResolvedValue([]),
@@ -103,6 +106,66 @@ describe('InsightsService', () => {
     expect(insightRepository.save).toHaveBeenCalledTimes(2);
     expect(result?.content?.summary).toBe('Boa corrida.');
     expect(result?.status).toBe('completed');
+  });
+
+  it('busca corridas recentes e passa o resumo rico ao contexto do Insight', async () => {
+    const recentDate = new Date();
+    recentDate.setDate(recentDate.getDate() - 1);
+    activityRepository.find.mockResolvedValue([
+      {
+        id: 'activity-recent',
+        name: 'Corrida recente',
+        type: 'Run',
+        sport_type: 'Run',
+        distance: 10000,
+        moving_time: 3300,
+        suffer_score: 142,
+        start_date_local: recentDate,
+        start_date: recentDate,
+        laps: [],
+      },
+    ]);
+    aiService.generateActivityInsight.mockResolvedValue(content);
+
+    await service.generateForActivity(
+      {
+        id: 'activity-1',
+        name: 'Corrida',
+        type: 'Run',
+        sport_type: 'Run',
+        distance: 10300,
+        moving_time: 3600,
+      } as Activity,
+      'user-1',
+    );
+
+    const [contextArg] = aiService.generateActivityInsight.mock.calls[0] as [
+      string,
+    ];
+    const marker = 'Resumo rico de corridas recentes (JSON):\n';
+    const index = contextArg.indexOf(marker);
+    expect(index).toBeGreaterThanOrEqual(0);
+    const block = JSON.parse(
+      contextArg.slice(index + marker.length).split('\n')[0],
+    ) as {
+      corridas: Array<Record<string, unknown>>;
+      melhoresTemposRecentes: unknown[];
+    };
+    expect(block.corridas[0]).toMatchObject({
+      nome: 'Corrida recente',
+      esforcoRelativo: 142,
+    });
+    expect(Array.isArray(block.melhoresTemposRecentes)).toBe(true);
+    const [query] = activityRepository.find.mock.calls[0] as [
+      {
+        where: { user: { id: string } };
+        order: { start_date: string };
+        take: number;
+      },
+    ];
+    expect(query.where.user).toEqual({ id: 'user-1' });
+    expect(query.order).toEqual({ start_date: 'DESC' });
+    expect(query.take).toBe(10);
   });
 
   it('marks the insight as failed when the AI returns nothing', async () => {

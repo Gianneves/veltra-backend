@@ -1,5 +1,6 @@
 import { createHash } from 'crypto';
 import type { Activity } from 'src/activities/entities/activity.entity';
+import type { RecentActivitySummary } from 'src/activities/recent-activity-summary';
 import { RUN_SPORTS } from 'src/activities/run-sports';
 import type { BestEffort, Trophy } from 'src/achievements/achievement-rules';
 import type { CoachProposal } from 'src/ai/ai.service';
@@ -102,6 +103,7 @@ export interface WeeklyReviewContextInput {
   planAdjustment?: AgePlanAdjustment | null;
   healthAlerts?: HealthAlert[];
   achievements: WeeklyReviewAchievement[];
+  recentActivitySummary?: RecentActivitySummary | null;
   proposalTargets?: WeeklyReviewProposalTargets;
 }
 
@@ -119,6 +121,7 @@ export interface WeeklyReviewHashInput {
   goal?: Goal | null;
   profile: AthleteProfile;
   achievements: WeeklyReviewAchievement[];
+  recentActivitySummary?: RecentActivitySummary | null;
   nextWeeks?: WeeklyReviewHashWeek[];
 }
 
@@ -613,6 +616,10 @@ export function buildWeeklyReviewContext(
       recomendacao: alert.recommendation,
     })),
     conquistas: input.achievements,
+    resumoRicoDeCorridasRecentes: input.recentActivitySummary ?? {
+      corridas: [],
+      melhoresTemposRecentes: [],
+    },
     proximasSemanas: [...proposalWeeks.entries()].map(
       ([weekStart, targets]) => ({
         inicio: dateOnly(weekStart),
@@ -736,6 +743,7 @@ export function buildWeeklyReviewInputHash(
       sessoes: week.sessions.map(hashSession),
     })),
     conquistas: input.achievements,
+    resumoRicoDeCorridasRecentes: input.recentActivitySummary ?? null,
   };
 
   return createHash('sha256')

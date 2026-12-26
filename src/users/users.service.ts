@@ -8,6 +8,7 @@ import { Repository } from 'typeorm';
 import { StravaService } from 'src/strava/strava.service';
 import { ActivitiesService } from 'src/activities/activities.service';
 import { CreateActivityDto } from 'src/activities/dto/create-activity.dto';
+import type { Activity } from 'src/utils/types';
 
 @Injectable()
 export class UsersService {
@@ -51,13 +52,13 @@ export class UsersService {
       user = await this.userRepository.save(user);
     }
 
-    const activities = await this.stravaService.fetchAllActivities(
+    const activities = (await this.stravaService.fetchAllActivities(
       user.accessToken,
-    );
+    )) as Activity[];
 
     for (const act of activities) {
       const createActivityDto: CreateActivityDto = {
-        activityStravaId: act.id,
+        activityStravaId: act.id as number,
         elapsed_time: act.elapsed_time,
         moving_time: act.moving_time,
         name: act.name,
@@ -68,10 +69,11 @@ export class UsersService {
         total_elevation_gain: act.total_elevation_gain ?? undefined,
         average_cadence: act.average_cadence ?? undefined,
         average_speed: act.average_speed ?? undefined,
-        startDate: act.start_date ?? undefined,
+        startDate: act.start_date as unknown as Date | undefined,
         average_heartrate: act.average_heartrate ?? undefined,
         max_heartrate: act.max_heartrate ?? undefined,
         max_watts: act.max_watts ?? undefined,
+        suffer_score: act.suffer_score ?? undefined,
       };
 
       await this.activityService.upsert(createActivityDto, user);
@@ -199,6 +201,7 @@ export class UsersService {
   }
 
   update(id: number, updateUserDto: UpdateUserDto) {
+    void updateUserDto;
     return `This action updates a #${id} user`;
   }
 

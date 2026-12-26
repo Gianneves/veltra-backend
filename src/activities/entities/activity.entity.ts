@@ -87,6 +87,10 @@ export class Activity {
   @Column({ nullable: true })
   max_watts?: number;
 
+  @IsNumber()
+  @Column({ nullable: true })
+  suffer_score?: number;
+
   @Column({ type: 'vector', length: 1563, nullable: true })
   embedding?: string;
 

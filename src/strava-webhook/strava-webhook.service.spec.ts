@@ -12,6 +12,7 @@ const RUN_DETAIL = {
   distance: 8000,
   start_date_local: '2026-09-15T07:00:00.000Z',
   laps: [],
+  suffer_score: 142,
 };
 
 function createService(options?: {
@@ -151,7 +152,11 @@ describe('StravaWebhookService', () => {
 
     expect(stravaService.fetchActivityById).toHaveBeenCalledWith(999, 'token');
     expect(activitiesService.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({ activityStravaId: 999, name: '6x400' }),
+      expect.objectContaining({
+        activityStravaId: 999,
+        name: '6x400',
+        suffer_score: 142,
+      }),
       expect.objectContaining({ id: 'user-1' }),
     );
     expect(matcher.matchActivity).toHaveBeenCalledWith(
@@ -162,6 +167,14 @@ describe('StravaWebhookService', () => {
       expect.objectContaining({ id: 'activity-1' }),
       'user-1',
     );
+  });
+
+  it('mapeia suffer_score do detalhe no toActivityDto', () => {
+    const { service } = createService();
+
+    const dto = service.toActivityDto(RUN_DETAIL as never);
+
+    expect(dto.suffer_score).toBe(142);
   });
 
   it('não vincula novamente quando o vínculo é manual', async () => {

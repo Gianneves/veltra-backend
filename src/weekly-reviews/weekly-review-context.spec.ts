@@ -1,4 +1,5 @@
 import type { Activity } from 'src/activities/entities/activity.entity';
+import { buildRecentActivitySummary } from 'src/activities/recent-activity-summary';
 import type { BestEffort, Trophy } from 'src/achievements/achievement-rules';
 import type { Goal } from 'src/goals/entities/goal.entity';
 import type { AthleteProfile } from 'src/training-plans/athlete-profile.service';
@@ -513,6 +514,87 @@ describe('weekly-review-context', () => {
         ],
       }),
     ).not.toBe(baseHash);
+  });
+
+  it('inclui o resumo rico no contexto e no hash do Balanço', () => {
+    const recentActivitySummary = buildRecentActivitySummary({
+      activities: [activity()],
+      profile,
+      now: AFTER_WEEK,
+    });
+
+    const context = JSON.parse(
+      buildWeeklyReviewContext({
+        weekStart: WEEK_START,
+        weekEnd: WEEK_END,
+        now: AFTER_WEEK,
+        plan,
+        sessions: [],
+        activities: [],
+        metrics: metrics([], []),
+        profile,
+        achievements: [],
+        recentActivitySummary,
+      }),
+    ) as { resumoRicoDeCorridasRecentes: unknown };
+
+    expect(context.resumoRicoDeCorridasRecentes).toEqual(recentActivitySummary);
+
+    const base = {
+      weekStart: WEEK_START,
+      weekEnd: WEEK_END,
+      plan,
+      sessions: [],
+      activities: [],
+      goal,
+      profile,
+      achievements: [],
+    };
+    const withSummary = buildWeeklyReviewInputHash({
+      ...base,
+      recentActivitySummary,
+    });
+    expect(withSummary).not.toBe(
+      buildWeeklyReviewInputHash({
+        ...base,
+        recentActivitySummary: null,
+      }),
+    );
+  });
+
+  it('muda o hash do Balanço quando o resumo rico muda', () => {
+    const base = {
+      weekStart: WEEK_START,
+      weekEnd: WEEK_END,
+      plan,
+      sessions: [],
+      activities: [],
+      goal,
+      profile,
+      achievements: [],
+    };
+    const first = buildRecentActivitySummary({
+      activities: [activity()],
+      profile,
+      now: AFTER_WEEK,
+    });
+    const second = buildRecentActivitySummary({
+      activities: [activity({ name: 'Corrida alterada', suffer_score: 120 })],
+      profile,
+      now: AFTER_WEEK,
+    });
+
+    expect(
+      buildWeeklyReviewInputHash({
+        ...base,
+        recentActivitySummary: first,
+      }),
+    ).not.toBe(
+      buildWeeklyReviewInputHash({
+        ...base,
+        recentActivitySummary: second,
+      }),
+    );
   });
 
   it('numera só as sessões futuras das três semanas seguintes, com descanso para ativação e treino para desativação', () => {

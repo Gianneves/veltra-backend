@@ -222,6 +222,9 @@ Max Watts: ${format(activity.max_watts, ' W')}
       if (createActivityDto.max_watts != null) {
         existing.max_watts = createActivityDto.max_watts;
       }
+      if (createActivityDto.suffer_score != null) {
+        existing.suffer_score = createActivityDto.suffer_score;
+      }
 
       return this.activityRepository.save(existing);
     }

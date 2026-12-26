@@ -314,6 +314,7 @@ function createMocks(profile: AthleteProfile) {
     service,
     planRepository,
     sessionRepository,
+    activityRepository,
     athleteProfileService,
     aiService,
     aiProviderState,
@@ -2733,6 +2734,10 @@ describe('backfill da anotação do plano', () => {
     });
 
   interface PlanReviewContextPayload {
+    resumoRicoDeCorridasRecentes: {
+      corridas: Array<Record<string, unknown>>;
+      melhoresTemposRecentes: unknown[];
+    };
     semanas: Array<{
       semana: string;
       fase: string | null;
@@ -2853,6 +2858,9 @@ describe('backfill da anotação do plano', () => {
     const goalRepository = {
       findOne: jest.fn(() => Promise.resolve(goal)),
     };
+    const activityRepository = {
+      find: jest.fn(() => Promise.resolve([] as Activity[])),
+    };
     const athleteProfileService = {
       build: jest.fn(() => Promise.resolve(makeProfile())),
     };
@@ -2872,7 +2880,7 @@ describe('backfill da anotação do plano', () => {
       planRepository as any,
       sessionRepository as any,
       goalRepository as any,
-      {} as any,
+      activityRepository as any,
       athleteProfileService as any,
       aiService as any,
       new AiProviderStateService(redis as any),
@@ -2886,11 +2894,62 @@ describe('backfill da anotação do plano', () => {
       planRepository,
       sessionRepository,
       goalRepository,
+      activityRepository,
       athleteProfileService,
       aiService,
       redis,
     };
   }
+
+  it('inclui o resumo rico no contexto da revisão na geração e no backfill', async () => {
+    const recentDate = new Date();
+    recentDate.setDate(recentDate.getDate() - 1);
+    const recentRun = {
+      id: 'activity-rich',
+      name: 'Corrida rica',
+      type: 'Run',
+      sport_type: 'Run',
+      distance: 10000,
+      moving_time: 3300,
+      average_heartrate: 150,
+      suffer_score: 120,
+      start_date: recentDate,
+      start_date_local: recentDate,
+      laps: [],
+    } as Activity;
+
+    const generation = createMocks(makeProfile());
+    generation.activityRepository.find.mockImplementation(
+      (query: { take?: number } | undefined) =>
+        Promise.resolve(query?.take === 10 ? [recentRun] : []),
+    );
+    await generation.service.regenerateFromGoal(makeGoal(), {
+      startDate: START,
+    });
+    await flush();
+
+    const generationContext = readContext(generation);
+    expect(
+      generationContext.resumoRicoDeCorridasRecentes.corridas[0],
+    ).toMatchObject({
+      nome: 'Corrida rica',
+      esforcoRelativo: 120,
+    });
+
+    const plan = readPlan();
+    const backfill = backfillService([plan]);
+    backfill.activityRepository.find.mockResolvedValue([recentRun]);
+    await backfill.service.findCurrent('user-1');
+    await flush();
+
+    const backfillContext = readContext(backfill);
+    expect(
+      backfillContext.resumoRicoDeCorridasRecentes.corridas[0],
+    ).toMatchObject({
+      nome: 'Corrida rica',
+      esforcoRelativo: 120,
+    });
+  });
 
   it('dispara a revisão da semana atual em background sem esperar a IA', async () => {
     const plan = readPlan();

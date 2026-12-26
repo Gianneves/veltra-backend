@@ -2,8 +2,15 @@ import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { FindOptionsOrder, In, MoreThanOrEqual, Repository } from 'typeorm';
 import { Activity } from 'src/activities/entities/activity.entity';
+import {
+  RECENT_ACTIVITY_LIMIT,
+  RECENT_ACTIVITY_WINDOW_DAYS,
+  buildRecentActivitySummary,
+} from 'src/activities/recent-activity-summary';
+import { RUN_SPORTS } from 'src/activities/run-sports';
 import { AiProviderStateService } from 'src/ai/ai-provider-state.service';
 import { AiService, type CoachProposal } from 'src/ai/ai.service';
+import { CRITICAL_EVIDENCE_RULES } from 'src/ai/evidence-rules';
 import { Goal } from 'src/goals/entities/goal.entity';
 import { planAgeAdjustment } from 'src/health/age-policy';
 import { HealthAlertsService } from 'src/health/health-alerts.service';
@@ -46,7 +53,6 @@ export interface CoachReply {
 }
 
 const HISTORY_LIMIT = 20;
-const RECENT_ACTIVITY_LIMIT = 10;
 const UPCOMING_PLANS = 3;
 const NEW_CONVERSATION_TITLE = 'Nova conversa';
 const PROVIDER_NOTICE =
@@ -101,7 +107,9 @@ Negociação de treinos: quando o atleta pedir ou quando fizer sentido, você po
 Segurança e saúde: você não faz diagnóstico nem prescreve tratamento.
 - Se houver alertas de saúde no contexto, explique com cautela, sem alarmar, e recomende acompanhamento profissional quando indicado.
 - Se o atleta relatar sintomas agudos (dor no peito, desmaio, falta de ar), oriente interromper o exercício e procurar atendimento imediatamente (SAMU 192).
-- Nunca proponha distância ou volume acima do limite por idade informado no contexto.`;
+- Nunca proponha distância ou volume acima do limite por idade informado no contexto.
+
+${CRITICAL_EVIDENCE_RULES}`;
 
 @Injectable()
 export class CoachService {
@@ -408,9 +416,17 @@ export class CoachService {
       `Data de hoje: ${now.toLocaleDateString('pt-BR', { weekday: 'long', day: 'numeric', month: 'long' })}.`,
     );
 
+    const goal = await this.goalRepository.findOne({
+      where: { userId, status: 'active' },
+      order: { createdAt: 'DESC' },
+    });
+
     let profile: AthleteProfile | null = null;
     try {
-      profile = await this.athleteProfileService.build(userId);
+      profile = await this.athleteProfileService.build(
+        userId,
+        goal ?? undefined,
+      );
     } catch {
       profile = null;
     }
@@ -472,11 +488,6 @@ export class CoachService {
         );
       }
     }
-
-    const goal = await this.goalRepository.findOne({
-      where: { userId, status: 'active' },
-      order: { createdAt: 'DESC' },
-    });
 
     if (goal) {
       lines.push('');
@@ -571,8 +582,14 @@ export class CoachService {
       lines.push(`Próximo longão: ${nextLongRun}`);
     }
 
+    const recentSince = new Date(now.getTime());
+    recentSince.setDate(recentSince.getDate() - RECENT_ACTIVITY_WINDOW_DAYS);
     const activities = await this.activityRepository.find({
-      where: { user: { id: userId } },
+      where: {
+        user: { id: userId },
+        sport_type: In(RUN_SPORTS),
+        start_date: MoreThanOrEqual(recentSince),
+      },
       order: { start_date: 'DESC' },
       take: RECENT_ACTIVITY_LIMIT,
     });
@@ -611,6 +628,15 @@ export class CoachService {
         lines.push(line);
       }
     }
+
+    const recentActivitySummary = buildRecentActivitySummary({
+      activities,
+      profile,
+      now,
+    });
+    lines.push('');
+    lines.push('Resumo rico de corridas recentes (JSON):');
+    lines.push(JSON.stringify(recentActivitySummary));
 
     return {
       context: lines.join('\n'),

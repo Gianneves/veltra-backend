@@ -225,6 +225,7 @@ export class StravaWebhookService implements OnModuleInit, OnModuleDestroy {
       average_heartrate: detail.average_heartrate,
       max_heartrate: detail.max_heartrate,
       max_watts: detail.max_watts,
+      suffer_score: detail.suffer_score,
     };
   }
 }
