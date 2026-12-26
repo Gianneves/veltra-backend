@@ -1,4 +1,4 @@
-import { IsEmail, IsNotEmpty, IsNumber, IsString } from 'class-validator';
+import { IsNotEmpty, IsString } from 'class-validator';
 import { Activity } from 'src/activities/entities/activity.entity';
 import {
   BeforeInsert,
@@ -44,6 +44,9 @@ export class User {
 
   @Column({ type: 'timestamptz', nullable: true })
   healthConsentAt?: Date | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  coachShortcutStartedAt?: Date | null;
 
   @CreateDateColumn({ type: 'timestamptz' })
   createdAt?: Date;

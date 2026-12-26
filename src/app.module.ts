@@ -13,6 +13,7 @@ import { AiModule } from './ai/ai.module';
 import { GoalsModule } from './goals/goals.module';
 import { TrainingPlansModule } from './training-plans/training-plans.module';
 import { CoachModule } from './coach/coach.module';
+import { CoachUpdatesModule } from './coach-updates/coach-updates.module';
 import { AnalyticsModule } from './analytics/analytics.module';
 import { AchievementsModule } from './achievements/achievements.module';
 import { StravaWebhookModule } from './strava-webhook/strava-webhook.module';
@@ -59,6 +60,7 @@ import { WeeklyReviewsModule } from './weekly-reviews/weekly-reviews.module';
     StravaWebhookModule,
     HealthModule,
     WeeklyReviewsModule,
+    CoachUpdatesModule,
   ],
   controllers: [],
   providers: [
