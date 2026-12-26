@@ -208,6 +208,36 @@ describe('weekly-review-context', () => {
     expect(result.noRunSessions).toBe(false);
   });
 
+  it('conta a Sessão de benchmark como qualidade nas métricas', () => {
+    const sessions = [
+      session({
+        id: 'benchmark',
+        type: 'benchmark',
+        plannedDistance: 6500,
+        plannedPace: 340,
+        completed: true,
+        activityId: 'activity-bench',
+        actualDistance: 6600,
+        actualPace: 345,
+      }),
+      session({
+        id: 'easy',
+        plannedDistance: 5000,
+        plannedPace: 380,
+      }),
+    ];
+    const activities = [activity({ id: 'activity-bench', distance: 6600 })];
+
+    const result = metrics(sessions, activities);
+
+    expect(result.quality).toEqual({
+      planned: 1,
+      completed: 1,
+      missed: 0,
+      swapped: 0,
+    });
+  });
+
   it('separa atividades extras e ignora descanso', () => {
     const sessions = [
       session({

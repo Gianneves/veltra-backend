@@ -824,6 +824,53 @@ describe('ActivityMatcherService', () => {
       expect(goalRepository.save).toHaveBeenCalled();
     });
 
+    it('extrai o trecho de 3 km ao vincular benchmark pelo caminho de IA', async () => {
+      const session = benchmarkSession();
+      const plan = benchmarkPlan(session);
+      const goal = {
+        id: 'goal-1',
+        userId: 'user-1',
+        threeKmTime: 1200,
+        threeKmVerifiedAt: null,
+        benchmarkRetryAt: null,
+      } as Goal;
+      const activity = makeActivity({
+        user: { id: 'user-1' } as never,
+        name: 'Corrida solta',
+        distance: 6500,
+        moving_time: 2550,
+        laps: [
+          { distance: 2000, moving_time: 600, elapsed_time: 600 },
+          { distance: 3000, moving_time: 900, elapsed_time: 900 },
+          { distance: 1500, moving_time: 825, elapsed_time: 825 },
+        ],
+      });
+      const { service, goalRepository } = createService({
+        plans: [plan],
+        linkPlan: plan,
+        goal,
+        aiPick: {
+          sessionId: 'session-benchmark',
+          reason: 'formato de benchmark',
+        },
+      });
+      jest.spyOn(service, 'scoreSession').mockReturnValueOnce({
+        session,
+        score: 0.45,
+        reasons: [],
+      });
+
+      const result = await service.matchActivity('user-1', activity);
+
+      expect(result.matched).toBe(true);
+      expect(result.method).toBe('ai');
+      expect(session.completed).toBe(true);
+      expect(goal.threeKmTime).toBe(900);
+      expect(goal.threeKmVerifiedAt).toBeInstanceOf(Date);
+      expect(goal.benchmarkRetryAt).toBeNull();
+      expect(goalRepository.save).toHaveBeenCalledWith(goal);
+    });
+
     it('sem trecho de 3 km preserva o Benchmark, grava retry e anexa a nota fixa', async () => {
       const session = benchmarkSession();
       const plan = benchmarkPlan(session);

@@ -1973,6 +1973,48 @@ describe('updateSessionsBatch', () => {
     expect(store.get('rest')?.plannedDistance).toBe(0);
   });
 
+  it('conta benchmark como qualidade no limite de idade', async () => {
+    const { service, store } = batchMocks(
+      [
+        {
+          id: 'bench',
+          day: 'Ter',
+          dayOrder: 1,
+          type: 'benchmark',
+          plannedDistance: 4500,
+          plannedPace: 340,
+        },
+        {
+          id: 'a',
+          day: 'Qui',
+          dayOrder: 3,
+          type: 'easy',
+          plannedDistance: 4000,
+          plannedPace: 380,
+        },
+        {
+          id: 'b',
+          day: 'Sáb',
+          dayOrder: 5,
+          type: 'easy',
+          plannedDistance: 4000,
+          plannedPace: 380,
+        },
+      ],
+      { age: 15 },
+    );
+
+    const promise = service.updateSessionsBatch('plan-1', 'user-1', [
+      { sessionId: 'a', type: 'interval' },
+    ]);
+
+    const response = await rejectionOf(promise);
+    expect(response.code).toBe('AGE_POLICY');
+    expect(response.message).toContain('2 sessões de qualidade');
+    expect(response.message).toContain('limite é 1');
+    expect(store.get('a')?.type).toBe('easy');
+  });
+
   it('lote recusa qualidade acima do limite da idade sem gravar nada', async () => {
     const { service, store, sessionRepository, planRepository } = batchMocks(
       [
