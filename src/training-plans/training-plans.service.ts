@@ -18,6 +18,7 @@ import { PlanCalibration } from './entities/plan-calibration.entity';
 import { RedisService } from 'src/redis/redis.service';
 import {
   applyCalibrationAgePolicy,
+  applyCalibrationDiffToPlan,
   buildCalibrationInputHash,
   buildCalibrationMissingEvidence,
   buildPlanCalibrationContent,
@@ -2309,6 +2310,16 @@ export class TrainingPlansService {
           });
         }
 
+        if (validated.decision === 'applied') {
+          return this.applyCalibrationInTransaction(
+            manager,
+            repository,
+            locked,
+            userId,
+            now,
+          );
+        }
+
         const { goal, plans, week1 } =
           await this.resolveCalibrationContext(userId);
         if (
@@ -2317,11 +2328,7 @@ export class TrainingPlansService {
           week1.id !== locked.planId ||
           !this.hasCalibrationTargetSession(plans, week1, now)
         ) {
-          throw new BadRequestException({
-            code: 'CALIBRATION_NOT_APPLICABLE',
-            message:
-              'Esta Calibração do plano não está mais disponível para decisão.',
-          });
+          throw this.calibrationNotApplicable();
         }
 
         locked.status = 'rejected';
@@ -2338,6 +2345,158 @@ export class TrainingPlansService {
     );
   }
 
+  private calibrationNotApplicable(): BadRequestException {
+    return new BadRequestException({
+      code: 'CALIBRATION_NOT_APPLICABLE',
+      message:
+        'Esta Calibração do plano não está mais disponível para decisão.',
+    });
+  }
+
+  private async applyCalibrationInTransaction(
+    manager: EntityManager,
+    calibrationRepository: Repository<PlanCalibration>,
+    locked: PlanCalibration,
+    userId: string,
+    now: Date,
+  ): Promise<PlanCalibration> {
+    const goal = await findActiveGoal(this.goalRepository, userId);
+    if (!goal) throw this.calibrationNotApplicable();
+
+    const planRepository = manager.getRepository(TrainingPlan);
+    const sessionRepository = manager.getRepository(TrainingSession);
+
+    const listed = await planRepository.find({
+      where: { userId, goalId: goal.id },
+      order: { weekStart: 'ASC' },
+    });
+    const ordered = orderedActiveGoalPlans(listed, goal);
+    if (ordered.length === 0) throw this.calibrationNotApplicable();
+    if (ordered[0].id !== locked.planId) {
+      throw this.calibrationNotApplicable();
+    }
+
+    const lockedPlans: TrainingPlan[] = [];
+    for (const listedPlan of ordered) {
+      const plan = await planRepository.findOne({
+        where: { id: listedPlan.id, userId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!plan) throw this.calibrationNotApplicable();
+      lockedPlans.push(plan);
+    }
+    const plans = orderedActiveGoalPlans(lockedPlans, goal);
+    if (plans.length !== ordered.length || plans[0]?.id !== locked.planId) {
+      throw this.calibrationNotApplicable();
+    }
+
+    for (const plan of plans) {
+      const sessions = await sessionRepository.find({
+        where: { planId: plan.id },
+        order: { dayOrder: 'ASC' },
+      });
+      plan.sessions = sessions;
+    }
+
+    const week1 = plans[0];
+    if (!week1 || !this.hasCalibrationTargetSession(plans, week1, now)) {
+      throw this.calibrationNotApplicable();
+    }
+
+    // Sessões/planos alvo que sumiram ou mudaram de dono desde a proposta
+    // tornam a Calibração inaplicável; mudanças de conteúdo são recalculadas
+    // no estado atual logo abaixo.
+    const proposal = locked.content;
+    if (!proposal) {
+      throw new BadRequestException({
+        code: 'CALIBRATION_NOT_READY',
+        message:
+          'Esta Calibração do plano ainda não tem uma proposta para decidir.',
+      });
+    }
+    for (const week of proposal.changes?.weeks ?? []) {
+      const plan = plans.find(
+        (item) =>
+          formatLocalCalibrationDate(item.weekStart) ===
+          formatLocalCalibrationDate(week.weekStart),
+      );
+      if (!plan) throw this.calibrationNotApplicable();
+      const sessionIds = new Set(
+        (plan.sessions ?? []).map((session) => session.id),
+      );
+      if (week.sessions.some((session) => !sessionIds.has(session.sessionId))) {
+        throw this.calibrationNotApplicable();
+      }
+    }
+
+    const draft = await this.prepareCalibrationDraft(
+      userId,
+      goal,
+      plans,
+      week1,
+      now,
+    );
+    const content = this.buildCalibrationContentFromProfile(
+      draft.profile,
+      goal,
+      plans,
+      week1,
+      now,
+    );
+    const age = draft.profile.age;
+
+    const touched: Array<{
+      plan: TrainingPlan;
+      finalSessions: TrainingSession[];
+      changedSessions: TrainingSession[];
+    }> = [];
+
+    for (const plan of plans) {
+      const hasTargetSessions = (plan.sessions ?? []).some((session) =>
+        isCalibrationTargetSession(plan, session, week1.weekStart, now),
+      );
+      if (!hasTargetSessions) continue;
+
+      const weekDiff = content.changes.weeks.find(
+        (week) =>
+          formatLocalCalibrationDate(week.weekStart) ===
+          formatLocalCalibrationDate(plan.weekStart),
+      );
+      const application = applyCalibrationDiffToPlan(
+        {
+          weekStart: plan.weekStart,
+          frozenAt: calibrationPlanFrozenAt(plan),
+        },
+        plan.sessions ?? [],
+        weekDiff,
+      );
+      if (application.missingSessionIds.length > 0) {
+        throw this.calibrationNotApplicable();
+      }
+      for (const changed of application.changedSessions) {
+        this.assertDistanceForAge(changed, false, age);
+      }
+      this.assertWeekAgeLimits(application.sessions, age);
+      if (application.changedSessions.length > 0) {
+        touched.push({
+          plan,
+          finalSessions: application.sessions,
+          changedSessions: application.changedSessions,
+        });
+      }
+    }
+
+    for (const item of touched) {
+      await sessionRepository.save(item.changedSessions);
+      await this.savePlannedWeeklyKm(manager, item.plan, item.finalSessions);
+    }
+
+    locked.status = 'applied';
+    locked.decisionReason = null;
+    locked.decidedAt = now;
+    return calibrationRepository.save(locked);
+  }
+
   private async resolveCalibrationContext(userId: string): Promise<{
     goal: Goal | null;
     plans: TrainingPlan[];
@@ -2351,13 +2510,7 @@ export class TrainingPlansService {
       relations: ['sessions'],
       order: { weekStart: 'ASC' },
     });
-    const plans = found
-      .filter((plan) => planBelongsToActiveGoal(plan, goal))
-      .sort(
-        (a, b) =>
-          parseCalibrationLocalDate(a.weekStart).getTime() -
-          parseCalibrationLocalDate(b.weekStart).getTime(),
-      );
+    const plans = orderedActiveGoalPlans(found, goal);
 
     return { goal, plans, week1: plans[0] ?? null };
   }
@@ -2939,8 +3092,8 @@ export class TrainingPlansService {
   private validateCalibrationDecision(
     decision: unknown,
     reason: unknown,
-  ): { reason: string | null } {
-    if (decision !== 'rejected') {
+  ): { decision: 'applied' | 'rejected'; reason: string | null } {
+    if (decision !== 'applied' && decision !== 'rejected') {
       throw new BadRequestException({
         code: 'INVALID_CALIBRATION_DECISION',
         message: 'Escolha uma decisão válida para a Calibração do plano.',
@@ -2966,7 +3119,10 @@ export class TrainingPlansService {
       normalized = trimmed.length > 0 ? trimmed : null;
     }
 
-    return { reason: normalized };
+    return {
+      decision,
+      reason: decision === 'rejected' ? normalized : null,
+    };
   }
 
   private async tryAcquireCalibrationLock(planId: string): Promise<boolean> {
@@ -2988,6 +3144,19 @@ export class TrainingPlansService {
       // Redis fora é tolerado; o TTL de 60 s libera a trava sozinho.
     }
   }
+}
+
+function orderedActiveGoalPlans(
+  plans: TrainingPlan[],
+  goal: Goal,
+): TrainingPlan[] {
+  return plans
+    .filter((plan) => planBelongsToActiveGoal(plan, goal))
+    .sort(
+      (a, b) =>
+        parseCalibrationLocalDate(a.weekStart).getTime() -
+        parseCalibrationLocalDate(b.weekStart).getTime(),
+    );
 }
 
 function calibrationPlanFrozenAt(plan: TrainingPlan): Date | string | null {

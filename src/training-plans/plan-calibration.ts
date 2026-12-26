@@ -338,6 +338,92 @@ export function applyCalibrationAgePolicy<
   return adjusted;
 }
 
+export interface CalibrationPlanApplication<T extends CalibrationSessionLike> {
+  sessions: T[];
+  changedSessions: T[];
+  plannedWeeklyKm: number;
+  missingSessionIds: string[];
+}
+
+/**
+ * Aplica o diff de uma semana às cópias das sessões, preservando todos os
+ * campos fora de `changes` (dia, tipo, conclusão, vínculo, realizados e notas
+ * não alteradas). Planos congelados não são alterados.
+ */
+export function applyCalibrationDiffToPlan<T extends CalibrationSessionLike>(
+  plan:
+    | Pick<CalibrationPlansInput, 'weekStart' | 'frozenAt'>
+    | null
+    | undefined,
+  sessions: T[],
+  weekDiff: PlanCalibrationWeekDiff | null | undefined,
+): CalibrationPlanApplication<T> {
+  const finalSessions = sessions.map((session) => ({ ...session }));
+  const diffs = weekDiff?.sessions ?? [];
+  if (!weekDiff || plan?.frozenAt) {
+    return {
+      sessions: finalSessions,
+      changedSessions: [],
+      plannedWeeklyKm: sumPlannedMeters(finalSessions),
+      missingSessionIds: [],
+    };
+  }
+
+  const byId = new Map(finalSessions.map((session) => [session.id, session]));
+  const changedSessions: T[] = [];
+  const missingSessionIds: string[] = [];
+
+  for (const diff of diffs) {
+    const session = byId.get(diff.sessionId);
+    if (!session) {
+      missingSessionIds.push(diff.sessionId);
+      continue;
+    }
+    if (session.completed || session.type === 'rest') continue;
+
+    let changed = false;
+    const next = { ...session } as T & {
+      plannedDistance: number;
+      plannedPace: number;
+      notes?: string;
+    };
+    if (
+      diff.changes.plannedDistance !== undefined &&
+      next.plannedDistance !== diff.changes.plannedDistance
+    ) {
+      next.plannedDistance = diff.changes.plannedDistance;
+      changed = true;
+    }
+    if (
+      diff.changes.plannedPace !== undefined &&
+      next.plannedPace !== diff.changes.plannedPace
+    ) {
+      next.plannedPace = diff.changes.plannedPace;
+      changed = true;
+    }
+    if (
+      diff.changes.notes !== undefined &&
+      (next.notes ?? null) !== (diff.changes.notes ?? null)
+    ) {
+      (next as { notes?: string | null }).notes = diff.changes.notes;
+      changed = true;
+    }
+    if (!changed) continue;
+
+    const index = finalSessions.findIndex((item) => item.id === session.id);
+    finalSessions[index] = next;
+    byId.set(next.id, next);
+    changedSessions.push(next);
+  }
+
+  return {
+    sessions: finalSessions,
+    changedSessions,
+    plannedWeeklyKm: sumPlannedMeters(finalSessions),
+    missingSessionIds,
+  };
+}
+
 export interface PlanCalibrationContentInput {
   weekOneStart: string | Date;
   now: Date;

@@ -3661,20 +3661,85 @@ describe('TrainingPlansService — Calibração do plano (F07-T05)', () => {
       }),
     };
 
+    const withoutSessions = (plan: TrainingPlan): TrainingPlan => {
+      const copy = { ...plan };
+      delete (copy as Partial<TrainingPlan>).sessions;
+      return copy;
+    };
+    const transactionPlanRepository: any = {
+      find: jest.fn(async (query: any = {}) => {
+        const where = query.where ?? {};
+        return plans
+          .filter(
+            (plan) =>
+              (!where.userId || plan.userId === where.userId) &&
+              (!where.goalId || plan.goalId === where.goalId) &&
+              (!where.id || plan.id === where.id),
+          )
+          .map(withoutSessions);
+      }),
+      findOne: jest.fn(async (query: any = {}) => {
+        const where = query.where ?? {};
+        const found = plans.find(
+          (plan) =>
+            (!where.id || plan.id === where.id) &&
+            (!where.userId || plan.userId === where.userId) &&
+            (!where.goalId || plan.goalId === where.goalId),
+        );
+        return found ? withoutSessions(found) : null;
+      }),
+      save: jest.fn(async (plan: TrainingPlan) => {
+        const index = plans.findIndex((item) => item.id === plan.id);
+        if (index >= 0) {
+          const current = plans[index];
+          const next = { ...current, ...plan, sessions: current.sessions };
+          plans[index] = next;
+          return next;
+        }
+        plans.push(plan);
+        return plan;
+      }),
+    };
+    const transactionSessionRepository: any = {
+      find: jest.fn(async (query: any = {}) => {
+        const planId = query.where?.planId;
+        const plan = plans.find((item) => item.id === planId);
+        return (plan?.sessions ?? []).map((session) => ({ ...session }));
+      }),
+      save: jest.fn(async (sessions: TrainingSession | TrainingSession[]) => {
+        const list = Array.isArray(sessions) ? sessions : [sessions];
+        for (const session of list) {
+          const plan = plans.find((item) => item.id === session.planId);
+          if (!plan) continue;
+          plan.sessions = (plan.sessions ?? []).map((item) =>
+            item.id === session.id ? { ...item, ...session } : item,
+          );
+        }
+        return sessions;
+      }),
+    };
+
     const manager = {
       getRepository: jest.fn((entity: unknown) => {
-        if (entity !== PlanCalibration) {
-          throw new Error('repositório inesperado na transação');
-        }
-        return calibrationRepository;
+        if (entity === PlanCalibration) return calibrationRepository;
+        if (entity === TrainingPlan) return transactionPlanRepository;
+        if (entity === TrainingSession) return transactionSessionRepository;
+        throw new Error('repositório inesperado na transação');
       }),
       transaction: jest.fn(
         async <T>(callback: (entityManager: typeof manager) => Promise<T>) => {
-          const snapshot = rows.map((row) => ({ ...row }));
+          const rowsSnapshot = rows.map((row) => ({ ...row }));
+          const plansSnapshot = plans.map((plan) => ({
+            ...plan,
+            sessions: (plan.sessions ?? []).map((session) => ({
+              ...session,
+            })),
+          }));
           try {
             return await callback(manager);
           } catch (err) {
-            rows.splice(0, rows.length, ...snapshot);
+            rows.splice(0, rows.length, ...rowsSnapshot);
+            plans.splice(0, plans.length, ...plansSnapshot);
             throw err;
           }
         },
@@ -3775,6 +3840,8 @@ describe('TrainingPlansService — Calibração do plano (F07-T05)', () => {
       rows,
       calibrationRepository,
       manager,
+      transactionPlanRepository,
+      transactionSessionRepository,
       planRepository,
       sessionRepository,
       goalRepository,
@@ -4284,19 +4351,21 @@ describe('TrainingPlansService — Calibração do plano (F07-T05)', () => {
       '01900000-0000-7000-8000-000000000099',
       'nao-uuid',
     ]) {
-      const err = await catchError(() =>
-        harness.service.decideCalibration(
-          'user-1',
-          calibrationId,
-          'rejected',
-          undefined,
-          NOW_OPEN,
-        ),
-      );
-      expect(err.getStatus()).toBe(404);
-      expect(err.getResponse()).toMatchObject({
-        code: 'CALIBRATION_NOT_FOUND',
-      });
+      for (const decision of ['rejected', 'applied']) {
+        const err = await catchError(() =>
+          harness.service.decideCalibration(
+            'user-1',
+            calibrationId,
+            decision,
+            undefined,
+            NOW_OPEN,
+          ),
+        );
+        expect(err.getStatus()).toBe(404);
+        expect(err.getResponse()).toMatchObject({
+          code: 'CALIBRATION_NOT_FOUND',
+        });
+      }
     }
     expect(harness.rows[0].status).toBe('partial');
     expect(harness.calibrationRepository.save).not.toHaveBeenCalled();
@@ -4444,6 +4513,761 @@ describe('TrainingPlansService — Calibração do plano (F07-T05)', () => {
     expect(noFuture.rows[0].status).toBe('partial');
   });
 
+  it('aplica a Calibração em transação com trava plano → sessões e só em sessões alvo', async () => {
+    const row = calibrationRow(
+      '01900000-0000-7000-8000-000000000081',
+      'plan-cal-week1',
+    );
+    const week2Sessions = defaultWeek2Sessions().map((session) =>
+      session.id === 'w2-sex'
+        ? { ...session, completed: true, notes: 'feito' }
+        : session,
+    );
+    const harness = calibrationHarness({
+      calibrations: [row],
+      plans: makeCalibrationPlans({ week2Sessions }),
+    });
+    const week1Snapshot = JSON.stringify(harness.plans[0].sessions);
+    const restSnapshot = JSON.stringify(
+      harness.plans[1].sessions.find((session) => session.id === 'w2-qua'),
+    );
+    const completedSnapshot = JSON.stringify(
+      harness.plans[1].sessions.find((session) => session.id === 'w2-sex'),
+    );
+    const beforeTarget = harness.plans[1].sessions.find(
+      (session) => session.id === 'w2-seg',
+    )!;
+    const beforeTargetSnapshot = JSON.stringify(beforeTarget);
+
+    const view = await harness.service.decideCalibration(
+      'user-1',
+      row.id,
+      'applied',
+      undefined,
+      NOW_OPEN,
+    );
+
+    expect(view.state).toBe('applied');
+    expect(view.applicable).toBe(false);
+    expect(view.calibration!.status).toBe('applied');
+    expect(view.calibration!.decision).toEqual({
+      decision: 'applied',
+      reason: null,
+      decidedAt: NOW_OPEN.toISOString(),
+    });
+    expect(harness.manager.transaction).toHaveBeenCalledTimes(1);
+    expect(harness.calibrationRepository.findOne).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: row.id, userId: 'user-1' },
+        lock: { mode: 'pessimistic_write' },
+      }),
+    );
+    const planLocks =
+      harness.transactionPlanRepository.findOne.mock.calls.filter(
+        ([query]) => query?.lock?.mode === 'pessimistic_write',
+      );
+    expect(planLocks).toHaveLength(2);
+    expect(planLocks[0][0]).toMatchObject({
+      where: { id: 'plan-cal-week1', userId: 'user-1' },
+      lock: { mode: 'pessimistic_write' },
+    });
+    expect(planLocks[0][0].relations).toBeUndefined();
+    expect(planLocks[1][0]).toMatchObject({
+      where: { id: 'plan-cal-week2', userId: 'user-1' },
+      lock: { mode: 'pessimistic_write' },
+    });
+    expect(planLocks[1][0].relations).toBeUndefined();
+    const calOrder =
+      harness.calibrationRepository.findOne.mock.invocationCallOrder[0];
+    const planLockOrder =
+      harness.transactionPlanRepository.findOne.mock.invocationCallOrder;
+    const sessionOrder =
+      harness.transactionSessionRepository.find.mock.invocationCallOrder[0];
+    expect(calOrder).toBeLessThan(planLockOrder[0]);
+    expect(planLockOrder[0]).toBeLessThan(planLockOrder[1]);
+    expect(planLockOrder[1]).toBeLessThan(sessionOrder);
+
+    expect(JSON.stringify(harness.plans[0].sessions)).toBe(week1Snapshot);
+    expect(
+      JSON.stringify(
+        harness.plans[1].sessions.find((session) => session.id === 'w2-qua'),
+      ),
+    ).toBe(restSnapshot);
+    expect(
+      JSON.stringify(
+        harness.plans[1].sessions.find((session) => session.id === 'w2-sex'),
+      ),
+    ).toBe(completedSnapshot);
+    expect(
+      JSON.stringify(
+        harness.plans[1].sessions.find((session) => session.id === 'w2-seg'),
+      ),
+    ).not.toBe(beforeTargetSnapshot);
+    const saved = harness.transactionSessionRepository.save.mock.calls.flatMap(
+      ([arg]: [TrainingSession | TrainingSession[]]) =>
+        Array.isArray(arg) ? arg : [arg],
+    );
+    expect(saved.length).toBeGreaterThan(0);
+    expect(
+      saved.every(
+        (session: TrainingSession) =>
+          !['w1-seg', 'w1-ter', 'w2-qua', 'w2-sex'].includes(session.id),
+      ),
+    ).toBe(true);
+  });
+
+  it('preserva dia, tipo, conclusão, vínculo e campos realizados ao aplicar o diff', async () => {
+    const matchedAt = new Date(2026, 8, 9, 10, 0, 0);
+    const week2Sessions = defaultWeek2Sessions().map((session) =>
+      session.id === 'w2-seg'
+        ? {
+            ...session,
+            activityId: 'act-x',
+            actualDistance: 4100,
+            actualPace: 410,
+            actualMovingTime: 1681,
+            matchScore: 0.8,
+            matchMethod: 'auto',
+            matchedAt,
+          }
+        : session,
+    );
+    const row = calibrationRow(
+      '01900000-0000-7000-8000-000000000082',
+      'plan-cal-week1',
+    );
+    const harness = calibrationHarness({
+      calibrations: [row],
+      plans: makeCalibrationPlans({ week2Sessions }),
+    });
+    const before = harness.plans[1].sessions.find(
+      (session) => session.id === 'w2-seg',
+    )!;
+    const beforeSnapshot = JSON.stringify(before);
+
+    await harness.service.decideCalibration(
+      'user-1',
+      row.id,
+      'applied',
+      undefined,
+      NOW_OPEN,
+    );
+
+    const after = harness.plans[1].sessions.find(
+      (session) => session.id === 'w2-seg',
+    )!;
+    expect(JSON.stringify(after)).not.toBe(beforeSnapshot);
+    expect(after).toMatchObject({
+      id: 'w2-seg',
+      planId: 'plan-cal-week2',
+      day: 'Seg',
+      dayOrder: 0,
+      type: 'easy',
+      completed: false,
+      activityId: 'act-x',
+      actualDistance: 4100,
+      actualPace: 410,
+      actualMovingTime: 1681,
+      matchScore: 0.8,
+      matchMethod: 'auto',
+      matchedAt,
+    });
+  });
+
+  it('recalcula o pacote no estado atual antes de aplicar', async () => {
+    const expectedHarness = calibrationHarness();
+    const expectedView = await expectedHarness.service.getCalibration(
+      'user-1',
+      NOW_OPEN,
+    );
+    const expectedWeeks = expectedView.calibration!.content!.changes.weeks;
+    expect(expectedWeeks.length).toBeGreaterThan(0);
+
+    const staleContent = {
+      summary: 'proposta antiga',
+      changes: {
+        paces: { before: PACES, after: PACES },
+        weeks: [
+          {
+            weekStart: WEEK2_DATE.toISOString(),
+            plannedKmBefore: 30,
+            plannedKmAfter: 99,
+            longRunKmBefore: 8,
+            longRunKmAfter: 99,
+            sessions: [
+              {
+                sessionId: 'w2-seg',
+                day: 'Seg',
+                type: 'easy',
+                before: {
+                  type: 'easy',
+                  day: 'Seg',
+                  plannedDistance: 4000,
+                  plannedPace: 420,
+                  notes: 'fácil antigo',
+                },
+                after: {
+                  type: 'easy',
+                  day: 'Seg',
+                  plannedDistance: 99999,
+                  plannedPace: 420,
+                  notes: 'fácil antigo',
+                },
+                changes: { plannedDistance: 99999 },
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const row = calibrationRow(
+      '01900000-0000-7000-8000-000000000083',
+      'plan-cal-week1',
+      { content: staleContent },
+    );
+    const harness = calibrationHarness({ calibrations: [row] });
+
+    await harness.service.decideCalibration(
+      'user-1',
+      row.id,
+      'applied',
+      undefined,
+      NOW_OPEN,
+    );
+
+    expect(harness.athleteProfileService.build).toHaveBeenCalledWith(
+      'user-1',
+      expect.objectContaining({ id: 'goal-cal-1' }),
+      NOW_OPEN,
+      { recentOnly: true },
+    );
+    for (const week of expectedWeeks) {
+      const plan = harness.plans.find(
+        (item) => item.weekStart === week.weekStart,
+      )!;
+      for (const diff of week.sessions) {
+        const applied = plan.sessions.find(
+          (session) => session.id === diff.sessionId,
+        )!;
+        expect(applied.plannedDistance).toBe(diff.after.plannedDistance);
+        expect(applied.plannedPace).toBe(diff.after.plannedPace);
+        expect(applied.notes ?? null).toBe(diff.after.notes);
+      }
+    }
+    expect(
+      harness.plans[1].sessions.find((session) => session.id === 'w2-seg')
+        ?.plannedDistance,
+    ).not.toBe(99999);
+  });
+
+  it('recalcula paces, volume, longão e qualidade nas semanas futuras com idade e guarda', async () => {
+    const ageProfile = makeCalibrationProfile({ age: 13 });
+    const makeAgePlans = () =>
+      makeCalibrationPlans({
+        week2Sessions: defaultWeek2Sessions().map((session) =>
+          session.id === 'w2-sex'
+            ? { ...session, type: 'rest', plannedDistance: 0, plannedPace: 0 }
+            : session,
+        ),
+      });
+    const expectedHarness = calibrationHarness({
+      profile: ageProfile,
+      plans: makeAgePlans(),
+    });
+    const expectedView = await expectedHarness.service.getCalibration(
+      'user-1',
+      NOW_OPEN,
+    );
+    const expectedWeeks = expectedView.calibration!.content!.changes.weeks;
+    expect(expectedWeeks.length).toBeGreaterThan(0);
+
+    const row = calibrationRow(
+      '01900000-0000-7000-8000-000000000084',
+      'plan-cal-week1',
+    );
+    const harness = calibrationHarness({
+      calibrations: [row],
+      profile: ageProfile,
+      plans: makeAgePlans(),
+    });
+
+    await harness.service.decideCalibration(
+      'user-1',
+      row.id,
+      'applied',
+      undefined,
+      NOW_OPEN,
+    );
+
+    for (const week of expectedWeeks) {
+      const plan = harness.plans.find(
+        (item) => item.weekStart === week.weekStart,
+      )!;
+      for (const diff of week.sessions) {
+        const applied = plan.sessions.find(
+          (session) => session.id === diff.sessionId,
+        )!;
+        expect(applied.plannedDistance).toBe(diff.after.plannedDistance);
+        expect(applied.plannedPace).toBe(diff.after.plannedPace);
+        expect(applied.notes ?? null).toBe(diff.after.notes);
+      }
+    }
+
+    const week2 = harness.plans[1].sessions;
+    const weeklyVolume = week2
+      .filter((session) => session.type !== 'rest')
+      .reduce((sum, session) => sum + session.plannedDistance, 0);
+    expect(weeklyVolume).toBeLessThanOrEqual(20000);
+    const longRun = week2.find((session) => session.type === 'long_run')!;
+    expect(longRun.plannedDistance).toBeLessThanOrEqual(6000);
+    const qualityCount = week2.filter((session) =>
+      ['interval', 'tempo', 'fartlek'].includes(session.type),
+    ).length;
+    expect(qualityCount).toBeLessThanOrEqual(1);
+  });
+
+  it('preserva Semana 1, passado, concluídas, race, frozenAt e os campos da Meta', async () => {
+    const wednesday = new Date(2026, 8, 16, 12, 0, 0); // qua, 16/09/2026
+    const week2Sessions = [
+      calSession('w2-past', 'plan-cal-week2', 'Seg', 0, 'easy', 4000, 420, {
+        notes: 'passado',
+      }),
+      calSession(
+        'w2-completed',
+        'plan-cal-week2',
+        'Ter',
+        1,
+        'interval',
+        5000,
+        400,
+        {
+          completed: true,
+          activityId: 'act-1',
+          actualDistance: 5100,
+          actualPace: 395,
+          notes: 'concluída',
+        },
+      ),
+      calSession('w2-today', 'plan-cal-week2', 'Qua', 2, 'easy', 3000, 420, {
+        notes: 'hoje',
+      }),
+      calSession('w2-rest', 'plan-cal-week2', 'Qui', 3, 'rest', 0, 0, {
+        notes: 'descanso',
+      }),
+      calSession('w2-tempo', 'plan-cal-week2', 'Sex', 4, 'tempo', 4500, 395, {
+        notes: 'tempo',
+      }),
+      calSession('w2-long', 'plan-cal-week2', 'Sáb', 5, 'long_run', 8000, 430, {
+        notes: 'longão',
+      }),
+      calSession('w2-race', 'plan-cal-week2', 'Dom', 6, 'race', 21097, 300, {
+        notes: 'prova',
+      }),
+    ];
+    const basePlans = makeCalibrationPlans({ week2Sessions });
+    const frozenWeek = {
+      id: 'plan-cal-week3',
+      userId: 'user-1',
+      goalId: 'goal-cal-1',
+      weekStart: new Date(2026, 8, 21, 0, 0, 0).toISOString(),
+      plannedWeeklyKm: 10000,
+      frozenAt: new Date(2026, 8, 18, 10, 0, 0),
+      sessions: [
+        calSession('w3-qui', 'plan-cal-week3', 'Qui', 3, 'easy', 5000, 380, {
+          notes: 'congelada',
+        }),
+      ],
+    } as TrainingPlan;
+    const plans = [...basePlans, frozenWeek];
+    const row = calibrationRow(
+      '01900000-0000-7000-8000-000000000085',
+      'plan-cal-week1',
+    );
+    const harness = calibrationHarness({ calibrations: [row], plans });
+    const goalSnapshot = {
+      targetDate: harness.goal.targetDate,
+      targetDistance: harness.goal.targetDistance,
+      targetTime: harness.goal.targetTime,
+    };
+    const week1Snapshot = JSON.stringify(harness.plans[0].sessions);
+    const pastSnapshot = JSON.stringify(
+      harness.plans[1].sessions.find((session) => session.id === 'w2-past'),
+    );
+    const completedSnapshot = JSON.stringify(
+      harness.plans[1].sessions.find(
+        (session) => session.id === 'w2-completed',
+      ),
+    );
+    const raceSnapshot = JSON.stringify(
+      harness.plans[1].sessions.find((session) => session.id === 'w2-race'),
+    );
+    const frozenSnapshot = JSON.stringify(harness.plans[2].sessions);
+    const todayBefore = JSON.stringify(
+      harness.plans[1].sessions.find((session) => session.id === 'w2-today'),
+    );
+
+    await harness.service.decideCalibration(
+      'user-1',
+      row.id,
+      'applied',
+      undefined,
+      wednesday,
+    );
+
+    expect(JSON.stringify(harness.plans[0].sessions)).toBe(week1Snapshot);
+    expect(
+      JSON.stringify(
+        harness.plans[1].sessions.find((session) => session.id === 'w2-past'),
+      ),
+    ).toBe(pastSnapshot);
+    expect(
+      JSON.stringify(
+        harness.plans[1].sessions.find(
+          (session) => session.id === 'w2-completed',
+        ),
+      ),
+    ).toBe(completedSnapshot);
+    expect(
+      JSON.stringify(
+        harness.plans[1].sessions.find((session) => session.id === 'w2-race'),
+      ),
+    ).toBe(raceSnapshot);
+    expect(JSON.stringify(harness.plans[2].sessions)).toBe(frozenSnapshot);
+    expect(
+      JSON.stringify(
+        harness.plans[1].sessions.find((session) => session.id === 'w2-today'),
+      ),
+    ).not.toBe(todayBefore);
+    expect({
+      targetDate: harness.goal.targetDate,
+      targetDistance: harness.goal.targetDistance,
+      targetTime: harness.goal.targetTime,
+    }).toEqual(goalSnapshot);
+  });
+
+  it('grava o plannedWeeklyKm final das semanas tocadas e marca a Calibração como applied', async () => {
+    const row = calibrationRow(
+      '01900000-0000-7000-8000-000000000086',
+      'plan-cal-week1',
+    );
+    const harness = calibrationHarness({ calibrations: [row] });
+    const contentSnapshot = JSON.stringify(row.content);
+    const week1Km = harness.plans[0].plannedWeeklyKm;
+
+    const view = await harness.service.decideCalibration(
+      'user-1',
+      row.id,
+      'applied',
+      '  motivo não persistido  ',
+      NOW_OPEN,
+    );
+
+    const expectedWeeklyKm = harness.plans[1].sessions
+      .filter((session) => session.type !== 'rest')
+      .reduce((sum, session) => sum + session.plannedDistance, 0);
+    expect(harness.plans[1].plannedWeeklyKm).toBe(expectedWeeklyKm);
+    expect(harness.plans[0].plannedWeeklyKm).toBe(week1Km);
+    expect(harness.rows[0]).toMatchObject({
+      status: 'applied',
+      decidedAt: NOW_OPEN,
+      decisionReason: null,
+    });
+    expect(JSON.stringify(harness.rows[0].content)).toBe(contentSnapshot);
+    expect(view.state).toBe('applied');
+    expect(view.applicable).toBe(false);
+    expect(view.calibration!.decision).toEqual({
+      decision: 'applied',
+      reason: null,
+      decidedAt: NOW_OPEN.toISOString(),
+    });
+  });
+
+  it('recusa nova decisão com CALIBRATION_DECIDED e não cria outra Calibração para a mesma semana 1', async () => {
+    const row = calibrationRow(
+      '01900000-0000-7000-8000-000000000087',
+      'plan-cal-week1',
+    );
+    const harness = calibrationHarness({ calibrations: [row] });
+
+    await harness.service.decideCalibration(
+      'user-1',
+      row.id,
+      'applied',
+      undefined,
+      NOW_OPEN,
+    );
+    harness.calibrationRepository.create.mockClear();
+
+    for (const decision of ['applied', 'rejected']) {
+      const err = await catchError(() =>
+        harness.service.decideCalibration(
+          'user-1',
+          row.id,
+          decision,
+          undefined,
+          NOW_OPEN,
+        ),
+      );
+      expect(err.getStatus()).toBe(400);
+      expect(err.getResponse()).toMatchObject({
+        code: 'CALIBRATION_DECIDED',
+      });
+    }
+
+    const view = await harness.service.getCalibration('user-1', NOW_OPEN);
+    expect(view.state).toBe('applied');
+    expect(view.calibration!.id).toBe(row.id);
+    expect(harness.rows).toHaveLength(1);
+    expect(harness.calibrationRepository.create).not.toHaveBeenCalled();
+  });
+
+  it('persiste applied/decidedAt como aceite da métrica e rejected como rejeição', async () => {
+    const appliedRow = calibrationRow(
+      '01900000-0000-7000-8000-000000000088',
+      'plan-cal-week1',
+    );
+    const appliedHarness = calibrationHarness({ calibrations: [appliedRow] });
+    await appliedHarness.service.decideCalibration(
+      'user-1',
+      appliedRow.id,
+      'applied',
+      undefined,
+      NOW_OPEN,
+    );
+    expect(appliedHarness.rows[0]).toMatchObject({
+      status: 'applied',
+      decidedAt: NOW_OPEN,
+      decisionReason: null,
+    });
+
+    const rejectedRow = calibrationRow(
+      '01900000-0000-7000-8000-000000000089',
+      'plan-cal-week1',
+    );
+    const rejectedHarness = calibrationHarness({
+      calibrations: [rejectedRow],
+    });
+    await rejectedHarness.service.decideCalibration(
+      'user-1',
+      rejectedRow.id,
+      'rejected',
+      'motivo da recusa',
+      NOW_OPEN,
+    );
+    expect(rejectedHarness.rows[0]).toMatchObject({
+      status: 'rejected',
+      decidedAt: NOW_OPEN,
+      decisionReason: 'motivo da recusa',
+    });
+  });
+
+  it('aborta a aplicação sem alterar sessões nem gravar decisão em erro de regra', async () => {
+    const ageProfile = makeCalibrationProfile({ age: 13 });
+    const week2Sessions = defaultWeek2Sessions().map((session) =>
+      session.id === 'w2-dom'
+        ? {
+            ...session,
+            type: 'recovery',
+            plannedDistance: 15000,
+            completed: true,
+            notes: 'concluída volumosa',
+          }
+        : session,
+    );
+    const row = calibrationRow(
+      '01900000-0000-7000-8000-000000000090',
+      'plan-cal-week1',
+    );
+    const harness = calibrationHarness({
+      calibrations: [row],
+      plans: makeCalibrationPlans({ week2Sessions }),
+      profile: ageProfile,
+    });
+    const plansSnapshot = JSON.stringify(harness.plans);
+
+    const err = await catchError(() =>
+      harness.service.decideCalibration(
+        'user-1',
+        row.id,
+        'applied',
+        undefined,
+        NOW_OPEN,
+      ),
+    );
+
+    expect(err.getStatus()).toBe(400);
+    expect(err.getResponse()).toMatchObject({ code: 'AGE_POLICY' });
+    expect(typeof err.getResponse().message).toBe('string');
+    expect(err.getResponse().message.length).toBeGreaterThan(0);
+    expect(JSON.stringify(harness.plans)).toBe(plansSnapshot);
+    expect(harness.rows[0]).toMatchObject({
+      status: 'partial',
+      decidedAt: null,
+      decisionReason: null,
+    });
+    expect(harness.transactionSessionRepository.save).not.toHaveBeenCalled();
+    expect(harness.transactionPlanRepository.save).not.toHaveBeenCalled();
+
+    const notReadyRow = calibrationRow(
+      '01900000-0000-7000-8000-000000000091',
+      'plan-cal-week1',
+      { status: 'failed', content: null, inputHash: null },
+    );
+    const notReadyHarness = calibrationHarness({
+      calibrations: [notReadyRow],
+    });
+    const notReadySnapshot = JSON.stringify(notReadyHarness.plans);
+    const notReadyErr = await catchError(() =>
+      notReadyHarness.service.decideCalibration(
+        'user-1',
+        notReadyRow.id,
+        'applied',
+        undefined,
+        NOW_OPEN,
+      ),
+    );
+    expect(notReadyErr.getResponse()).toMatchObject({
+      code: 'CALIBRATION_NOT_READY',
+    });
+    expect(JSON.stringify(notReadyHarness.plans)).toBe(notReadySnapshot);
+    expect(notReadyHarness.rows[0].status).toBe('failed');
+  });
+
+  it('devolve CALIBRATION_NOT_APPLICABLE para plano ou sessão alvo concorrente/inexistente', async () => {
+    const row = calibrationRow(
+      '01900000-0000-7000-8000-000000000092',
+      'plan-cal-week1',
+    );
+
+    const onlyWeek1 = calibrationHarness({
+      calibrations: [row],
+      plans: makeCalibrationPlans().slice(0, 1),
+    });
+    const onlyWeek1Err = await catchError(() =>
+      onlyWeek1.service.decideCalibration(
+        'user-1',
+        row.id,
+        'applied',
+        undefined,
+        NOW_OPEN,
+      ),
+    );
+    expect(onlyWeek1Err.getStatus()).toBe(400);
+    expect(onlyWeek1Err.getResponse()).toMatchObject({
+      code: 'CALIBRATION_NOT_APPLICABLE',
+    });
+    expect(onlyWeek1.rows[0].status).toBe('partial');
+
+    const concurrent = calibrationHarness({ calibrations: [row] });
+    const originalFindOne =
+      concurrent.transactionPlanRepository.findOne.getMockImplementation()!;
+    concurrent.transactionPlanRepository.findOne.mockImplementation(
+      async (query: any) => {
+        if (query?.where?.id === 'plan-cal-week2') return null;
+        return originalFindOne(query);
+      },
+    );
+    const concurrentSnapshot = JSON.stringify(concurrent.plans);
+    const concurrentErr = await catchError(() =>
+      concurrent.service.decideCalibration(
+        'user-1',
+        row.id,
+        'applied',
+        undefined,
+        NOW_OPEN,
+      ),
+    );
+    expect(concurrentErr.getResponse()).toMatchObject({
+      code: 'CALIBRATION_NOT_APPLICABLE',
+    });
+    expect(JSON.stringify(concurrent.plans)).toBe(concurrentSnapshot);
+    expect(concurrent.rows[0].status).toBe('partial');
+
+    const vanishedSessionRow = calibrationRow(
+      '01900000-0000-7000-8000-000000000093',
+      'plan-cal-week1',
+      {
+        content: {
+          summary: 'proposta antiga',
+          changes: {
+            paces: { before: PACES, after: PACES },
+            weeks: [
+              {
+                weekStart: WEEK2_DATE.toISOString(),
+                plannedKmBefore: 30,
+                plannedKmAfter: 31,
+                longRunKmBefore: 8,
+                longRunKmAfter: 8,
+                sessions: [
+                  {
+                    sessionId: 'sessao-que-sumiu',
+                    day: 'Seg',
+                    type: 'easy',
+                    before: {
+                      type: 'easy',
+                      day: 'Seg',
+                      plannedDistance: 4000,
+                      plannedPace: 420,
+                      notes: 'antiga',
+                    },
+                    after: {
+                      type: 'easy',
+                      day: 'Seg',
+                      plannedDistance: 5000,
+                      plannedPace: 410,
+                      notes: 'nova',
+                    },
+                    changes: { plannedDistance: 5000 },
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+    );
+    const vanished = calibrationHarness({
+      calibrations: [vanishedSessionRow],
+    });
+    const vanishedSnapshot = JSON.stringify(vanished.plans);
+    const vanishedErr = await catchError(() =>
+      vanished.service.decideCalibration(
+        'user-1',
+        vanishedSessionRow.id,
+        'applied',
+        undefined,
+        NOW_OPEN,
+      ),
+    );
+    expect(vanishedErr.getResponse()).toMatchObject({
+      code: 'CALIBRATION_NOT_APPLICABLE',
+    });
+    expect(JSON.stringify(vanished.plans)).toBe(vanishedSnapshot);
+    expect(vanished.rows[0].status).toBe('partial');
+
+    const noTargetsSessions = defaultWeek2Sessions().map((session) => ({
+      ...session,
+      completed: session.type !== 'rest',
+    }));
+    const noTargets = calibrationHarness({
+      calibrations: [row],
+      plans: makeCalibrationPlans({ week2Sessions: noTargetsSessions }),
+    });
+    const noTargetsErr = await catchError(() =>
+      noTargets.service.decideCalibration(
+        'user-1',
+        row.id,
+        'applied',
+        undefined,
+        NOW_OPEN,
+      ),
+    );
+    expect(noTargetsErr.getResponse()).toMatchObject({
+      code: 'CALIBRATION_NOT_APPLICABLE',
+    });
+    expect(noTargets.rows[0].status).toBe('partial');
+  });
+
   it('rejeita decision/reason inválidos com INVALID_CALIBRATION_DECISION', async () => {
     const row = calibrationRow(
       '01900000-0000-7000-8000-000000000071',
@@ -4451,9 +5275,11 @@ describe('TrainingPlansService — Calibração do plano (F07-T05)', () => {
     );
 
     const invalidCases: Array<[unknown, unknown]> = [
-      ['applied', undefined],
       ['outra', undefined],
       [undefined, undefined],
+      ['applied', 123],
+      ['applied', null],
+      ['applied', 'x'.repeat(501)],
       ['rejected', 123],
       ['rejected', null],
       ['rejected', 'x'.repeat(501)],

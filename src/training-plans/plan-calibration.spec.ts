@@ -4,6 +4,7 @@ import { PlanCalibration } from './entities/plan-calibration.entity';
 import { TrainingPlan } from './entities/training-plan.entity';
 import {
   applyCalibrationAgePolicy,
+  applyCalibrationDiffToPlan,
   buildCalibrationInputHash,
   buildCalibrationMissingEvidence,
   buildPlanCalibrationContent,
@@ -11,6 +12,7 @@ import {
   isCalibrationTargetSession,
   type CalibrationSessionLike,
   type PlanCalibrationPaces,
+  type PlanCalibrationWeekDiff,
 } from './plan-calibration';
 
 describe('PlanCalibration', () => {
@@ -367,6 +369,325 @@ describe('plan-calibration helper', () => {
     expect(weeklyNonRaceTotal).toBeLessThanOrEqual(20000);
     // `race` não é cortada pela guarda nem pelo encaixe de volume.
     expect(adjusted[2].plannedDistance).toBe(42000);
+  });
+
+  it('aplica o diff preservando campos não alterados e mantém notas fora do diff', () => {
+    const matchedAt = new Date(2026, 8, 10, 10, 0, 0);
+    const original: Array<CalibrationSessionLike & Record<string, unknown>> = [
+      {
+        ...session('w2-a', {
+          day: 'Qua',
+          dayOrder: 2,
+          type: 'easy',
+          plannedDistance: 6000,
+          plannedPace: 380,
+          notes: 'nota original',
+          completed: false,
+        }),
+        planId: 'plan-w2',
+        activityId: 'act-1',
+        actualDistance: 6100,
+        actualPace: 375,
+        actualMovingTime: 2288,
+        matchScore: 0.9,
+        matchMethod: 'auto',
+        matchedAt,
+        adjusted: true,
+        adjustmentNote: 'ajuste',
+      },
+      session('w2-b', {
+        day: 'Sex',
+        dayOrder: 4,
+        type: 'tempo',
+        plannedDistance: 5000,
+        plannedPace: 350,
+        notes: 'antiga',
+      }),
+      session('w2-rest', {
+        day: 'Dom',
+        dayOrder: 6,
+        type: 'rest',
+        plannedDistance: 0,
+        plannedPace: 0,
+        notes: 'descanso',
+      }),
+    ];
+    const weekDiff: PlanCalibrationWeekDiff = {
+      weekStart: '2026-09-14',
+      plannedKmBefore: 11,
+      plannedKmAfter: 12.4,
+      longRunKmBefore: 0,
+      longRunKmAfter: 0,
+      sessions: [
+        {
+          sessionId: 'w2-a',
+          day: 'Qua',
+          type: 'easy',
+          before: {
+            type: 'easy',
+            day: 'Qua',
+            plannedDistance: 6000,
+            plannedPace: 380,
+            notes: 'nota original',
+          },
+          after: {
+            type: 'easy',
+            day: 'Qua',
+            plannedDistance: 6400,
+            plannedPace: 370,
+            notes: 'nota original',
+          },
+          changes: { plannedDistance: 6400, plannedPace: 370 },
+        },
+        {
+          sessionId: 'w2-b',
+          day: 'Sex',
+          type: 'tempo',
+          before: {
+            type: 'tempo',
+            day: 'Sex',
+            plannedDistance: 5000,
+            plannedPace: 350,
+            notes: 'antiga',
+          },
+          after: {
+            type: 'tempo',
+            day: 'Sex',
+            plannedDistance: 5000,
+            plannedPace: 350,
+            notes: 'nova',
+          },
+          changes: { notes: 'nova' },
+        },
+      ],
+    };
+
+    const result = applyCalibrationDiffToPlan(
+      { weekStart: '2026-09-14', frozenAt: null },
+      original,
+      weekDiff,
+    );
+
+    expect(result.sessions).toHaveLength(3);
+    expect(result.sessions.find((item) => item.id === 'w2-a')).toMatchObject({
+      planId: 'plan-w2',
+      day: 'Qua',
+      dayOrder: 2,
+      type: 'easy',
+      completed: false,
+      activityId: 'act-1',
+      actualDistance: 6100,
+      actualPace: 375,
+      actualMovingTime: 2288,
+      matchScore: 0.9,
+      matchMethod: 'auto',
+      matchedAt,
+      adjusted: true,
+      adjustmentNote: 'ajuste',
+      plannedDistance: 6400,
+      plannedPace: 370,
+      notes: 'nota original',
+    });
+    expect(result.sessions.find((item) => item.id === 'w2-b')).toMatchObject({
+      plannedDistance: 5000,
+      plannedPace: 350,
+      notes: 'nova',
+    });
+    expect(result.sessions.find((item) => item.id === 'w2-rest')).toMatchObject(
+      { plannedDistance: 0, plannedPace: 0, notes: 'descanso' },
+    );
+    expect(result.changedSessions.map((item) => item.id).sort()).toEqual([
+      'w2-a',
+      'w2-b',
+    ]);
+    expect(result.missingSessionIds).toEqual([]);
+    expect(result.plannedWeeklyKm).toBe(6400 + 5000);
+    // As sessões originais não são mutadas.
+    expect(original[0].plannedDistance).toBe(6000);
+    expect(original[0].notes).toBe('nota original');
+  });
+
+  it('aplica idade e guarda de salto no estado final sem tocar em semana 1, passado, concluídas ou congeladas', () => {
+    const thursday = new Date(2026, 8, 17, 12, 0, 0); // qui, 17/09/2026
+    const weekOneStart = '2026-09-07';
+    const weekOnePlan = {
+      weekStart: '2026-09-07',
+      frozenAt: null,
+      sessions: [
+        session('w1', {
+          completed: true,
+          plannedDistance: 5000,
+          plannedPace: 380,
+        }),
+      ],
+    };
+    const past = session('w2-past', {
+      day: 'Seg',
+      dayOrder: 0,
+      plannedDistance: 5000,
+      plannedPace: 380,
+      notes: 'passado',
+    });
+    const completed = session('w2-completed', {
+      day: 'Ter',
+      dayOrder: 1,
+      type: 'interval',
+      completed: true,
+      plannedDistance: 7000,
+      plannedPace: 330,
+      notes: 'feito',
+    });
+    const rest = session('w2-rest', {
+      day: 'Qua',
+      dayOrder: 2,
+      type: 'rest',
+      plannedDistance: 0,
+      plannedPace: 0,
+    });
+    const race = session('w2-race', {
+      day: 'Dom',
+      dayOrder: 6,
+      type: 'race',
+      plannedDistance: 10000,
+      plannedPace: 300,
+      notes: 'prova',
+    });
+    const easy = session('w2-easy', {
+      day: 'Qui',
+      dayOrder: 3,
+      type: 'easy',
+      plannedDistance: 9000,
+      plannedPace: 380,
+      notes: 'leve',
+    });
+    const longRun = session('w2-long', {
+      day: 'Sáb',
+      dayOrder: 5,
+      type: 'long_run',
+      plannedDistance: 18000,
+      plannedPace: 400,
+      notes: 'longão',
+    });
+    const weekTwoPlan = {
+      weekStart: '2026-09-14',
+      frozenAt: null,
+      sessions: [past, completed, rest, easy, race, longRun],
+    };
+    const frozenPlan = {
+      weekStart: '2026-09-21',
+      frozenAt: new Date(2026, 8, 19, 10, 0, 0),
+      sessions: [
+        session('w3', {
+          day: 'Sex',
+          dayOrder: 4,
+          type: 'easy',
+          plannedDistance: 5000,
+          plannedPace: 380,
+          notes: 'congelada',
+        }),
+      ],
+    };
+    const policy = {
+      guardReferenceKm: 8,
+      ageMaxLongRunKm: 6,
+      ageMaxWeeklyKm: 20,
+    };
+    const proposedSessions = applyCalibrationAgePolicy(
+      [
+        { ...easy, plannedDistance: 9000, plannedPace: 370 },
+        { ...longRun, plannedDistance: 18000, plannedPace: 390 },
+      ],
+      policy,
+    );
+    const proposed = new Map([
+      [
+        'w2-easy',
+        {
+          day: 'Qui',
+          type: 'easy',
+          plannedDistance: proposedSessions[0].plannedDistance,
+          plannedPace: 370,
+          notes: 'leve nova',
+        },
+      ],
+      [
+        'w2-long',
+        {
+          day: 'Sáb',
+          type: 'long_run',
+          plannedDistance: proposedSessions[1].plannedDistance,
+          plannedPace: 390,
+          notes: 'longão novo',
+        },
+      ],
+    ]);
+    const content = buildPlanCalibrationContent({
+      weekOneStart,
+      now: thursday,
+      pacesBefore: {
+        easy: 380,
+        recovery: 420,
+        threshold: 350,
+        interval: 330,
+        rep: 310,
+        goal: 345,
+      },
+      pacesAfter: {
+        easy: 370,
+        recovery: 410,
+        threshold: 340,
+        interval: 320,
+        rep: 300,
+        goal: 335,
+      },
+      plans: [weekOnePlan, weekTwoPlan, frozenPlan],
+      proposed,
+    });
+
+    expect(content.changes.weeks).toHaveLength(1);
+    const weekDiff = content.changes.weeks[0];
+    const result = applyCalibrationDiffToPlan(
+      weekTwoPlan,
+      weekTwoPlan.sessions,
+      weekDiff,
+    );
+
+    const appliedLong = result.sessions.find((item) => item.id === 'w2-long')!;
+    expect(appliedLong.plannedDistance).toBeLessThanOrEqual(6000);
+    expect(appliedLong.plannedPace).toBe(390);
+    expect(appliedLong.notes).toBe('longão novo');
+    const appliedEasy = result.sessions.find((item) => item.id === 'w2-easy')!;
+    expect(appliedEasy.plannedPace).toBe(370);
+    expect(appliedEasy.notes).toBe('leve nova');
+
+    for (const untouched of ['w2-past', 'w2-completed', 'w2-rest', 'w2-race']) {
+      const original = weekTwoPlan.sessions.find(
+        (item) => item.id === untouched,
+      )!;
+      expect(result.sessions.find((item) => item.id === untouched)).toEqual(
+        original,
+      );
+    }
+    expect(weekOnePlan.sessions[0]).toMatchObject({
+      plannedDistance: 5000,
+      plannedPace: 380,
+      completed: true,
+    });
+    expect(result.plannedWeeklyKm).toBe(
+      result.sessions
+        .filter((item) => item.type !== 'rest')
+        .reduce((sum, item) => sum + item.plannedDistance, 0),
+    );
+
+    const frozenResult = applyCalibrationDiffToPlan(
+      frozenPlan,
+      frozenPlan.sessions,
+      weekDiff,
+    );
+    expect(frozenResult.sessions).toEqual(frozenPlan.sessions);
+    expect(frozenResult.changedSessions).toEqual([]);
+
+    expect(proposedSessions[1].plannedDistance).toBeLessThanOrEqual(6000);
   });
 
   it('gera resumo determinístico em pt-BR', () => {
