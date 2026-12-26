@@ -51,10 +51,14 @@ export interface RecentActivitySummary {
   melhoresTemposRecentes: RecentActivitySummaryBestEffort[];
 }
 
+export const EMPTY_RECENT_ACTIVITY_SUMMARY: RecentActivitySummary = {
+  corridas: [],
+  melhoresTemposRecentes: [],
+};
+
 export interface RecentActivitySummaryInput {
   activities: Activity[];
   now?: Date;
-  recentBestEfforts?: RecentBestEffort[] | null;
   profile?: { recentBestEfforts?: RecentBestEffort[] | null } | null;
 }
 
@@ -75,10 +79,7 @@ function activityDate(activity: Activity): Date | undefined {
 }
 
 function isRun(activity: Activity): boolean {
-  return (
-    RUN_SPORTS.includes(activity.sport_type) ||
-    RUN_SPORTS.includes(activity.type)
-  );
+  return RUN_SPORTS.includes(activity.sport_type ?? activity.type);
 }
 
 function valueOrAbsent(
@@ -88,9 +89,9 @@ function valueOrAbsent(
 }
 
 function summarizeLaps(
-  activity: Activity,
+  laps: Activity['laps'],
 ): RecentActivitySummaryLaps | RecentActivityAbsent {
-  const valid = (activity.laps ?? []).filter(
+  const valid = (laps ?? []).filter(
     (lap) =>
       !!lap &&
       Number.isFinite(lap.distance) &&
@@ -131,7 +132,7 @@ function summarizeRun(activity: Activity): RecentActivitySummaryRun {
 
   return {
     data: date ? localDateString(date) : RECENT_ACTIVITY_ABSENT,
-    nome: activity.name,
+    nome: activity.name?.trim() || RECENT_ACTIVITY_ABSENT,
     distanciaKm,
     tempoSegundos,
     paceSegKm,
@@ -140,7 +141,7 @@ function summarizeRun(activity: Activity): RecentActivitySummaryRun {
     elevacaoM: valueOrAbsent(activity.total_elevation_gain),
     cadencia: valueOrAbsent(activity.average_cadence),
     esforcoRelativo: valueOrAbsent(activity.suffer_score),
-    voltas: summarizeLaps(activity),
+    voltas: summarizeLaps(activity.laps),
   };
 }
 
@@ -186,8 +187,7 @@ export function buildRecentActivitySummary(
     )
     .slice(0, RECENT_ACTIVITY_LIMIT);
 
-  const providedEfforts =
-    input.profile?.recentBestEfforts ?? input.recentBestEfforts;
+  const providedEfforts = input.profile?.recentBestEfforts;
   const efforts =
     providedEfforts != null
       ? providedEfforts

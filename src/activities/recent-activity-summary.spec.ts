@@ -105,10 +105,28 @@ describe('buildRecentActivitySummary', () => {
       moving_time: 2800,
       laps: [{ distance: 0, moving_time: 100, elapsed_time: 100 }],
     });
+    const empty = run({
+      id: 'empty',
+      activityStravaId: 2,
+      name: ' ',
+      distance: 0,
+      moving_time: 0,
+      start_date_local: new Date(2026, 11, 19, 7, 0, 0),
+    });
 
     const summary = buildRecentActivitySummary({
-      activities: [activity],
-      profile: { recentBestEfforts: [] },
+      activities: [activity, empty],
+      profile: {
+        recentBestEfforts: [
+          {
+            distanceKm: 3,
+            timeSeconds: 960,
+            paceSecondsPerKm: 320,
+            source: 'benchmark',
+            achievedAt: null,
+          },
+        ],
+      },
       now: NOW,
     });
 
@@ -121,7 +139,14 @@ describe('buildRecentActivitySummary', () => {
     expect(item.voltas).toBe(RECENT_ACTIVITY_ABSENT);
     expect(RECENT_ACTIVITY_ABSENT).toBe('ausente');
 
-    const serialized = JSON.stringify(item);
+    const withoutBasics = summary.corridas[1];
+    expect(withoutBasics.nome).toBe(RECENT_ACTIVITY_ABSENT);
+    expect(withoutBasics.distanciaKm).toBe(RECENT_ACTIVITY_ABSENT);
+    expect(withoutBasics.tempoSegundos).toBe(RECENT_ACTIVITY_ABSENT);
+    expect(withoutBasics.paceSegKm).toBe(RECENT_ACTIVITY_ABSENT);
+    expect(summary.melhoresTemposRecentes[0].data).toBe(RECENT_ACTIVITY_ABSENT);
+
+    const serialized = JSON.stringify(summary);
     expect(serialized).not.toContain('null');
     expect(serialized).not.toMatch(/leve|favorável/i);
   });
@@ -157,9 +182,18 @@ describe('buildRecentActivitySummary', () => {
       start_date_local: new Date(2026, 11, 25, 8, 0, 0),
       start_date: new Date(2026, 11, 25, 8, 0, 0),
     });
+    const mixed = run({
+      id: 'mixed',
+      activityStravaId: 102,
+      name: 'Misto',
+      type: 'Run',
+      sport_type: 'Ride',
+      start_date_local: new Date(2026, 11, 25, 9, 0, 0),
+      start_date: new Date(2026, 11, 25, 9, 0, 0),
+    });
 
     const summary = buildRecentActivitySummary({
-      activities: [...recent, old, ride],
+      activities: [...recent, old, ride, mixed],
       profile: { recentBestEfforts: [] },
       now: NOW,
     });
@@ -169,6 +203,7 @@ describe('buildRecentActivitySummary', () => {
     expect(summary.corridas[9].nome).toBe('Corrida 9');
     expect(summary.corridas.map((item) => item.nome)).not.toContain('Antiga');
     expect(summary.corridas.map((item) => item.nome)).not.toContain('Pedal');
+    expect(summary.corridas.map((item) => item.nome)).not.toContain('Misto');
   });
 
   it('mapeia origem laps, corrida_inteira e benchmark', () => {

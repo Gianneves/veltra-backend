@@ -1,5 +1,8 @@
 import type { Activity } from 'src/activities/entities/activity.entity';
-import type { RecentActivitySummary } from 'src/activities/recent-activity-summary';
+import {
+  EMPTY_RECENT_ACTIVITY_SUMMARY,
+  type RecentActivitySummary,
+} from 'src/activities/recent-activity-summary';
 import type { Goal } from 'src/goals/entities/goal.entity';
 import { checkupAdvice, planAgeAdjustment } from 'src/health/age-policy';
 import type {
@@ -195,12 +198,7 @@ export function buildActivityInsightContext({
   lines.push('');
   lines.push('Resumo rico de corridas recentes (JSON):');
   lines.push(
-    JSON.stringify(
-      recentActivitySummary ?? {
-        corridas: [],
-        melhoresTemposRecentes: [],
-      },
-    ),
+    JSON.stringify(recentActivitySummary ?? EMPTY_RECENT_ACTIVITY_SUMMARY),
   );
 
   return lines.join('\n');

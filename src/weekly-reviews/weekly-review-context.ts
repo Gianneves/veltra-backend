@@ -1,6 +1,9 @@
 import { createHash } from 'crypto';
 import type { Activity } from 'src/activities/entities/activity.entity';
-import type { RecentActivitySummary } from 'src/activities/recent-activity-summary';
+import {
+  EMPTY_RECENT_ACTIVITY_SUMMARY,
+  type RecentActivitySummary,
+} from 'src/activities/recent-activity-summary';
 import { RUN_SPORTS } from 'src/activities/run-sports';
 import type { BestEffort, Trophy } from 'src/achievements/achievement-rules';
 import type { CoachProposal } from 'src/ai/ai.service';
@@ -616,10 +619,8 @@ export function buildWeeklyReviewContext(
       recomendacao: alert.recommendation,
     })),
     conquistas: input.achievements,
-    resumoRicoDeCorridasRecentes: input.recentActivitySummary ?? {
-      corridas: [],
-      melhoresTemposRecentes: [],
-    },
+    resumoRicoDeCorridasRecentes:
+      input.recentActivitySummary ?? EMPTY_RECENT_ACTIVITY_SUMMARY,
     proximasSemanas: [...proposalWeeks.entries()].map(
       ([weekStart, targets]) => ({
         inicio: dateOnly(weekStart),

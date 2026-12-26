@@ -54,11 +54,11 @@ export class UsersService {
 
     const activities = (await this.stravaService.fetchAllActivities(
       user.accessToken,
-    )) as Activity[];
+    )) as Array<Activity & { id: number }>;
 
     for (const act of activities) {
       const createActivityDto: CreateActivityDto = {
-        activityStravaId: act.id as number,
+        activityStravaId: act.id,
         elapsed_time: act.elapsed_time,
         moving_time: act.moving_time,
         name: act.name,
@@ -69,7 +69,7 @@ export class UsersService {
         total_elevation_gain: act.total_elevation_gain ?? undefined,
         average_cadence: act.average_cadence ?? undefined,
         average_speed: act.average_speed ?? undefined,
-        startDate: act.start_date as unknown as Date | undefined,
+        startDate: act.start_date ? new Date(act.start_date) : undefined,
         average_heartrate: act.average_heartrate ?? undefined,
         max_heartrate: act.max_heartrate ?? undefined,
         max_watts: act.max_watts ?? undefined,
