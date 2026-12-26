@@ -1,6 +1,13 @@
 import { BadRequestException } from '@nestjs/common';
 import { TrainingPlansService } from './training-plans.service';
 import { qualityMainScale, resolvePhase } from './workout-library';
+import {
+  calculateVdot,
+  fallbackPacesForLevel,
+  resolveThreeKmEquivalent,
+} from './recent-evidence';
+import { countQualitySessions } from './training-session-state';
+import { TRAINING_SESSION_TYPES } from './dto/update-training-session.dto';
 import { TrainingPattern, emptyTrainingPattern } from './training-pattern';
 import { Goal } from 'src/goals/entities/goal.entity';
 import type { Activity } from 'src/activities/entities/activity.entity';
@@ -39,31 +46,96 @@ function makeGoal(overrides: Partial<Goal> = {}): Goal {
 }
 
 function makeProfile(overrides: Partial<AthleteProfile> = {}): AthleteProfile {
+  const hasData = overrides.hasData ?? true;
+  const recentWeeklyKm = overrides.recentWeeklyKm ?? (hasData ? 40 : 0);
+  const peakWeeklyKm = overrides.peakWeeklyKm ?? (hasData ? 45 : 0);
+  const longestRunKm = overrides.longestRunKm ?? (hasData ? 16 : 0);
+  const recentForm = overrides.recentForm ?? {
+    windowStart: '2026-08-23T03:00:00.000Z',
+    windowEnd: '2026-09-13T03:00:00.000Z',
+    weeks: 3,
+    hasData,
+    runs: hasData ? 9 : 0,
+    weeklyKm: recentWeeklyKm,
+    peakWeeklyKm,
+    runsPerWeek: overrides.runsPerWeek ?? (hasData ? 4 : 0),
+    longestKm: longestRunKm,
+  };
+
   return {
     level: 'intermediate',
-    hasData: true,
-    recentWeeklyKm: 40,
-    peakWeeklyKm: 45,
+    hasData,
+    recentWeeklyKm,
+    peakWeeklyKm,
     typicalWeeklyKm: 45,
-    longestRunKm: 16,
+    longestRunKm,
     longestRunPace: 370,
     bestShortPace: 334,
     bestMediumPace: 348,
     bestLongPace: 365,
     runsPerWeek: 4,
     pattern: emptyTrainingPattern(),
-    recentForm: {
-      windowStart: '2026-08-23T03:00:00.000Z',
-      windowEnd: '2026-09-13T03:00:00.000Z',
-      weeks: 3,
-      hasData: false,
-      runs: 0,
-      weeklyKm: 0,
-      peakWeeklyKm: 0,
-      runsPerWeek: 0,
-      longestKm: 0,
-    },
+    recentBestEfforts: hasData
+      ? [
+          {
+            distanceKm: 3,
+            timeSeconds: 1020,
+            paceSecondsPerKm: 340,
+            source: 'laps',
+            achievedAt: '2026-09-08T12:00:00.000Z',
+          },
+          {
+            distanceKm: 5,
+            timeSeconds: 1700,
+            paceSecondsPerKm: 340,
+            source: 'laps',
+            achievedAt: '2026-09-08T12:00:00.000Z',
+          },
+          {
+            distanceKm: 10,
+            timeSeconds: 3500,
+            paceSecondsPerKm: 350,
+            source: 'laps',
+            achievedAt: '2026-09-01T12:00:00.000Z',
+          },
+        ]
+      : [],
+    recentLongest90dKm: longestRunKm,
+    referenceLongestKm: longestRunKm,
+    recentForm,
     ...overrides,
+    recentForm,
+    recentBestEfforts:
+      overrides.recentBestEfforts ??
+      (overrides.hasData === false
+        ? []
+        : hasData
+          ? [
+              {
+                distanceKm: 3,
+                timeSeconds: 1020,
+                paceSecondsPerKm: 340,
+                source: 'laps',
+                achievedAt: '2026-09-08T12:00:00.000Z',
+              },
+              {
+                distanceKm: 5,
+                timeSeconds: 1700,
+                paceSecondsPerKm: 340,
+                source: 'laps',
+                achievedAt: '2026-09-08T12:00:00.000Z',
+              },
+              {
+                distanceKm: 10,
+                timeSeconds: 3500,
+                paceSecondsPerKm: 350,
+                source: 'laps',
+                achievedAt: '2026-09-01T12:00:00.000Z',
+              },
+            ]
+          : []),
+    recentLongest90dKm: overrides.recentLongest90dKm ?? longestRunKm,
+    referenceLongestKm: overrides.referenceLongestKm ?? longestRunKm,
   };
 }
 
@@ -611,23 +683,27 @@ describe('TrainingPlansService', () => {
     }
   });
 
-  it('usa o pace de tiro observado no histórico', async () => {
+  it('deriva os paces do VDOT dos Melhores tempos recentes e não do pace de tiro do padrão', async () => {
     const goal = makeGoal({ targetDistance: 10000 });
     const profile = makeProfile();
     const pattern = makePattern({
+      easyPace: 300,
       typicalQuality: {
         interval: {
           count: 10,
           km: 9,
           pace: 350,
-          repPace: 300,
+          repPace: 250,
           reps: ['800m'],
         },
       },
     });
 
     const { plans: baselinePlans } = await generate(goal, profile);
-    const { plans } = await generate(goal, makeProfile({ pattern }));
+    const { plans } = await generate(
+      goal,
+      makeProfile({ pattern, pattern: { ...pattern, easyPace: 300 } }),
+    );
 
     const relevant = (session: TrainingSession) =>
       session.type === 'interval' &&
@@ -636,16 +712,14 @@ describe('TrainingPlansService', () => {
     const baselineIntervals = allSessions(baselinePlans).filter(relevant);
     const intervals = allSessions(plans).filter(relevant);
 
+    const baselineRace = raceSession(baselinePlans)!;
+    const race = raceSession(plans)!;
     expect(baselineIntervals.length).toBeGreaterThan(0);
     expect(intervals.length).toBeGreaterThan(0);
-
-    for (const session of intervals) {
-      expect(session.plannedPace).toBeLessThanOrEqual(330);
-    }
-
-    expect(
-      Math.min(...baselineIntervals.map((s) => s.plannedPace)),
-    ).toBeGreaterThan(330);
+    expect(race.plannedPace).toBe(baselineRace.plannedPace);
+    expect(Math.min(...intervals.map((s) => s.plannedPace))).toBeGreaterThan(
+      290,
+    );
   });
 
   it('ajusta o volume da qualidade ao histórico e explica a estrutura', async () => {
@@ -786,7 +860,8 @@ describe('TrainingPlansService', () => {
     });
     const pattern = makePattern({
       longRun: { km: 17, pace: 380 },
-      easyKm: 8,
+      easyKm: 6,
+      qualityPerWeek: 1,
       typicalQuality: {
         interval: {
           count: 12,
@@ -806,7 +881,8 @@ describe('TrainingPlansService', () => {
     });
 
     const { plans } = await generate(goal, profile);
-    const repeats = allSessions(plans)
+    const nonTaperPlans = plans.slice(0, -2);
+    const repeats = allSessions(nonTaperPlans)
       .filter((session) => session.type === 'interval')
       .map(
         (session) =>
@@ -816,7 +892,7 @@ describe('TrainingPlansService', () => {
       .map(Number);
 
     expect(repeats.length).toBeGreaterThan(0);
-    expect(repeats).toContain(6);
+    expect(Math.min(...repeats)).toBeGreaterThanOrEqual(6);
     expect(repeats.some((reps) => reps > 6)).toBe(true);
   });
 
@@ -853,6 +929,8 @@ describe('TrainingPlansService', () => {
     });
     const pattern = makePattern({
       easyKm: 8,
+      qualityPerWeek: 1,
+      longRun: { km: 12, pace: 380 },
       typicalQuality: {
         interval: {
           count: 12,
@@ -1000,7 +1078,7 @@ describe('TrainingPlansService', () => {
     );
   });
 
-  it('usa o teste de 3 km quando não há corridas nas últimas 3 semanas', async () => {
+  it('ignora o teste de 3 km declarado quando não há forma recente', async () => {
     const goal = makeGoal({ targetDistance: 21097, threeKmTime: 1260 });
     const profile = makeProfile({
       hasData: false,
@@ -1012,16 +1090,18 @@ describe('TrainingPlansService', () => {
       bestLongPace: undefined,
       runsPerWeek: 0,
       pattern: emptyTrainingPattern(),
-      threeKm: { time: 1260, pace: 420, level: 'beginner' },
+      threeKm: undefined,
     });
 
     const { planRepository, plans } = await generate(goal, profile);
     const sessions = allSessions(plans).filter((s) => s.type !== 'rest');
 
-    expect(allCoachNotes(planRepository)).toContain(
-      'Sem corridas nas últimas 3 semanas',
-    );
+    expect(allCoachNotes(planRepository)).toContain('base conservadora');
+    expect(allCoachNotes(planRepository)).not.toContain('teste de 3 km');
     expect(sessions.length).toBeGreaterThan(0);
+    const interval = sessions.find((s) => s.type === 'interval');
+    // Fallback conservador de intermediate (295 s/km) + ajuste do treino.
+    expect(interval?.plannedPace).toBeGreaterThanOrEqual(285);
   });
 
   it('aplica foco, notas do plano e dicas sem mudar distância, pace, dia, tipo ou conclusão', async () => {
@@ -1117,6 +1197,369 @@ describe('TrainingPlansService', () => {
     expect(withNullReview.sessionRepository.update).not.toHaveBeenCalled();
     expect(planFocusUpdates(withNullReview.planRepository)).toHaveLength(0);
     expect(planState(second.plans)).toEqual(before);
+  });
+
+  it('usa os Melhores tempos recentes na geração e ignora o Benchmark declarado', async () => {
+    const profile = makeProfile({
+      level: 'intermediate',
+      recentWeeklyKm: 30,
+      peakWeeklyKm: 35,
+      longestRunKm: 12,
+      recentBestEfforts: [
+        {
+          distanceKm: 5,
+          timeSeconds: 1300,
+          paceSecondsPerKm: 260,
+          source: 'laps',
+          achievedAt: '2026-09-08T12:00:00.000Z',
+        },
+      ],
+    });
+    const declaredSlow = await generate(
+      makeGoal({ targetDistance: 10000, threeKmTime: 1800 }),
+      profile,
+    );
+    const declaredFast = await generate(
+      makeGoal({ targetDistance: 10000, threeKmTime: 600 }),
+      profile,
+    );
+
+    const easyOf = (plans: TrainingPlan[]) =>
+      allSessions(plans).find((session) => session.type === 'easy')!
+        .plannedPace;
+    const raceOf = (plans: TrainingPlan[]) => raceSession(plans)!.plannedPace;
+
+    expect(easyOf(declaredSlow.plans)).toBe(easyOf(declaredFast.plans));
+    expect(raceOf(declaredSlow.plans)).toBe(raceOf(declaredFast.plans));
+    // VDOT de 5 km em 21:40 (260 s/km) puxa o pace de intervalo para bem
+    // abaixo do fallback conservador de intermediate (295 s/km).
+    const interval = allSessions(declaredSlow.plans).find(
+      (session) =>
+        session.type === 'interval' &&
+        !(session.notes ?? '').includes('pace da prova'),
+    );
+    expect(interval?.plannedPace).toBeLessThan(295);
+  });
+
+  it('sem forma recente usa o fallback conservador do nível', async () => {
+    const goal = makeGoal({ targetDistance: 21097, threeKmTime: 900 });
+    const profile = makeProfile({
+      level: 'intermediate',
+      hasData: false,
+      recentWeeklyKm: 0,
+      peakWeeklyKm: 0,
+      longestRunKm: 0,
+      recentBestEfforts: [],
+      threeKm: undefined,
+    });
+
+    const { plans } = await generate(goal, profile);
+    const expected = fallbackPacesForLevel('intermediate', {
+      targetDistanceMeters: goal.targetDistance,
+      totalWeeks: 12,
+    }).paces;
+    const easy = allSessions(plans).find((session) => session.type === 'easy');
+    const race = raceSession(plans);
+
+    expect(easy?.plannedPace).toBe(expected.easy);
+    expect(race?.plannedPace).toBe(expected.goal);
+  });
+
+  it('Benchmark inconsistente mantido por iniciante/novice força o fallback; intermediário usa o demonstrado', async () => {
+    const recentBest = {
+      distanceKm: 5,
+      timeSeconds: 2100,
+      paceSecondsPerKm: 420,
+      source: 'laps' as const,
+      achievedAt: '2026-09-08T12:00:00.000Z',
+    };
+    const equivalent = resolveThreeKmEquivalent(
+      calculateVdot(recentBest.distanceKm, recentBest.timeSeconds),
+    )!;
+    const declaredInconsistent = Math.round(equivalent * 0.9);
+    const makeEvidenceProfile = (level: 'novice' | 'intermediate') =>
+      makeProfile({
+        level,
+        recentWeeklyKm: 18,
+        peakWeeklyKm: 20,
+        longestRunKm: 8,
+        recentBestEfforts: [recentBest],
+      });
+
+    const novice = await generate(
+      makeGoal({
+        targetDistance: 10000,
+        threeKmTime: declaredInconsistent,
+      }),
+      makeEvidenceProfile('novice'),
+    );
+    const noviceFallback = fallbackPacesForLevel('novice', {
+      targetDistanceMeters: 10000,
+      totalWeeks: 12,
+    }).paces;
+    expect(
+      allSessions(novice.plans).find((session) => session.type === 'easy')
+        ?.plannedPace,
+    ).toBe(noviceFallback.easy);
+
+    const intermediate = await generate(
+      makeGoal({
+        targetDistance: 10000,
+        threeKmTime: declaredInconsistent,
+      }),
+      makeEvidenceProfile('intermediate'),
+    );
+    const intermediateFallback = fallbackPacesForLevel('intermediate', {
+      targetDistanceMeters: 10000,
+      totalWeeks: 12,
+    }).paces;
+    expect(
+      allSessions(intermediate.plans).find((session) => session.type === 'easy')
+        ?.plannedPace,
+    ).not.toBe(intermediateFallback.easy);
+  });
+
+  it('aplica política de idade e guarda de sessão única na geração', async () => {
+    const goal = makeGoal({
+      targetDistance: 10000,
+      targetDate: '2026-12-06T15:00:00.000Z',
+    });
+    const profile = makeProfile({
+      level: 'intermediate',
+      age: 12,
+      recentWeeklyKm: 18,
+      peakWeeklyKm: 20,
+      longestRunKm: 10,
+      recentLongest90dKm: 10,
+      referenceLongestKm: 10,
+    });
+
+    const { plans } = await generate(goal, profile);
+    const nonRaceSessions = allSessions(plans).filter(
+      (session) => session.type !== 'race' && session.type !== 'rest',
+    );
+
+    expect(nonRaceSessions.length).toBeGreaterThan(0);
+    for (const session of nonRaceSessions) {
+      expect(session.plannedDistance).toBeLessThanOrEqual(6000);
+    }
+    const interval = plans[0].sessions?.find(
+      (session) => session.type === 'interval',
+    );
+    if (interval) expect(interval.plannedDistance).toBeLessThanOrEqual(6000);
+
+    for (const plan of plans) {
+      expect(countQualitySessions(plan.sessions ?? [])).toBeLessThanOrEqual(1);
+      const nonRaceVolume = weekVolume(plan);
+      expect(nonRaceVolume).toBeLessThanOrEqual(20000 + 1);
+    }
+  });
+
+  it('mantém a qualidade principal em até 20% da semana', async () => {
+    const goal = makeGoal({ targetDistance: 21097 });
+    const profile = makeProfile({
+      recentWeeklyKm: 40,
+      peakWeeklyKm: 45,
+      longestRunKm: 18,
+      pattern: makePattern({
+        longRun: { km: 17, pace: 380 },
+        easyKm: 8,
+        typicalQuality: {
+          interval: {
+            count: 12,
+            km: 20,
+            pace: 345,
+            repPace: 300,
+            reps: ['1km'],
+            repSets: [{ count: 10, size: '1km', sizeKm: 1 }],
+          },
+        },
+      }),
+    });
+    const { plans } = await generate(goal, profile);
+    const taperStart = plans.length - 2;
+
+    for (let index = 0; index < taperStart; index++) {
+      const week = plans[index];
+      const weekKm = weekVolume(week) / 1000;
+      let hardKm = 0;
+      for (const session of week.sessions ?? []) {
+        if (session.type !== 'interval') continue;
+        const match = (session.notes ?? '').match(
+          /(\d+) repetições de ([\d.,]+)(km|m)/,
+        );
+        if (!match) continue;
+        const reps = Number(match[1]);
+        const size = Number(match[2].replace(',', '.'));
+        hardKm += match[3] === 'km' ? reps * size : (reps * size) / 1000;
+      }
+      expect(hardKm).toBeLessThanOrEqual(weekKm * 0.2 + 0.6);
+    }
+  });
+
+  it('gera benchmark na semana 1 no lugar da qualidade principal sem sessão extra', async () => {
+    const goal = makeGoal({ targetDistance: 10000, threeKmTime: 1200 });
+    const profile = makeProfile({
+      level: 'beginner',
+      hasData: false,
+      recentWeeklyKm: 0,
+      peakWeeklyKm: 0,
+      longestRunKm: 0,
+      recentBestEfforts: [],
+      bestShortPace: undefined,
+      bestMediumPace: undefined,
+      bestLongPace: undefined,
+      runsPerWeek: 0,
+    });
+
+    const { plans } = await generate(goal, profile);
+    const firstWeek = plans[0].sessions ?? [];
+    const benchmarks = firstWeek.filter(
+      (session) => session.type === 'benchmark',
+    );
+
+    expect(benchmarks).toHaveLength(1);
+    expect(benchmarks[0].plannedDistance).toBe(6500);
+    expect(benchmarks[0].plannedPace).toBe(340);
+    expect(benchmarks[0].notes).toContain('2 km de aquecimento leve');
+    expect(benchmarks[0].notes).toContain('3 km fortes');
+    expect(benchmarks[0].notes).toContain('1,5 km de desaquecimento leve');
+    expect(benchmarks[0].notes).toContain('Pace alvo: 5:40/km');
+    expect(benchmarks[0].notes).toContain('Z4');
+    expect(
+      firstWeek.filter((session) =>
+        ['interval', 'tempo', 'fartlek'].includes(session.type),
+      ),
+    ).toHaveLength(0);
+    expect(plans[0].plannedWeeklyKm).toBe(
+      firstWeek
+        .filter((session) => session.type !== 'rest')
+        .reduce((sum, session) => sum + session.plannedDistance, 0),
+    );
+    expect(plans[0].plannedWeeklyKm).toBeGreaterThanOrEqual(6500);
+    expect(
+      (plans[1].sessions ?? []).some((session) =>
+        ['interval', 'tempo', 'fartlek'].includes(session.type),
+      ),
+    ).toBe(true);
+  });
+
+  it('compõe benchmark com 4,5 km para 12–13 anos e omite abaixo de 12', async () => {
+    const goal = makeGoal({ targetDistance: 10000 });
+
+    const short = await generate(
+      goal,
+      makeProfile({
+        level: 'beginner',
+        hasData: false,
+        recentWeeklyKm: 0,
+        peakWeeklyKm: 0,
+        longestRunKm: 0,
+        recentBestEfforts: [],
+        age: 12,
+      }),
+    );
+    const shortBenchmark = (short.plans[0].sessions ?? []).find(
+      (session) => session.type === 'benchmark',
+    );
+    expect(shortBenchmark?.plannedDistance).toBe(4500);
+    expect(shortBenchmark?.notes).toContain('1 km de aquecimento leve');
+    expect(shortBenchmark?.notes).toContain('0,5 km de desaquecimento leve');
+
+    const omitted = await generate(
+      goal,
+      makeProfile({
+        level: 'beginner',
+        hasData: false,
+        recentWeeklyKm: 0,
+        peakWeeklyKm: 0,
+        longestRunKm: 0,
+        recentBestEfforts: [],
+        age: 11,
+      }),
+    );
+    expect(
+      (omitted.plans[0].sessions ?? []).some(
+        (session) => session.type === 'benchmark',
+      ),
+    ).toBe(false);
+    expect(
+      (omitted.plans[0].sessions ?? []).some((session) =>
+        ['interval', 'tempo', 'fartlek'].includes(session.type),
+      ),
+    ).toBe(true);
+  });
+
+  it('gera benchmark só para iniciante/novice com Benchmark inconsistente mantido', async () => {
+    const recentBest = {
+      distanceKm: 5,
+      timeSeconds: 2100,
+      paceSecondsPerKm: 420,
+      source: 'laps' as const,
+      achievedAt: '2026-09-08T12:00:00.000Z',
+    };
+    const equivalent = resolveThreeKmEquivalent(
+      calculateVdot(recentBest.distanceKm, recentBest.timeSeconds),
+    )!;
+    const declaredInconsistent = Math.round(equivalent * 0.9);
+    const makeProfileWithEvidence = (level: 'novice' | 'intermediate') =>
+      makeProfile({
+        level,
+        recentWeeklyKm: 18,
+        peakWeeklyKm: 20,
+        longestRunKm: 8,
+        recentBestEfforts: [recentBest],
+      });
+
+    const novice = await generate(
+      makeGoal({ targetDistance: 10000, threeKmTime: declaredInconsistent }),
+      makeProfileWithEvidence('novice'),
+    );
+    expect(
+      (novice.plans[0].sessions ?? []).filter(
+        (session) => session.type === 'benchmark',
+      ),
+    ).toHaveLength(1);
+
+    const intermediate = await generate(
+      makeGoal({ targetDistance: 10000, threeKmTime: declaredInconsistent }),
+      makeProfileWithEvidence('intermediate'),
+    );
+    expect(
+      (intermediate.plans[0].sessions ?? []).some(
+        (session) => session.type === 'benchmark',
+      ),
+    ).toBe(false);
+  });
+
+  it('mantém a qualidade secundária quando o benchmark substitui a principal', async () => {
+    const profile = makeProfile({
+      level: 'intermediate',
+      hasData: false,
+      recentWeeklyKm: 0,
+      peakWeeklyKm: 0,
+      longestRunKm: 0,
+      recentBestEfforts: [],
+      pattern: makePattern({ qualityPerWeek: 2 }),
+    });
+
+    const { plans } = await generate(
+      makeGoal({ targetDistance: 21097 }),
+      profile,
+    );
+    const firstWeek = plans[0].sessions ?? [];
+    expect(
+      firstWeek.filter((session) => session.type === 'benchmark'),
+    ).toHaveLength(1);
+    expect(
+      firstWeek.filter((session) =>
+        ['interval', 'tempo', 'fartlek'].includes(session.type),
+      ),
+    ).toHaveLength(1);
+  });
+
+  it('aceita o tipo benchmark no DTO de edição', () => {
+    expect(TRAINING_SESSION_TYPES).toContain('benchmark');
   });
 });
 
@@ -1872,6 +2315,35 @@ describe('updateSessionsBatch', () => {
     expect(store.get('a')?.type).toBe('interval');
     expect(store.get('b')?.type).toBe('fartlek');
   });
+
+  it('edita uma sessão para o tipo benchmark mantendo dia único e volume', async () => {
+    const { service, store, plan } = batchMocks([
+      {
+        id: 'bench',
+        day: 'Ter',
+        dayOrder: 1,
+        type: 'easy',
+        plannedDistance: 6500,
+        plannedPace: 340,
+      },
+      {
+        id: 'other',
+        day: 'Qui',
+        dayOrder: 3,
+        type: 'easy',
+        plannedDistance: 5000,
+        plannedPace: 360,
+      },
+    ]);
+
+    const updated = await service.updateSessionsBatch('plan-1', 'user-1', [
+      { sessionId: 'bench', type: 'benchmark' },
+    ]);
+
+    expect(updated[0]?.type).toBe('benchmark');
+    expect(store.get('bench')?.type).toBe('benchmark');
+    expect(plan.plannedWeeklyKm).toBe(11500);
+  });
 });
 
 describe('leitura de plano', () => {
@@ -2189,6 +2661,19 @@ describe('leitura de plano', () => {
     expect(await service.findCurrent('user-1')).toBeNull();
     expect(await service.findByWeek('user-1', offsetWeek(-1))).toBeNull();
     expect(planRepository.findOne).not.toHaveBeenCalled();
+  });
+
+  it('não recalcula paces de planos existentes na leitura', async () => {
+    const { service } = readMocks();
+
+    const plan = await service.findByWeek('user-1', weekStart.toISOString());
+
+    expect(
+      plan?.sessions?.find((session) => session.id === 'easy-1')?.plannedPace,
+    ).toBe(360);
+    expect(
+      plan?.sessions?.find((session) => session.id === 'tempo-1')?.plannedPace,
+    ).toBe(340);
   });
 });
 

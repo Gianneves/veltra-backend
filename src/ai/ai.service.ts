@@ -55,6 +55,10 @@ export interface WeeklyReviewResult {
   malformedProposals: boolean;
 }
 
+export interface GoalAssessmentResult {
+  summary: string;
+}
+
 export interface CoachProposal {
   session: number;
   changes: {
@@ -83,6 +87,7 @@ const ACTIVITY_MATCH_TIMEOUT_MS = 20000;
 const ACTIVITY_INSIGHT_TIMEOUT_MS = 30000;
 const COACH_REPLY_TIMEOUT_MS = 60000;
 const HEALTH_RISK_TIMEOUT_MS = 20000;
+const GOAL_ASSESSMENT_TIMEOUT_MS = 20000;
 
 const HEALTH_RISK_SYSTEM_PROMPT = `Você é o Veltra Coach, treinador de corrida experiente. Classifique o relato de desconforto do atleta em uma faixa de risco.
 Responda SOMENTE com JSON válido, sem markdown, no formato:
@@ -499,6 +504,36 @@ Regras: escolha apenas ids presentes em "candidatos"; prefira o candidato com ma
     );
   }
 
+  async generateGoalAssessment(
+    context: string,
+  ): Promise<GoalAssessmentResult | null> {
+    if (!this.isConfigured()) return null;
+
+    const messages: AiProviderMessage[] = [
+      {
+        role: 'system',
+        content: `Você é o Veltra Coach, treinador de corrida experiente. Redija a Avaliação do coach de uma Meta de corrida antes de o plano ser gerado.
+Responda SOMENTE com JSON válido, sem markdown, no formato:
+{"summary":"..."}
+Regras: português do Brasil, tom direto e crítico; resuma as evidências recentes (Melhores tempos recentes, Benchmark de 3 km, maior corrida demonstrada, volume/forma recente e nível) e cada inconsistência já calculada pelo servidor, explicando o risco e as duas saídas (usar o valor conservador ou manter o valor informado); use apenas os dados do contexto, não invente números nem altere valores conservadores, textos de referência ou limites; quando não houver inconsistência, diga que os dados estão coerentes e peça confirmação para gerar o plano; quando o contexto indicar ausência de dados recentes, explique que o plano começa conservador com uma Sessão de benchmark na primeira semana. Não prescreva tratamento médico.`,
+      },
+      { role: 'user', content: context },
+    ];
+
+    return this.invokeParsed(
+      'goal_assessment',
+      0.2,
+      {
+        contextLength: context.length,
+        hasHealthSignal: hasHealthSignal(context),
+      },
+      messages,
+      (text) => this.parseGoalAssessment(text),
+      GOAL_ASSESSMENT_TIMEOUT_MS,
+      'Erro ao gerar Avaliação da Meta com IA',
+    );
+  }
+
   async assessHealthRisk(context: string): Promise<HealthRisk | null> {
     if (!this.isConfigured()) return null;
 
@@ -516,6 +551,14 @@ Regras: escolha apenas ids presentes em "candidatos"; prefira o candidato com ma
       HEALTH_RISK_TIMEOUT_MS,
       'Erro ao classificar o relato com IA',
     );
+  }
+
+  private parseGoalAssessment(text: string): GoalAssessmentResult | null {
+    const parsed = this.parseJsonObject(text) as { summary?: unknown } | null;
+    const summary = parsed?.summary;
+    if (typeof summary !== 'string') return null;
+    const trimmed = summary.trim();
+    return trimmed.length > 0 ? { summary: trimmed } : null;
   }
 
   private parseHealthRisk(text: string): HealthRisk | null {

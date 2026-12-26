@@ -58,4 +58,8 @@ export class CreateGoalDto {
   @IsNumber()
   @IsOptional()
   daysPerWeek?: number;
+
+  @IsArray()
+  @IsOptional()
+  assessmentChoices?: unknown[];
 }

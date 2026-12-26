@@ -2,11 +2,16 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { Activity } from 'src/activities/entities/activity.entity';
+import { Goal } from 'src/goals/entities/goal.entity';
 import { AiService } from 'src/ai/ai.service';
 import { TrainingPlan } from './entities/training-plan.entity';
 import { TrainingSession } from './entities/training-session.entity';
 import { VolumeAdjustmentService } from './volume-adjustment.service';
 import { clearSessionMatchState } from './training-session-state';
+import {
+  BENCHMARK_RETRY_NOTE,
+  extractBenchmarkThreeKm,
+} from './recent-evidence';
 import {
   ActivityFeatures,
   ActivityShape,
@@ -46,6 +51,7 @@ const SHAPE_COMPAT: Record<string, Record<ActivityShape, number>> = {
   race: { interval: 0.2, long: 1, steady: 0.6 },
   recovery: { interval: 0.1, long: 0.5, steady: 0.95 },
   easy: { interval: 0.1, long: 0.5, steady: 0.95 },
+  benchmark: { interval: 0.9, long: 0.4, steady: 0.9 },
 };
 
 const MISMATCH_CAP = 0.35;
@@ -62,6 +68,8 @@ export class ActivityMatcherService {
     private readonly sessionRepository: Repository<TrainingSession>,
     @InjectRepository(Activity)
     private readonly activityRepository: Repository<Activity>,
+    @InjectRepository(Goal)
+    private readonly goalRepository: Repository<Goal>,
     private readonly aiService: AiService,
     private readonly volumeAdjustment: VolumeAdjustmentService,
   ) {}
@@ -197,7 +205,13 @@ export class ActivityMatcherService {
       bestShapeCompat >= 0.9 ? AUTO_MATCH_SHAPE_SCORE : AUTO_MATCH_SCORE;
 
     if (best.score >= autoThreshold && margin >= AUTO_MATCH_MARGIN) {
-      await this.linkSession(activity, best.session, 'auto', best.score);
+      await this.linkSession(
+        activity,
+        best.session,
+        'auto',
+        best.score,
+        userId,
+      );
       return {
         matched: true,
         sessionId: best.session.id,
@@ -222,6 +236,7 @@ export class ActivityMatcherService {
             candidate.session,
             'ai',
             candidate.score,
+            userId,
           );
           return {
             matched: true,
@@ -298,7 +313,7 @@ export class ActivityMatcherService {
     }
 
     await this.unlinkSessionsForActivity(activity.id, userId);
-    await this.linkSession(activity, session, 'manual', null);
+    await this.linkSession(activity, session, 'manual', null, userId);
 
     return session;
   }
@@ -308,6 +323,7 @@ export class ActivityMatcherService {
     session: TrainingSession,
     method: 'auto' | 'ai' | 'manual',
     score: number | null,
+    userId: string,
   ): Promise<void> {
     // O pareamento automático já ignora descanso; esta guarda impede que
     // qualquer caminho futuro grave vínculo em descanso.
@@ -333,6 +349,66 @@ export class ActivityMatcherService {
         'Erro ao ajustar volume da semana:',
         (err as Error).message,
       );
+    }
+
+    if (session.type === 'benchmark') {
+      try {
+        await this.applyBenchmarkResult(activity, session, userId);
+      } catch (err) {
+        console.error(
+          'Erro ao aplicar resultado da Sessão de benchmark:',
+          (err as Error).message,
+        );
+      }
+    }
+  }
+
+  private async applyBenchmarkResult(
+    activity: Activity,
+    session: TrainingSession,
+    userId: string,
+  ): Promise<void> {
+    const plan =
+      session.plan ??
+      (await this.planRepository.findOne({
+        where: { id: session.planId, userId },
+      }));
+    const goalId = plan?.goalId;
+    if (!goalId) return;
+
+    const goal = await this.goalRepository.findOne({
+      where: { id: goalId, userId },
+    });
+    if (!goal) return;
+
+    const extracted = extractBenchmarkThreeKm(activity);
+    const now = new Date();
+
+    if (extracted) {
+      goal.threeKmTime = extracted.timeSeconds;
+      goal.threeKmVerifiedAt = now;
+      goal.benchmarkRetryAt = null;
+      await this.goalRepository.save(goal);
+
+      if (session.notes?.includes(BENCHMARK_RETRY_NOTE)) {
+        session.notes = session.notes
+          .replace(BENCHMARK_RETRY_NOTE, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        await this.sessionRepository.save(session);
+      }
+      return;
+    }
+
+    goal.benchmarkRetryAt = now;
+    await this.goalRepository.save(goal);
+
+    const existing = session.notes ?? '';
+    if (!existing.includes(BENCHMARK_RETRY_NOTE)) {
+      session.notes = existing
+        ? `${existing} ${BENCHMARK_RETRY_NOTE}`
+        : BENCHMARK_RETRY_NOTE;
+      await this.sessionRepository.save(session);
     }
   }
 

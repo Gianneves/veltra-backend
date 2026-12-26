@@ -3,6 +3,8 @@ import { Activity } from 'src/activities/entities/activity.entity';
 import { ActivityMatcherService } from './activity-matcher.service';
 import type { TrainingPlan } from './entities/training-plan.entity';
 import type { TrainingSession } from './entities/training-session.entity';
+import type { Goal } from 'src/goals/entities/goal.entity';
+import { BENCHMARK_RETRY_NOTE } from './recent-evidence';
 
 function makeLaps(paces: number[][]) {
   return paces.flat().map((pace, index) => ({
@@ -52,6 +54,7 @@ function createService(options?: {
   aiPick?: { sessionId: string; reason?: string } | null;
   linkPlan?: TrainingPlan | null;
   activity?: Activity | null;
+  goal?: Goal | null;
 }) {
   const planRepository = {
     find: jest.fn(() => Promise.resolve(options?.plans ?? [])),
@@ -98,6 +101,10 @@ function createService(options?: {
       },
     ),
   };
+  const goalRepository = {
+    findOne: jest.fn(() => Promise.resolve(options?.goal ?? null)),
+    save: jest.fn((goal: Goal) => Promise.resolve(goal)),
+  };
   const aiService = {
     classifyActivityMatch: jest.fn(() =>
       Promise.resolve(options?.aiPick ?? null),
@@ -111,6 +118,7 @@ function createService(options?: {
     planRepository as any,
     sessionRepository as any,
     activityRepository as any,
+    goalRepository as any,
     aiService as any,
     volumeAdjustment as any,
   );
@@ -120,6 +128,7 @@ function createService(options?: {
     planRepository,
     sessionRepository,
     activityRepository,
+    goalRepository,
     aiService,
     volumeAdjustment,
   };
@@ -704,6 +713,190 @@ describe('ActivityMatcherService', () => {
       expect(otherSession.activityId).toBe('activity-1');
       expect(otherSession.completed).toBe(true);
       expect(sessionRepository.save).toHaveBeenCalledWith([ownSession]);
+    });
+  });
+
+  describe('Sessão de benchmark', () => {
+    const weekStart = new Date(2026, 8, 14);
+
+    function benchmarkSession(overrides: Partial<TrainingSession> = {}) {
+      return makeSession({
+        id: 'session-benchmark',
+        day: 'Ter',
+        dayOrder: 1,
+        type: 'benchmark',
+        plannedDistance: 6500,
+        plannedPace: 300,
+        notes:
+          'Sessão de benchmark: 2 km de aquecimento leve + 3 km fortes no pace de intervalo + 1,5 km de desaquecimento leve.',
+        completed: false,
+        activityId: null,
+        ...overrides,
+      });
+    }
+
+    function benchmarkPlan(session: TrainingSession): TrainingPlan {
+      return {
+        id: 'plan-1',
+        userId: 'user-1',
+        goalId: 'goal-1',
+        weekStart: weekStart.toISOString(),
+        sessions: [session],
+      } as TrainingPlan;
+    }
+
+    it('extrai o trecho de 3 km ao vincular benchmark e grava o Benchmark verificado', async () => {
+      const session = benchmarkSession();
+      const plan = benchmarkPlan(session);
+      const goal = {
+        id: 'goal-1',
+        userId: 'user-1',
+        threeKmTime: 1200,
+        threeKmVerifiedAt: null,
+        benchmarkRetryAt: new Date('2026-09-01T10:00:00.000Z'),
+      } as Goal;
+      const activity = makeActivity({
+        user: { id: 'user-1' } as never,
+        distance: 6500,
+        moving_time: 2400,
+        laps: [
+          { distance: 2000, moving_time: 600, elapsed_time: 600 },
+          { distance: 3100, moving_time: 930, elapsed_time: 930 },
+          { distance: 1400, moving_time: 870, elapsed_time: 870 },
+        ],
+      });
+      const { service, goalRepository, sessionRepository } = createService({
+        linkPlan: plan,
+        goal,
+        activity,
+      });
+
+      await service.linkActivityToSession(
+        'user-1',
+        'plan-1',
+        'session-benchmark',
+        'activity-1',
+      );
+
+      expect(session.completed).toBe(true);
+      expect(session.activityId).toBe('activity-1');
+      expect(goal.threeKmTime).toBe(900);
+      expect(goal.threeKmVerifiedAt).toBeInstanceOf(Date);
+      expect(goal.benchmarkRetryAt).toBeNull();
+      expect(goalRepository.save).toHaveBeenCalledWith(goal);
+      expect(sessionRepository.save).toHaveBeenCalledWith(session);
+    });
+
+    it('vincula benchmark pelo caminho automático e atualiza o Benchmark verificado', async () => {
+      const session = benchmarkSession({
+        day: 'Ter',
+        dayOrder: 1,
+      });
+      const plan = benchmarkPlan(session);
+      const goal = {
+        id: 'goal-1',
+        userId: 'user-1',
+        threeKmTime: 1200,
+      } as Goal;
+      const activity = makeActivity({
+        user: { id: 'user-1' } as never,
+        name: 'Benchmark 3km',
+        distance: 6500,
+        moving_time: 2550,
+        laps: [
+          { distance: 3500, moving_time: 1350, elapsed_time: 1350 },
+          { distance: 3000, moving_time: 900, elapsed_time: 900 },
+        ],
+      });
+      const { service, goalRepository } = createService({
+        plans: [plan],
+        linkPlan: plan,
+        goal,
+      });
+
+      const result = await service.matchActivity('user-1', activity);
+
+      expect(result.matched).toBe(true);
+      expect(session.type).toBe('benchmark');
+      expect(session.completed).toBe(true);
+      expect(goal.threeKmTime).toBe(900);
+      expect(goal.threeKmVerifiedAt).toBeInstanceOf(Date);
+      expect(goalRepository.save).toHaveBeenCalled();
+    });
+
+    it('sem trecho de 3 km preserva o Benchmark, grava retry e anexa a nota fixa', async () => {
+      const session = benchmarkSession();
+      const plan = benchmarkPlan(session);
+      const goal = {
+        id: 'goal-1',
+        userId: 'user-1',
+        threeKmTime: 1200,
+        threeKmVerifiedAt: null,
+        benchmarkRetryAt: null,
+      } as Goal;
+      const activity = makeActivity({
+        user: { id: 'user-1' } as never,
+        distance: 8000,
+        moving_time: 3200,
+        laps: [],
+      });
+      const { service, goalRepository } = createService({
+        linkPlan: plan,
+        goal,
+        activity,
+      });
+
+      await service.linkActivityToSession(
+        'user-1',
+        'plan-1',
+        'session-benchmark',
+        'activity-1',
+      );
+
+      expect(goal.threeKmTime).toBe(1200);
+      expect(goal.threeKmVerifiedAt).toBeNull();
+      expect(goal.benchmarkRetryAt).toBeInstanceOf(Date);
+      expect(session.completed).toBe(true);
+      expect(session.activityId).toBe('activity-1');
+      expect(session.notes).toContain(BENCHMARK_RETRY_NOTE);
+      expect(goalRepository.save).toHaveBeenCalledWith(goal);
+    });
+
+    it('sucesso posterior limpa benchmarkRetryAt e a orientação', async () => {
+      const session = benchmarkSession({
+        notes: `Sessão de benchmark. ${BENCHMARK_RETRY_NOTE}`,
+      });
+      const plan = benchmarkPlan(session);
+      const goal = {
+        id: 'goal-1',
+        userId: 'user-1',
+        threeKmTime: 1200,
+        threeKmVerifiedAt: null,
+        benchmarkRetryAt: new Date('2026-09-16T10:00:00.000Z'),
+      } as Goal;
+      const activity = makeActivity({
+        user: { id: 'user-1' } as never,
+        distance: 3000,
+        moving_time: 900,
+        laps: [],
+      });
+      const { service } = createService({
+        linkPlan: plan,
+        goal,
+        activity,
+      });
+
+      await service.linkActivityToSession(
+        'user-1',
+        'plan-1',
+        'session-benchmark',
+        'activity-1',
+      );
+
+      expect(goal.threeKmTime).toBe(900);
+      expect(goal.threeKmVerifiedAt).toBeInstanceOf(Date);
+      expect(goal.benchmarkRetryAt).toBeNull();
+      expect(session.notes).toBe('Sessão de benchmark.');
     });
   });
 });

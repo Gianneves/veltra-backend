@@ -132,7 +132,7 @@ export class VolumeAdjustmentService {
 
       if (this.sessionDate(plan, item) < today) continue;
 
-      if (item.type === 'race') {
+      if (item.type === 'race' || item.type === 'benchmark') {
         remainingM += item.plannedDistance ?? 0;
         continue;
       }

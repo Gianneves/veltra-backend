@@ -4,6 +4,16 @@ import { TrainingPlan } from 'src/training-plans/entities/training-plan.entity';
 import { TrainingSession } from 'src/training-plans/entities/training-session.entity';
 import { WeeklyReview } from 'src/weekly-reviews/entities/weekly-review.entity';
 import { TrainingPlansService } from 'src/training-plans/training-plans.service';
+import type {
+  AthleteProfile,
+  RecentForm,
+} from 'src/training-plans/athlete-profile.service';
+import { emptyTrainingPattern } from 'src/training-plans/training-pattern';
+import {
+  calculateVdot,
+  resolveThreeKmEquivalent,
+} from 'src/training-plans/recent-evidence';
+import { GOAL_ASSESSMENT_FALLBACK_SUMMARY } from './goal-assessment';
 
 interface DbState {
   goals: Goal[];
@@ -173,6 +183,8 @@ function createService(initial: DbState) {
     db.goalRepository as any,
     {} as any,
     trainingPlansService,
+    {} as any,
+    {} as any,
   );
   return { db, service };
 }
@@ -321,5 +333,322 @@ describe('GoalsService.delete', () => {
       expect((error as { getStatus: () => number }).getStatus()).toBe(404);
       expect(db.state).toEqual(initial);
     }
+  });
+});
+
+function makeRecentForm(overrides: Partial<RecentForm> = {}): RecentForm {
+  return {
+    windowStart: '2026-08-30T03:00:00.000Z',
+    windowEnd: '2026-09-20T03:00:00.000Z',
+    weeks: 3,
+    hasData: false,
+    runs: 0,
+    weeklyKm: 0,
+    peakWeeklyKm: 0,
+    runsPerWeek: 0,
+    longestKm: 0,
+    ...overrides,
+  };
+}
+
+function makeProfile(overrides: Partial<AthleteProfile> = {}): AthleteProfile {
+  return {
+    level: 'beginner',
+    hasData: false,
+    recentWeeklyKm: 0,
+    peakWeeklyKm: 0,
+    typicalWeeklyKm: 0,
+    longestRunKm: 0,
+    runsPerWeek: 0,
+    pattern: emptyTrainingPattern(),
+    recentForm: makeRecentForm(),
+    recentBestEfforts: [],
+    recentLongest90dKm: 0,
+    referenceLongestKm: 0,
+    ...overrides,
+  };
+}
+
+function goalSetup(profile: AthleteProfile, existingGoal?: Goal) {
+  const goalRepository = {
+    findOne: jest.fn(() => Promise.resolve(existingGoal ?? null)),
+    create: jest.fn((data: Partial<Goal>) => ({
+      ...data,
+      id: 'goal-new',
+    })),
+    save: jest.fn((goal: Goal) => Promise.resolve(goal)),
+  };
+  const milestoneRepository = {
+    create: jest.fn((data: Record<string, unknown>) => ({
+      ...data,
+    })),
+    save: jest.fn((items: unknown[]) => Promise.resolve(items)),
+  };
+  const trainingPlansService = {
+    regenerateFromGoal: jest.fn(() => Promise.resolve({ plans: [] })),
+    hasCompletedSessions: jest.fn(() => Promise.resolve(false)),
+    deletePlansForGoal: jest.fn(),
+  };
+  const athleteProfileService = {
+    build: jest.fn(() => Promise.resolve(profile)),
+  };
+  const aiService = {
+    generateGoalAssessment: jest.fn(() =>
+      Promise.resolve({ summary: 'Resumo do coach em pt-BR.' }),
+    ),
+  };
+  const service = new GoalsService(
+    goalRepository as any,
+    milestoneRepository as any,
+    trainingPlansService as any,
+    athleteProfileService as any,
+    aiService as any,
+  );
+  return {
+    service,
+    goalRepository,
+    milestoneRepository,
+    trainingPlansService,
+    athleteProfileService,
+    aiService,
+  };
+}
+
+const baseGoalDto = {
+  title: 'Meia maratona',
+  targetDistance: 21097,
+  targetDate: '2026-12-20T12:00:00.000Z',
+  discipline: 'Corrida de rua',
+  threeKmTime: 1200,
+  runDays: ['Seg', 'Ter', 'Qui', 'Sex'],
+  longRunDay: 'Sex',
+  daysPerWeek: 4,
+};
+
+describe('GoalsService.assess', () => {
+  it('avalia sem gravar a Meta e devolve evidências e inconsistências', async () => {
+    const { service, goalRepository, aiService, athleteProfileService } =
+      goalSetup(
+        makeProfile({
+          level: 'novice',
+          recentForm: makeRecentForm({
+            hasData: true,
+            runs: 9,
+            runsPerWeek: 3,
+          }),
+        }),
+      );
+
+    const result = await service.assess('user-1', baseGoalDto);
+
+    expect(goalRepository.create).not.toHaveBeenCalled();
+    expect(goalRepository.save).not.toHaveBeenCalled();
+    expect(athleteProfileService.build).toHaveBeenCalledWith(
+      'user-1',
+      expect.objectContaining({ id: 'preview', targetDistance: 21097 }),
+      expect.any(Date),
+      { recentOnly: true },
+    );
+    expect(aiService.generateGoalAssessment).toHaveBeenCalledTimes(1);
+    expect(result.coachAvailable).toBe(true);
+    expect(result.summary).toBe('Resumo do coach em pt-BR.');
+    expect(result.evidence.level).toBe('novice');
+    expect(typeof result.evidence.weeksToGoal).toBe('number');
+    expect(Array.isArray(result.inconsistencies)).toBe(true);
+  });
+
+  it('devolve 404 ASSESSMENT_GOAL_NOT_FOUND para goalId ausente ou de outro atleta', async () => {
+    const { service, goalRepository, aiService } = goalSetup(
+      makeProfile(),
+      undefined,
+    );
+
+    const error: unknown = await service
+      .assess('user-1', { ...baseGoalDto, goalId: 'goal-other' })
+      .catch((caught: unknown) => caught);
+
+    expect((error as { getStatus: () => number }).getStatus()).toBe(404);
+    expect(
+      (error as { getResponse: () => { code: string } }).getResponse().code,
+    ).toBe('ASSESSMENT_GOAL_NOT_FOUND');
+    expect(goalRepository.findOne).toHaveBeenCalledWith({
+      where: { id: 'goal-other', userId: 'user-1' },
+      relations: ['milestones'],
+    });
+    expect(aiService.generateGoalAssessment).not.toHaveBeenCalled();
+  });
+
+  it('cai no resumo fixo quando o coach está indisponível mantendo as verificações', async () => {
+    const profile = makeProfile({
+      level: 'novice',
+      recentForm: makeRecentForm({ hasData: true, runsPerWeek: 2.4 }),
+    });
+    const { service, aiService } = goalSetup(profile);
+    aiService.generateGoalAssessment.mockResolvedValueOnce(null);
+
+    const result = await service.assess('user-1', {
+      ...baseGoalDto,
+      runDays: ['Seg', 'Ter', 'Qui', 'Sex'],
+      longRunDay: 'Sex',
+    });
+
+    expect(result.coachAvailable).toBe(false);
+    expect(result.summary).toBe(GOAL_ASSESSMENT_FALLBACK_SUMMARY);
+    expect(
+      result.inconsistencies.some((item) => item.code === 'TRAINING_DAYS'),
+    ).toBe(true);
+  });
+});
+
+describe('GoalsService.create e update com Avaliação', () => {
+  it('aplica o conservador por padrão, respeita keep e regenera o plano', async () => {
+    const equivalent = resolveThreeKmEquivalent(calculateVdot(5, 1500))!;
+    const declaredFast = Math.floor(equivalent * 0.95) - 1;
+    const profile = makeProfile({
+      level: 'novice',
+      recentForm: makeRecentForm({
+        hasData: true,
+        runs: 9,
+        runsPerWeek: 2.4,
+      }),
+      recentBestEfforts: [
+        {
+          distanceKm: 5,
+          timeSeconds: 1500,
+          paceSecondsPerKm: 300,
+          source: 'laps',
+          achievedAt: '2026-09-10T12:00:00.000Z',
+        },
+      ],
+      recentLongest90dKm: 10,
+      recentLongest90dRun: {
+        distanceKm: 10,
+        timeSeconds: 3300,
+        achievedAt: '2026-09-10T12:00:00.000Z',
+      },
+    });
+    const { service, goalRepository, trainingPlansService } =
+      goalSetup(profile);
+
+    const saved = await service.create(
+      {
+        ...baseGoalDto,
+        threeKmTime: declaredFast,
+        longestRunDistance: 13000,
+        longestRunTime: 4000,
+        assessmentChoices: [{ code: 'TRAINING_DAYS', choice: 'keep' }],
+      },
+      'user-1',
+    );
+
+    expect(saved.threeKmTime).toBe(Math.round(equivalent));
+    expect(saved.longestRunDistance).toBe(10000);
+    expect(saved.longestRunTime).toBe(3300);
+    expect(saved.daysPerWeek).toBe(4);
+    expect(saved.runDays).toEqual(['Seg', 'Ter', 'Qui', 'Sex']);
+    expect(trainingPlansService.regenerateFromGoal).toHaveBeenCalledTimes(1);
+
+    const { service: service2, trainingPlansService: plans2 } =
+      goalSetup(profile);
+    const kept = await service2.create(
+      {
+        ...baseGoalDto,
+        threeKmTime: declaredFast,
+        longestRunDistance: 13000,
+        longestRunTime: 4000,
+        assessmentChoices: [{ code: 'LONGEST_RUN_DECLARED', choice: 'keep' }],
+      },
+      'user-1',
+    );
+
+    expect(kept.longestRunDistance).toBe(13000);
+    expect(kept.longestRunTime).toBe(4000);
+    expect(kept.threeKmTime).toBe(Math.round(equivalent));
+    expect(kept.daysPerWeek).toBe(3);
+    expect(kept.runDays).toEqual(['Seg', 'Ter', 'Sex']);
+    expect(plans2.regenerateFromGoal).toHaveBeenCalledTimes(1);
+    expect(goalRepository.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejeita assessmentChoices inválidas sem salvar nem regenerar', async () => {
+    const { service, goalRepository, trainingPlansService } =
+      goalSetup(makeProfile());
+
+    for (const choices of [
+      [{ code: 'UNKNOWN', choice: 'keep' }],
+      [{ code: 'TRAINING_DAYS', choice: 'other' }],
+    ]) {
+      const error: unknown = await service
+        .create({ ...baseGoalDto, assessmentChoices: choices }, 'user-1')
+        .catch((caught: unknown) => caught);
+
+      expect((error as { getStatus: () => number }).getStatus()).toBe(400);
+      expect(
+        (error as { getResponse: () => { code: string } }).getResponse().code,
+      ).toBe('INVALID_ASSESSMENT_CHOICE');
+    }
+
+    expect(goalRepository.create).not.toHaveBeenCalled();
+    expect(goalRepository.save).not.toHaveBeenCalled();
+    expect(trainingPlansService.regenerateFromGoal).not.toHaveBeenCalled();
+  });
+
+  it('salva e regenera sem inconsistências e sem persistir a Avaliação', async () => {
+    const { service, goalRepository, trainingPlansService, aiService } =
+      goalSetup(makeProfile());
+
+    const saved = await service.create(baseGoalDto, 'user-1');
+
+    expect(saved.title).toBe('Meia maratona');
+    expect(goalRepository.create).toHaveBeenCalledTimes(1);
+    const created = goalRepository.create.mock.calls[0][0] as Record<
+      string,
+      unknown
+    >;
+    expect(created).not.toHaveProperty('assessmentChoices');
+    expect(created).not.toHaveProperty('assessment');
+    expect(created).not.toHaveProperty('goalId');
+    expect(aiService.generateGoalAssessment).not.toHaveBeenCalled();
+    expect(trainingPlansService.regenerateFromGoal).toHaveBeenCalledTimes(1);
+  });
+
+  it('update aplica escolhas conservadoras antes de salvar e regenerar', async () => {
+    const existing = {
+      id: 'goal-1',
+      userId: 'user-1',
+      title: 'Meta',
+      targetDistance: 10000,
+      targetDate: '2026-12-20T12:00:00.000Z',
+      discipline: 'Rua',
+      currentProgress: 0,
+      status: 'active',
+      runDays: ['Seg', 'Ter', 'Qui', 'Sex'],
+      longRunDay: 'Sex',
+      daysPerWeek: 4,
+      threeKmTime: 1200,
+      milestones: [],
+    } as Goal;
+    const profile = makeProfile({
+      level: 'novice',
+      recentForm: makeRecentForm({
+        hasData: true,
+        runs: 9,
+        runsPerWeek: 2.4,
+      }),
+    });
+    const { service, goalRepository, trainingPlansService } = goalSetup(
+      profile,
+      existing,
+    );
+
+    const updated = await service.update('goal-1', 'user-1', {
+      runDays: ['Seg', 'Ter', 'Qui', 'Sex'],
+      longRunDay: 'Sex',
+    });
+
+    expect(updated?.runDays).toEqual(['Seg', 'Ter', 'Sex']);
+    expect(updated?.daysPerWeek).toBe(3);
+    expect(goalRepository.save).toHaveBeenCalledTimes(1);
+    expect(trainingPlansService.regenerateFromGoal).toHaveBeenCalledTimes(1);
   });
 });

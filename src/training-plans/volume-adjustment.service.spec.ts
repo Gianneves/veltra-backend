@@ -383,4 +383,40 @@ describe('VolumeAdjustmentService', () => {
     expect(easy.plannedDistance).toBe(9400);
     expect(other.plannedDistance).toBe(8000);
   });
+
+  it('não corta a Sessão de benchmark e corta as demais', async () => {
+    const { service, planRepository } = createService();
+    const benchmark = makeSession({
+      dayOrder: 3,
+      type: 'benchmark',
+      plannedDistance: 6500,
+      plannedPace: 300,
+    });
+    const easy = makeSession({
+      dayOrder: 4,
+      plannedDistance: 10000,
+    });
+    planRepository.findOne.mockResolvedValue(
+      makePlan([
+        makeSession({
+          dayOrder: 1,
+          completed: true,
+          actualDistance: 12000,
+        }),
+        benchmark,
+        easy,
+      ]),
+    );
+
+    await service.adjustForOvershoot({
+      ...trigger,
+      plannedDistance: 10000,
+      actualDistance: 12000,
+    });
+
+    expect(benchmark.plannedDistance).toBe(6500);
+    expect(benchmark.adjusted).toBeFalsy();
+    expect(easy.plannedDistance).toBeLessThan(10000);
+    expect(easy.adjusted).toBe(true);
+  });
 });

@@ -6,6 +6,7 @@ import type { Goal } from 'src/goals/entities/goal.entity';
 import { calculateAge, predictedMaxHeartRate } from 'src/health/age-policy';
 import { User } from 'src/users/entities/user.entity';
 import { buildActivityFeatures } from './activity-features';
+import { buildRecentEvidence, type RecentBestEffort } from './recent-evidence';
 import {
   TrainingPattern,
   buildTrainingPattern,
@@ -32,6 +33,10 @@ export interface ThreeKmTest {
   level: AthleteLevel;
 }
 
+export interface VerifiedBenchmark extends ThreeKmTest {
+  verifiedAt: string;
+}
+
 export interface AthleteProfile {
   level: AthleteLevel;
   hasData: boolean;
@@ -50,7 +55,16 @@ export interface AthleteProfile {
   runsPerWeek: number;
   pattern: TrainingPattern;
   recentForm: RecentForm;
+  recentBestEfforts: RecentBestEffort[];
+  recentLongest90dKm: number;
+  recentLongest90dRun?: {
+    distanceKm: number;
+    timeSeconds: number | null;
+    achievedAt: string | null;
+  };
+  referenceLongestKm: number;
   threeKm?: ThreeKmTest;
+  verifiedBenchmark?: VerifiedBenchmark;
 }
 
 const EFFORT_WINDOW_DAYS = 180;
@@ -122,9 +136,6 @@ export class AthleteProfileService {
     const longestRunKm = longest ? longest.distance / 1000 : 0;
     const longestRunPace = longest ? this.paceOf(longest) : undefined;
 
-    const goalLongestKm = goal?.longestRunDistance
-      ? goal.longestRunDistance / 1000
-      : 0;
     const weeklyTotals = this.weeklyTotals(basisRuns, now);
     const recentWeeklyKm = useRecent
       ? recentForm.weeklyKm
@@ -147,26 +158,66 @@ export class AthleteProfileService {
           )
         : emptyTrainingPattern();
 
-    const effectiveLongestKm = Math.max(longestRunKm, goalLongestKm);
-    const effectiveWeeklyKm = Math.max(recentWeeklyKm, goalLongestKm * 2.2);
-    const levelFromVolume = this.classify(
-      effectiveLongestKm,
-      effectiveWeeklyKm,
-    );
-    const threeKmLevel = this.classifyFromThreeKm(goal?.threeKmTime);
-    const threeKm =
-      goal?.threeKmTime && goal.threeKmTime > 0 && threeKmLevel
+    // Só o Benchmark verificado pela Sessão de benchmark entra como evidência.
+    // O declarado na Meta continua disponível para a Avaliação do coach, mas
+    // nunca eleva nível, volume ou paces.
+    const verifiedAt = goal?.threeKmVerifiedAt
+      ? new Date(goal.threeKmVerifiedAt)
+      : undefined;
+    const threeKmLevel =
+      goal?.threeKmTime && goal.threeKmTime > 0 && verifiedAt
+        ? this.classifyFromThreeKm(goal.threeKmTime)
+        : undefined;
+    const verifiedBenchmark: VerifiedBenchmark | undefined =
+      goal?.threeKmTime && goal.threeKmTime > 0 && threeKmLevel && verifiedAt
         ? {
             time: goal.threeKmTime,
             pace: this.round(goal.threeKmTime / 3, 1),
             level: threeKmLevel,
+            verifiedAt: verifiedAt.toISOString(),
           }
         : undefined;
-    const level = ignoreHistory
-      ? (threeKm?.level ?? levelFromVolume)
-      : threeKm
-        ? this.conservativeLevel(levelFromVolume, threeKm.level)
-        : levelFromVolume;
+    const threeKm = verifiedBenchmark
+      ? {
+          time: verifiedBenchmark.time,
+          pace: verifiedBenchmark.pace,
+          level: verifiedBenchmark.level,
+        }
+      : undefined;
+
+    const recentBestEfforts = buildRecentEvidence(
+      runs,
+      now,
+      verifiedBenchmark
+        ? {
+            timeSeconds: verifiedBenchmark.time,
+            verifiedAt: verifiedBenchmark.verifiedAt,
+          }
+        : undefined,
+    ).bestEfforts;
+
+    const longest90dRun = this.longestRunInWindow(runs, now, 90);
+    const recentLongest90dKm = longest90dRun
+      ? longest90dRun.distance / 1000
+      : 0;
+    const recentLongest90dRun = longest90dRun
+      ? {
+          distanceKm: this.round(recentLongest90dKm, 2),
+          timeSeconds: longest90dRun.moving_time,
+          achievedAt:
+            (
+              longest90dRun.start_date_local ?? longest90dRun.start_date
+            )?.toISOString() ?? null,
+        }
+      : undefined;
+    const longest30dKm = this.longestInWindow(runs, now, 30);
+    const referenceLongestKm =
+      longest30dKm > 0 ? longest30dKm : recentLongest90dKm;
+
+    const levelFromVolume = this.classify(longestRunKm, recentWeeklyKm);
+    const level = threeKm
+      ? this.conservativeLevel(levelFromVolume, threeKm.level)
+      : levelFromVolume;
     const maxHeartRate = runs.reduce(
       (best, run) =>
         run.max_heartrate && run.max_heartrate > best
@@ -197,8 +248,32 @@ export class AthleteProfileService {
           : this.runsPerWeek(runs, now),
       pattern,
       recentForm,
+      recentBestEfforts,
+      recentLongest90dKm: this.round(recentLongest90dKm, 2),
+      recentLongest90dRun,
+      referenceLongestKm: this.round(referenceLongestKm, 2),
       threeKm,
+      verifiedBenchmark,
     };
+  }
+
+  private longestRunInWindow(
+    runs: Activity[],
+    now: Date,
+    days: number,
+  ): Activity | undefined {
+    const since = this.daysAgo(now, days);
+    return runs.reduce<Activity | undefined>((best, run) => {
+      const date = run.start_date_local ?? run.start_date;
+      if (!date || date < since || date > now) return best;
+      if (!best || run.distance > best.distance) return run;
+      return best;
+    }, undefined);
+  }
+
+  private longestInWindow(runs: Activity[], now: Date, days: number): number {
+    const longest = this.longestRunInWindow(runs, now, days);
+    return longest ? longest.distance / 1000 : 0;
   }
 
   private recentWindowStart(now: Date): Date {

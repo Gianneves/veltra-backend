@@ -5,7 +5,36 @@ import { Goal } from './entities/goal.entity';
 import { Milestone } from './entities/milestone.entity';
 import { CreateGoalDto } from './dto/create-goal.dto';
 import { UpdateGoalDto } from './dto/update-goal.dto';
+import { AssessGoalDto } from './dto/assess-goal.dto';
 import { TrainingPlansService } from 'src/training-plans/training-plans.service';
+import { AthleteProfileService } from 'src/training-plans/athlete-profile.service';
+import { AiService } from 'src/ai/ai.service';
+import {
+  GOAL_ASSESSMENT_FALLBACK_SUMMARY,
+  applyAssessmentChoices,
+  evaluateGoalAssessment,
+  validateAssessmentChoices,
+  type GoalAssessmentDraft,
+} from './goal-assessment';
+
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+interface GoalDraft extends GoalAssessmentDraft {
+  title: string;
+  targetDistance: number;
+  targetDate: string;
+  discipline: string;
+  currentProgress: number;
+  status: string;
+  threeKmTime: number;
+  targetTime: number | null;
+  longestRunDistance?: number;
+  longestRunTime?: number;
+  runDays?: string[];
+  longRunDay?: string;
+  daysPerWeek: number;
+  startDate?: string | null;
+}
 
 @Injectable()
 export class GoalsService {
@@ -15,6 +44,8 @@ export class GoalsService {
     @InjectRepository(Milestone)
     private readonly milestoneRepository: Repository<Milestone>,
     private readonly trainingPlansService: TrainingPlansService,
+    private readonly athleteProfileService: AthleteProfileService,
+    private readonly aiService: AiService,
   ) {}
 
   async findAll(userId: string) {
@@ -32,19 +63,81 @@ export class GoalsService {
     });
   }
 
+  async assess(userId: string, dto: AssessGoalDto) {
+    const existing = dto.goalId
+      ? await this.goalRepository.findOne({
+          where: { id: dto.goalId, userId },
+          relations: ['milestones'],
+        })
+      : null;
+    if (dto.goalId && !existing) {
+      throw new NotFoundException({
+        code: 'ASSESSMENT_GOAL_NOT_FOUND',
+        message: 'Meta não encontrada para a avaliação.',
+      });
+    }
+
+    const draft = this.draftFromGoal(existing, dto);
+    const withMarker = this.withVerifiedMarker(existing, draft);
+    const { assessment } = await this.evaluateDraft(
+      userId,
+      existing,
+      withMarker,
+    );
+
+    let summary = GOAL_ASSESSMENT_FALLBACK_SUMMARY;
+    let coachAvailable = false;
+    try {
+      const result = await this.aiService.generateGoalAssessment(
+        assessment.context,
+      );
+      if (result?.summary) {
+        summary = result.summary;
+        coachAvailable = true;
+      }
+    } catch {
+      coachAvailable = false;
+    }
+
+    return {
+      coachAvailable,
+      summary,
+      evidence: assessment.evidence,
+      inconsistencies: assessment.inconsistencies,
+    };
+  }
+
   async create(createGoalDto: CreateGoalDto, userId: string) {
-    const startDate = this.normalizeOptionalDate(createGoalDto.startDate);
+    const choices = validateAssessmentChoices(createGoalDto.assessmentChoices);
+    const draft = this.draftFromGoal(null, createGoalDto);
+    const { assessment } = await this.evaluateDraft(userId, null, draft);
+    const adjusted = applyAssessmentChoices(
+      draft,
+      assessment.inconsistencies,
+      choices,
+    ) as GoalDraft;
+    const startDate = this.normalizeOptionalDate(adjusted.startDate);
 
     const goal = this.goalRepository.create({
-      ...createGoalDto,
+      title: adjusted.title,
+      targetDistance: adjusted.targetDistance,
+      targetDate: new Date(adjusted.targetDate).toISOString(),
       startDate,
-      userId,
-      targetDate: new Date(createGoalDto.targetDate).toISOString(),
+      discipline: adjusted.discipline ?? adjusted.title,
+      currentProgress: adjusted.currentProgress,
       status: 'active',
+      userId,
+      runDays: adjusted.runDays,
+      longRunDay: adjusted.longRunDay,
+      daysPerWeek: adjusted.daysPerWeek,
+      threeKmTime: adjusted.threeKmTime ?? 0,
+      targetTime: adjusted.targetTime ?? null,
+      longestRunDistance: adjusted.longestRunDistance,
+      longestRunTime: adjusted.longestRunTime,
     });
 
-    if (createGoalDto.runDays) {
-      goal.daysPerWeek = createGoalDto.runDays.length;
+    if (adjusted.runDays) {
+      goal.daysPerWeek = adjusted.runDays.length;
     }
 
     const savedGoal = await this.goalRepository.save(goal);
@@ -79,13 +172,41 @@ export class GoalsService {
   }
 
   async update(id: string, userId: string, updateGoalDto: UpdateGoalDto) {
+    const choices = validateAssessmentChoices(updateGoalDto.assessmentChoices);
     const goal = await this.findOne(id, userId);
     if (!goal) return null;
 
-    Object.assign(goal, updateGoalDto);
+    const draft = this.draftFromGoal(goal, updateGoalDto);
+    const withMarker = this.withVerifiedMarker(goal, draft);
+    const { assessment } = await this.evaluateDraft(userId, goal, withMarker);
+    const adjusted = applyAssessmentChoices(
+      withMarker,
+      assessment.inconsistencies,
+      choices,
+    ) as GoalDraft;
+
+    const nextVerifiedAt = this.verifiedMarkerFor(goal, adjusted);
+
+    goal.title = adjusted.title;
+    goal.targetDistance = adjusted.targetDistance;
+    goal.targetDate = new Date(adjusted.targetDate).toISOString();
     if ('startDate' in updateGoalDto) {
-      goal.startDate = this.normalizeOptionalDate(updateGoalDto.startDate);
+      goal.startDate = this.normalizeOptionalDate(adjusted.startDate);
     }
+    goal.discipline = adjusted.discipline;
+    goal.currentProgress = adjusted.currentProgress;
+    goal.status = adjusted.status;
+    goal.threeKmTime = adjusted.threeKmTime ?? 0;
+    goal.threeKmVerifiedAt = nextVerifiedAt;
+    goal.targetTime = adjusted.targetTime ?? null;
+    goal.longestRunDistance = adjusted.longestRunDistance;
+    goal.longestRunTime = adjusted.longestRunTime;
+    goal.runDays = adjusted.runDays;
+    goal.longRunDay = adjusted.longRunDay;
+    goal.daysPerWeek = adjusted.runDays
+      ? adjusted.runDays.length
+      : adjusted.daysPerWeek;
+
     const savedGoal = await this.goalRepository.save(goal);
 
     try {
@@ -120,6 +241,128 @@ export class GoalsService {
 
       return { deleted: true, id };
     });
+  }
+
+  private async evaluateDraft(
+    userId: string,
+    existing: Goal | null,
+    draft: GoalDraft,
+  ) {
+    const goalLike = this.toProfileGoal(userId, existing, draft);
+    const profile = await this.athleteProfileService.build(
+      userId,
+      goalLike,
+      new Date(),
+      { recentOnly: true },
+    );
+    const assessment = evaluateGoalAssessment({
+      draft,
+      profile,
+      weeksToGoal: this.weeksToGoal(draft),
+    });
+    return { profile, assessment };
+  }
+
+  private toProfileGoal(
+    userId: string,
+    existing: Goal | null,
+    draft: GoalDraft,
+  ): Goal {
+    return {
+      id: existing?.id ?? 'preview',
+      userId,
+      title: draft.title,
+      targetDistance: draft.targetDistance,
+      targetDate: draft.targetDate,
+      startDate: draft.startDate,
+      discipline: draft.discipline,
+      currentProgress: draft.currentProgress,
+      status: draft.status,
+      runDays: draft.runDays,
+      longRunDay: draft.longRunDay,
+      daysPerWeek: draft.daysPerWeek,
+      threeKmTime: draft.threeKmTime ?? 0,
+      threeKmVerifiedAt: draft.threeKmVerifiedAt as Date | null | undefined,
+      targetTime: draft.targetTime,
+      longestRunDistance: draft.longestRunDistance,
+      longestRunTime: draft.longestRunTime,
+      milestones: [],
+    } as unknown as Goal;
+  }
+
+  private draftFromGoal(
+    goal: Goal | null,
+    dto: Partial<CreateGoalDto & UpdateGoalDto & AssessGoalDto> | undefined,
+  ): GoalDraft {
+    const source = dto ?? {};
+    const pick = <T>(key: keyof typeof source, fallback: T): T => {
+      const value = source[key];
+      return value !== undefined ? (value as T) : fallback;
+    };
+
+    return {
+      title: pick('title', goal?.title ?? ''),
+      targetDistance: pick('targetDistance', goal?.targetDistance ?? 0),
+      targetDate: pick('targetDate', goal?.targetDate ?? ''),
+      startDate:
+        source.startDate !== undefined
+          ? source.startDate
+          : (goal?.startDate ?? null),
+      discipline: pick('discipline', goal?.discipline ?? ''),
+      currentProgress: pick('currentProgress', goal?.currentProgress ?? 0),
+      status: pick('status', goal?.status ?? 'active'),
+      threeKmTime: pick('threeKmTime', goal?.threeKmTime ?? 0),
+      threeKmVerifiedAt: null,
+      targetTime:
+        source.targetTime !== undefined
+          ? source.targetTime
+          : (goal?.targetTime ?? null),
+      longestRunDistance:
+        source.longestRunDistance !== undefined
+          ? source.longestRunDistance
+          : goal?.longestRunDistance,
+      longestRunTime:
+        source.longestRunTime !== undefined
+          ? source.longestRunTime
+          : goal?.longestRunTime,
+      runDays: source.runDays !== undefined ? source.runDays : goal?.runDays,
+      longRunDay:
+        source.longRunDay !== undefined ? source.longRunDay : goal?.longRunDay,
+      daysPerWeek: pick('daysPerWeek', goal?.daysPerWeek ?? 3),
+    };
+  }
+
+  private withVerifiedMarker(
+    existing: Goal | null,
+    draft: GoalDraft,
+  ): GoalDraft {
+    return {
+      ...draft,
+      threeKmVerifiedAt: this.verifiedMarkerFor(existing, draft),
+    };
+  }
+
+  private verifiedMarkerFor(
+    existing: Goal | null,
+    draft: GoalDraft,
+  ): Date | null {
+    if (!existing?.threeKmVerifiedAt) return null;
+    return Number(existing.threeKmTime) === Number(draft.threeKmTime)
+      ? existing.threeKmVerifiedAt
+      : null;
+  }
+
+  private weeksToGoal(draft: GoalDraft): number | null {
+    const target = new Date(draft.targetDate);
+    if (Number.isNaN(target.getTime())) return null;
+    const start =
+      this.cycleStartDate({
+        startDate: draft.startDate ?? null,
+      } as Goal) ?? this.getWeekStart(new Date());
+    return Math.max(
+      Math.ceil((target.getTime() - start.getTime()) / WEEK_MS),
+      1,
+    );
   }
 
   private normalizeOptionalDate(value?: string | null): string | null {

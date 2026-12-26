@@ -6,12 +6,14 @@ import { Goal } from './entities/goal.entity';
 import { Milestone } from './entities/milestone.entity';
 import { AuthModule } from 'src/auth/auth.module';
 import { TrainingPlansModule } from 'src/training-plans/training-plans.module';
+import { AiModule } from 'src/ai/ai.module';
 
 @Module({
   imports: [
     TypeOrmModule.forFeature([Goal, Milestone]),
     AuthModule,
     TrainingPlansModule,
+    AiModule,
   ],
   controllers: [GoalsController],
   providers: [GoalsService],

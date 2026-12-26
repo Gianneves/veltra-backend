@@ -51,6 +51,12 @@ export class Goal {
   @Column('int', { default: 0 })
   threeKmTime!: number;
 
+  @Column({ type: 'timestamptz', nullable: true })
+  threeKmVerifiedAt?: Date | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  benchmarkRetryAt?: Date | null;
+
   @Column('int', { nullable: true })
   targetTime?: number | null;
 
