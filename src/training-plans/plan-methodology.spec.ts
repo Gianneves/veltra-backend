@@ -2,6 +2,7 @@ import {
   benchmarkCompositionForAge,
   buildVolumePlanModel,
   capSessionDistanceMeters,
+  fitSessionsToWeeklyCap,
   isDeloadWeek,
   longRunCapFor,
   peakWeeklyVolumeFor,
@@ -153,6 +154,27 @@ describe('plan-methodology', () => {
         referenceLongestKm: 5,
       }),
     ).toBe(6500);
+  });
+
+  it('encaixa o volume semanal nos pisos e preserva a Sessão de benchmark', () => {
+    const sessions = [
+      { type: 'easy', plannedDistance: 5000 },
+      { type: 'recovery', plannedDistance: 4000 },
+      { type: 'long_run', plannedDistance: 8000 },
+      { type: 'interval', plannedDistance: 5000 },
+      { type: 'benchmark', plannedDistance: 6500 },
+    ];
+
+    fitSessionsToWeeklyCap(sessions, 20);
+
+    expect(
+      sessions.reduce((sum, session) => sum + session.plannedDistance, 0),
+    ).toBe(20000);
+    expect(sessions[0].plannedDistance).toBe(2000);
+    expect(sessions[1].plannedDistance).toBe(2000);
+    expect(sessions[2].plannedDistance).toBeGreaterThanOrEqual(4800);
+    expect(sessions[3].plannedDistance).toBeGreaterThanOrEqual(4500);
+    expect(sessions[4].plannedDistance).toBe(6500);
   });
 
   it('compõe a Sessão de benchmark por idade', () => {

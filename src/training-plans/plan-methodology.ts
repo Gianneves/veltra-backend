@@ -280,6 +280,22 @@ export function capSessionDistanceMeters(
   return Math.max(0, Math.floor(capMeters / 100) * 100);
 }
 
+function weeklyCapFloorMeters(type: string, plannedDistance: number): number {
+  switch (type) {
+    case 'long_run':
+      return Math.max(3000, Math.round((plannedDistance * 0.6) / 100) * 100);
+    case 'interval':
+    case 'tempo':
+    case 'fartlek':
+      return Math.round((plannedDistance * 0.9) / 100) * 100;
+    case 'easy':
+    case 'recovery':
+      return 2000;
+    default:
+      return plannedDistance;
+  }
+}
+
 export function fitSessionsToWeeklyCap<
   T extends { type: string; plannedDistance: number },
 >(sessions: T[], maxWeeklyKm?: number): void {
@@ -297,18 +313,24 @@ export function fitSessionsToWeeklyCap<
     'fartlek',
     'tempo',
     'interval',
-    'benchmark',
   ];
 
   for (const type of order) {
     for (const session of sessions) {
       if (session.type !== type) continue;
       if (total <= maxMeters) return;
+      const floor = weeklyCapFloorMeters(type, session.plannedDistance);
       const excess = total - maxMeters;
-      const reducible = Math.min(session.plannedDistance, excess);
+      const reducible = Math.min(
+        Math.max(0, session.plannedDistance - floor),
+        excess,
+      );
       if (reducible <= 0) continue;
       const rounded = Math.floor(reducible / 100) * 100 || reducible;
-      const cut = Math.min(session.plannedDistance, rounded);
+      const cut = Math.min(
+        Math.max(0, session.plannedDistance - floor),
+        rounded,
+      );
       session.plannedDistance -= cut;
       total -= cut;
     }
