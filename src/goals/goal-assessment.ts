@@ -97,6 +97,11 @@ const FULL_TO_SHORT: Record<string, string> = {
 
 const KNOWN_CODES = new Set<string>(ASSESSMENT_CODES);
 
+const LONGEST_RUN_RATIO = 1.25;
+const MAX_DAYS_WITHOUT_RECENT_EVIDENCE = 4;
+const MIN_SUGGESTED_DAYS = 3;
+const RECENT_DAYS_MARGIN = 1;
+
 function normalizeDay(day?: string): string | undefined {
   if (!day) return undefined;
   const short = FULL_TO_SHORT[day] ?? day;
@@ -159,7 +164,6 @@ function reduceRunDays(
     if (short) normalized.add(short);
   }
   const longDay = normalizeDay(longRunDay);
-  if (longDay) normalized.add(longDay);
 
   const sorted = [...normalized].sort((a, b) => DAY_ORDER[a] - DAY_ORDER[b]);
   const keep: string[] = [];
@@ -214,9 +218,13 @@ export function evaluateGoalAssessment(input: {
     );
     if (consistency.inconsistent) {
       const conservativeTime = Math.round(equivalent3Km);
+      const benchmarkSessionSuffix =
+        profile.level === 'beginner' || profile.level === 'novice'
+          ? ' Se mantiver, a Sessão de benchmark da primeira semana vai confirmar sua capacidade real.'
+          : ' Se mantiver, o plano segue com o desempenho demonstrado nos seus Melhores tempos recentes.';
       inconsistencies.push({
         code: 'BENCHMARK_INCONSISTENT',
-        message: `Seu Benchmark de 3 km (${formatRaceTime(draft.threeKmTime)}) está mais rápido do que seus Melhores tempos recentes indicam (~${formatRaceTime(conservativeTime)}). Posso usar ${formatRaceTime(conservativeTime)} ou manter o seu tempo. Se mantiver, a Sessão de benchmark da primeira semana vai confirmar sua capacidade real.`,
+        message: `Seu Benchmark de 3 km (${formatRaceTime(draft.threeKmTime)}) está mais rápido do que seus Melhores tempos recentes indicam (~${formatRaceTime(conservativeTime)}). Posso usar ${formatRaceTime(conservativeTime)} ou manter o seu tempo.${benchmarkSessionSuffix}`,
         declared: { threeKmTime: draft.threeKmTime },
         conservative: { threeKmTime: conservativeTime },
       });
@@ -278,7 +286,7 @@ export function evaluateGoalAssessment(input: {
   ) {
     const declaredKm = declaredLongestDistance / 1000;
     const demonstratedKm = demonstratedRun.distanceKm;
-    if (declaredKm > demonstratedKm * 1.25) {
+    if (declaredKm > demonstratedKm * LONGEST_RUN_RATIO) {
       const conservativeDistance = Math.round(demonstratedKm * 1000);
       inconsistencies.push({
         code: 'LONGEST_RUN_DECLARED',
@@ -298,22 +306,21 @@ export function evaluateGoalAssessment(input: {
   const normalizedRunDays = (draft.runDays ?? [])
     .map((day) => normalizeDay(day))
     .filter((day): day is string => !!day);
-  const normalizedLongRunDay = normalizeDay(draft.longRunDay);
-  const effectiveDays = new Set<string>(normalizedRunDays);
-  if (normalizedLongRunDay) effectiveDays.add(normalizedLongRunDay);
-  const requestedDays =
-    draft.runDays !== undefined
-      ? Math.max(draft.runDays.length, effectiveDays.size)
-      : draft.daysPerWeek && draft.daysPerWeek > 0
-        ? draft.daysPerWeek
-        : 0;
+  const chosenDays = new Set<string>(normalizedRunDays).size;
+  const requestedDays = Math.max(
+    draft.runDays !== undefined ? chosenDays : 0,
+    draft.daysPerWeek && draft.daysPerWeek > 0 ? draft.daysPerWeek : 0,
+  );
   const recentRunsPerWeek = profile.recentForm?.runsPerWeek ?? 0;
 
   let trainingDaysLimit: number | null = null;
   if (!profile.recentForm?.hasData) {
-    trainingDaysLimit = 4;
+    trainingDaysLimit = MAX_DAYS_WITHOUT_RECENT_EVIDENCE;
   } else if (profile.level === 'beginner' || profile.level === 'novice') {
-    trainingDaysLimit = Math.max(3, recentRunsPerWeek + 1);
+    trainingDaysLimit = Math.max(
+      MIN_SUGGESTED_DAYS,
+      recentRunsPerWeek + RECENT_DAYS_MARGIN,
+    );
   }
 
   if (
@@ -321,7 +328,10 @@ export function evaluateGoalAssessment(input: {
     requestedDays > 0 &&
     requestedDays > trainingDaysLimit
   ) {
-    const suggested = Math.max(3, Math.floor(trainingDaysLimit));
+    const suggested = Math.max(
+      MIN_SUGGESTED_DAYS,
+      Math.floor(trainingDaysLimit),
+    );
     const conservative: Record<string, unknown> = {
       daysPerWeek: suggested,
     };

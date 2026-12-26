@@ -612,6 +612,80 @@ describe('GoalsService.create e update com Avaliação', () => {
     expect(trainingPlansService.regenerateFromGoal).toHaveBeenCalledTimes(1);
   });
 
+  it('avalia e aplica daysPerWeek mesmo sem reenviar runDays no update', async () => {
+    const existing = {
+      id: 'goal-1',
+      userId: 'user-1',
+      title: 'Meta',
+      targetDistance: 10000,
+      targetDate: '2026-12-20T12:00:00.000Z',
+      discipline: 'Rua',
+      currentProgress: 0,
+      status: 'active',
+      runDays: ['Seg', 'Ter', 'Qui', 'Sex'],
+      longRunDay: 'Sex',
+      daysPerWeek: 4,
+      threeKmTime: 1200,
+      milestones: [],
+    } as Goal;
+
+    const keptSetup = goalSetup(makeProfile(), existing);
+    const kept = await keptSetup.service.update('goal-1', 'user-1', {
+      daysPerWeek: 5,
+      assessmentChoices: [{ code: 'TRAINING_DAYS', choice: 'keep' }],
+    });
+    expect(kept?.daysPerWeek).toBe(5);
+    expect(kept?.runDays).toEqual(['Seg', 'Ter', 'Qui', 'Sex']);
+    expect(
+      keptSetup.trainingPlansService.regenerateFromGoal,
+    ).toHaveBeenCalledTimes(1);
+
+    const conservativeSetup = goalSetup(makeProfile(), existing);
+    const conservative = await conservativeSetup.service.update(
+      'goal-1',
+      'user-1',
+      { daysPerWeek: 5 },
+    );
+    expect(conservative?.daysPerWeek).toBe(4);
+    expect(conservative?.runDays).toEqual(['Seg', 'Ter', 'Qui', 'Sex']);
+    expect(
+      conservativeSetup.trainingPlansService.regenerateFromGoal,
+    ).toHaveBeenCalledTimes(1);
+  });
+
+  it('calcula semanas até a meta a partir da próxima segunda quando há sessão concluída', async () => {
+    jest.useFakeTimers().setSystemTime(new Date(2026, 11, 26, 12, 0, 0));
+    try {
+      const existing = {
+        id: 'goal-1',
+        userId: 'user-1',
+        title: 'Meta',
+        targetDistance: 10000,
+        targetDate: '2026-12-20T12:00:00.000Z',
+        discipline: 'Rua',
+        currentProgress: 0,
+        status: 'active',
+        threeKmTime: 1200,
+        milestones: [],
+      } as Goal;
+      const targetDate = new Date(2027, 0, 25, 0, 0, 0).toISOString();
+      const dto = { ...baseGoalDto, targetDate, goalId: 'goal-1' };
+
+      const withCompleted = goalSetup(makeProfile(), existing);
+      withCompleted.trainingPlansService.hasCompletedSessions.mockResolvedValue(
+        true,
+      );
+      const completed = await withCompleted.service.assess('user-1', dto);
+      expect(completed.evidence.weeksToGoal).toBe(4);
+
+      const withoutCompleted = goalSetup(makeProfile(), existing);
+      const openWeek = await withoutCompleted.service.assess('user-1', dto);
+      expect(openWeek.evidence.weeksToGoal).toBe(5);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('update aplica escolhas conservadoras antes de salvar e regenerar', async () => {
     const existing = {
       id: 'goal-1',
