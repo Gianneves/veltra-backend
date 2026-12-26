@@ -12,6 +12,7 @@ export interface PlanReviewPaces {
   threshold: number;
   easy: number;
   goal: number;
+  rep?: number;
 }
 
 export interface PlanReviewSession {
@@ -83,11 +84,28 @@ export function buildPlanReviewContext(
             nivelEstimado: profile.threeKm.level,
           }
         : null,
+      benchmarkVerificado: profile.verifiedBenchmark
+        ? {
+            tempoSegundos: profile.verifiedBenchmark.time,
+            paceSegKm: profile.verifiedBenchmark.pace,
+            nivelEstimado: profile.verifiedBenchmark.level,
+            verificadoEm: profile.verifiedBenchmark.verifiedAt,
+          }
+        : null,
+      melhoresTemposRecentes: (profile.recentBestEfforts ?? []).map(
+        (effort) => ({
+          distanciaKm: effort.distanceKm,
+          tempoSegundos: effort.timeSeconds,
+          paceSegKm: effort.paceSecondsPerKm,
+          origem: effort.source,
+          data: effort.achievedAt,
+        }),
+      ),
       baseDoPlano: profile.recentForm?.hasData
-        ? 'ultimas3Semanas+teste3Km'
-        : profile.threeKm
-          ? 'teste3Km+preferencias'
-          : 'historico',
+        ? 'ultimas3Semanas+melhoresTemposRecentes'
+        : profile.verifiedBenchmark
+          ? 'benchmarkVerificado+preferencias'
+          : 'baseConservadora',
     },
     historicoDoAtleta: pattern?.hasData
       ? {
@@ -140,6 +158,8 @@ export function buildPlanReviewContext(
       intervaloSegKm: paces.interval,
       limiarSegKm: paces.threshold,
       leveSegKm: paces.easy,
+      repeticoSegKm: paces.rep ?? null,
+      objetivoSegKm: paces.goal,
     },
     semanas: weeks.map((week) => ({
       semana: week.weekStart.slice(0, 10),

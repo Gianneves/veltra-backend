@@ -28,7 +28,12 @@ export function applyRestState(session: TrainingSession): void {
 /**
  * Tipos que contam como estímulo de qualidade para os limites de idade.
  */
-export const QUALITY_SESSION_TYPES = ['interval', 'tempo', 'fartlek'];
+export const QUALITY_SESSION_TYPES = [
+  'interval',
+  'tempo',
+  'fartlek',
+  'benchmark',
+];
 
 /**
  * Quantidade de sessões de qualidade da semana.

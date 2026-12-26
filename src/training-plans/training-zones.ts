@@ -19,6 +19,7 @@ export function zoneForSessionType(type: string): TrainingZone | undefined {
       return 'Z3';
     case 'interval':
     case 'race':
+    case 'benchmark':
       return 'Z4';
     default:
       return undefined;

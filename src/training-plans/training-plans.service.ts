@@ -43,13 +43,22 @@ import {
 } from './workout-library';
 import { formatZone, zoneForSessionType } from './training-zones';
 import type { QualityRunType, TrainingPattern } from './training-pattern';
+import { RaceTargetAssessment, formatRaceTime } from './race-target';
 import {
-  RaceTargetAssessment,
-  assessRaceTarget,
-  buildRaceReferences,
-  formatRaceTime,
-  predictRacePace,
-} from './race-target';
+  assessBenchmarkConsistency,
+  resolvePlanPaces,
+  resolveThreeKmEquivalent,
+  selectReferencePerformance,
+} from './recent-evidence';
+import {
+  benchmarkCompositionForAge,
+  buildVolumePlanModel,
+  capSessionDistanceMeters,
+  fitSessionsToWeeklyCap,
+  isDeloadWeek,
+  singleSessionReferenceLongestKm,
+  type BenchmarkComposition,
+} from './plan-methodology';
 import { ActivityMatcherService } from './activity-matcher.service';
 import {
   applyRestState,
@@ -74,6 +83,7 @@ export interface generateFromGoalResult {
 
 interface PaceSet extends PlanReviewPaces {
   recovery: number;
+  rep: number;
 }
 
 type SessionRole =
@@ -120,13 +130,6 @@ const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const SESSIONS_ORDER = {
   sessions: { dayOrder: 'ASC' },
 } as unknown as FindOptionsOrder<TrainingPlan>;
-
-const DISTANCE_TARGETS: { minKm: number; key: string }[] = [
-  { minKm: 42, key: '42.2' },
-  { minKm: 21, key: '21.1' },
-  { minKm: 10, key: '10' },
-  { minKm: 5, key: '5' },
-];
 
 @Injectable()
 export class TrainingPlansService {
@@ -555,11 +558,25 @@ export class TrainingPlansService {
       : undefined;
 
     const volume = this.buildVolumePlan({
-      goal,
       profile,
       raceKm,
       totalWeeks,
     });
+    const resolvedReferenceKm =
+      profile.referenceLongestKm && profile.referenceLongestKm > 0
+        ? profile.referenceLongestKm
+        : singleSessionReferenceLongestKm({
+            longest90dKm: profile.recentLongest90dKm ?? 0,
+            longStartKm: volume.longStartKm,
+          });
+    const ageAdjustment = planAgeAdjustment(profile.age);
+    const ageMaxLongRunKm = ageAdjustment?.maxLongRunKm;
+    const ageMaxWeeklyKm = ageAdjustment?.maxWeeklyKm;
+    const benchmarkComposition =
+      !profile.recentForm?.hasData ||
+      this.isBenchmarkInconsistentMaintained(goal, profile)
+        ? benchmarkCompositionForAge(profile.age)
+        : null;
 
     const runDays = this.resolveRunDays(goal, pattern);
     const longRunDay = this.resolveLongRunDay(goal, runDays, pattern);
@@ -587,7 +604,7 @@ export class TrainingPlansService {
 
     for (let weekIndex = 0; weekIndex < totalWeeks; weekIndex++) {
       const phase = resolvePhase(weekIndex, totalWeeks, fastStart);
-      const isDeload = this.isDeloadWeek(weekIndex, totalWeeks);
+      const isDeload = isDeloadWeek(weekIndex, totalWeeks);
       const weeklyKm = volume.weeklyKm[weekIndex];
       const longKm = volume.longKm[weekIndex];
 
@@ -631,6 +648,10 @@ export class TrainingPlansService {
       weekStart.setDate(weekStart.getDate() + weekIndex * 7);
       const weekStartIso = weekStart.toISOString();
 
+      const benchmark =
+        weekIndex === 0 && benchmarkComposition
+          ? this.buildBenchmarkSession(benchmarkComposition, paces)
+          : undefined;
       const sessions = this.buildWeekSessions({
         goal,
         phase,
@@ -644,6 +665,10 @@ export class TrainingPlansService {
         maxHeartRate: profile.maxHeartRate ?? profile.predictedMaxHeartRate,
         weekStart,
         weekIndex,
+        guardReferenceKm: resolvedReferenceKm,
+        ageMaxLongRunKm,
+        ageMaxWeeklyKm,
+        benchmark,
       });
 
       const plannedWeeklyKm = sumPlannedVolumeMeters(sessions);
@@ -751,115 +776,30 @@ export class TrainingPlansService {
   }
 
   private buildVolumePlan(opts: {
-    goal: Goal;
     profile: AthleteProfile;
     raceKm: number;
     totalWeeks: number;
-  }): { weeklyKm: number[]; longKm: number[] } {
-    const { goal, profile, raceKm, totalWeeks } = opts;
+  }): { weeklyKm: number[]; longKm: number[]; longStartKm: number } {
+    const { profile, raceKm, totalWeeks } = opts;
     const pattern = profile.pattern;
 
-    const tablePeak = this.peakWeeklyVolume(raceKm, profile.level, profile.age);
-    const goalLongKm = goal.longestRunDistance
-      ? goal.longestRunDistance / 1000
-      : 0;
-    const longCap = this.longRunCap(raceKm, profile.level, profile.age);
+    const model = buildVolumePlanModel({
+      raceKm,
+      level: profile.level,
+      age: profile.age,
+      totalWeeks,
+      hasRecentForm: !!profile.recentForm?.hasData,
+      recentWeeklyKm: profile.recentWeeklyKm,
+      demonstratedPeakWeeklyKm: profile.recentForm?.peakWeeklyKm ?? 0,
+      patternLongKm: pattern?.longRun?.km ?? 0,
+      recentLongest90dKm: profile.recentLongest90dKm ?? 0,
+    });
 
-    const recordedLong = Math.max(profile.longestRunKm, goalLongKm);
-    const typicalLong = pattern?.longRun?.km ?? 0;
-    const longStart = this.clamp(
-      typicalLong > 0 && typicalLong <= longCap
-        ? typicalLong
-        : recordedLong > 0
-          ? Math.min(recordedLong, longCap)
-          : tablePeak * 0.2,
-      4,
-      longCap,
-    );
-
-    const weeklyForLong = (longKmValue: number) =>
-      longKmValue <= 0 ? 0 : longKmValue / 0.62;
-
-    const fallbackWeekly = Math.max(10, tablePeak * 0.5);
-    const recentWeekly =
-      profile.recentWeeklyKm > 0 ? profile.recentWeeklyKm : fallbackWeekly;
-
-    const targetFromTable = Math.min(
-      Math.max(tablePeak, recentWeekly * 1.15),
-      recentWeekly * 1.5,
-    );
-    const demonstratedPeak =
-      profile.peakWeeklyKm > 0
-        ? Math.min(profile.peakWeeklyKm, tablePeak * 1.1)
-        : 0;
-    const ageAdjustment = planAgeAdjustment(profile.age);
-    const weeklyCeiling = ageAdjustment
-      ? Math.min(
-          Math.max(recentWeekly, targetFromTable, demonstratedPeak),
-          tablePeak,
-        )
-      : Math.max(recentWeekly, targetFromTable, demonstratedPeak);
-
-    const startWeekly = Math.min(
-      Math.max(recentWeekly, fallbackWeekly * 0.7, weeklyForLong(longStart)),
-      weeklyCeiling,
-    );
-
-    const weeklyKm: number[] = [];
-    const longKm: number[] = [];
-
-    const MAX_WEEKLY_GROWTH = 1.1;
-    const DELOAD_REENTRY_GROWTH = 1.05;
-
-    let weekly = startWeekly;
-    let long = longStart;
-    let afterDeload = false;
-
-    for (let i = 0; i < totalWeeks; i++) {
-      const isTaper = i >= totalWeeks - 2;
-      const isLast = i === totalWeeks - 1;
-      const isDeload = this.isDeloadWeek(i, totalWeeks);
-
-      if (isTaper) {
-        const factor = isLast ? 0.55 : 0.75;
-        const taperLong = Math.max(
-          0,
-          Math.min(long * (isLast ? 0.5 : 0.7), longCap),
-        );
-        const taperWeekly = Math.max(startWeekly * 0.4, weekly * factor);
-        weeklyKm.push(Math.max(taperWeekly, weeklyForLong(taperLong)));
-        longKm.push(taperLong);
-        afterDeload = false;
-        continue;
-      }
-
-      if (isDeload) {
-        const deloadLong = Math.min(
-          Math.max(long * 0.72, longStart * 0.85),
-          longCap,
-        );
-        weeklyKm.push(Math.max(weekly * 0.72, weeklyForLong(deloadLong)));
-        longKm.push(deloadLong);
-        afterDeload = true;
-        continue;
-      }
-
-      const growth =
-        i === 0 ? 1 : afterDeload ? DELOAD_REENTRY_GROWTH : MAX_WEEKLY_GROWTH;
-      const nextLong = Math.min(Math.max(long * growth, longStart), longCap);
-      const nextWeekly = Math.min(
-        Math.max(weekly * growth, weeklyForLong(nextLong)),
-        Math.max(weeklyCeiling, weekly),
-      );
-
-      weeklyKm.push(nextWeekly);
-      longKm.push(nextLong);
-      weekly = nextWeekly;
-      long = nextLong;
-      afterDeload = false;
-    }
-
-    return { weeklyKm, longKm };
+    return {
+      weeklyKm: model.weeklyKm,
+      longKm: model.longKm,
+      longStartKm: model.longStartKm,
+    };
   }
 
   private buildWeekSessions(opts: {
@@ -875,6 +815,10 @@ export class TrainingPlansService {
     maxHeartRate?: number;
     weekStart: Date;
     weekIndex: number;
+    guardReferenceKm: number;
+    ageMaxLongRunKm?: number;
+    ageMaxWeeklyKm?: number;
+    benchmark?: { distanceMeters: number; pace: number; notes: string };
   }): TrainingSession[] {
     const {
       goal,
@@ -889,6 +833,10 @@ export class TrainingPlansService {
       maxHeartRate,
       weekStart,
       weekIndex,
+      guardReferenceKm,
+      ageMaxLongRunKm,
+      ageMaxWeeklyKm,
+      benchmark,
     } = opts;
 
     const q1 = this.qualityTotals(workouts.primary, paces);
@@ -908,8 +856,12 @@ export class TrainingPlansService {
       (d) => d.role === 'quality1' || d.role === 'quality2',
     );
 
-    const usesQ1 = qualityDays.some((d) => d.role === 'quality1');
+    const benchmarkReplacesQ1 =
+      !!benchmark && qualityDays.some((d) => d.role === 'quality1');
+    const usesQ1 =
+      qualityDays.some((d) => d.role === 'quality1') && !benchmarkReplacesQ1;
     const usesQ2 = qualityDays.some((d) => d.role === 'quality2') && !!q2;
+    const benchmarkKm = benchmark ? benchmark.distanceMeters / 1000 : 0;
 
     const deloadFactor = (workout: QualityWorkout) =>
       isDeload && !workout.fromHistory ? 0.6 : 1;
@@ -944,7 +896,7 @@ export class TrainingPlansService {
     const unitWeight = easyDays.length + recoveryDays.length * recoveryWeight;
 
     let qualityTotal = qualityTotalWith(qualityScale);
-    let easyRemaining = weeklyKm - longKm - qualityTotal;
+    let easyRemaining = weeklyKm - longKm - qualityTotal - benchmarkKm;
 
     const shrinkQualityToFit = (available: number) => {
       if (qualityTotal <= 0 || available >= qualityTotal) return;
@@ -961,16 +913,20 @@ export class TrainingPlansService {
         qualityTotal = qualityTotalWith(qualityScale);
       }
 
-      easyRemaining = weeklyKm - longKm - qualityTotal;
+      easyRemaining = weeklyKm - longKm - qualityTotal - benchmarkKm;
     };
 
     const targetEasyKm = pattern?.easyKm ?? 0;
     if (easyCount > 0 && targetEasyKm > 0) {
-      shrinkQualityToFit(weeklyKm - longKm - targetEasyKm * unitWeight);
+      shrinkQualityToFit(
+        weeklyKm - longKm - benchmarkKm - targetEasyKm * unitWeight,
+      );
     }
 
     if (easyCount > 0 && easyRemaining < easyCount * MIN_EASY_KM) {
-      shrinkQualityToFit(weeklyKm - longKm - easyCount * MIN_EASY_KM);
+      shrinkQualityToFit(
+        weeklyKm - longKm - benchmarkKm - easyCount * MIN_EASY_KM,
+      );
     }
 
     const perUnitKm =
@@ -1055,6 +1011,19 @@ export class TrainingPlansService {
         continue;
       }
 
+      if (role === 'quality1' && benchmark) {
+        sessions.push(
+          this.createSession({
+            day,
+            type: 'benchmark',
+            distance: benchmark.distanceMeters,
+            pace: benchmark.pace,
+            notes: benchmark.notes,
+          }),
+        );
+        continue;
+      }
+
       if (role === 'quality1' || role === 'quality2') {
         const workout =
           role === 'quality1' ? workouts.primary : workouts.secondary;
@@ -1085,7 +1054,16 @@ export class TrainingPlansService {
       );
     }
 
-    return sessions.map((session) => {
+    const finalized = sessions.map((session) => {
+      session.plannedDistance = capSessionDistanceMeters(
+        session.plannedDistance,
+        {
+          type: session.type,
+          referenceLongestKm: guardReferenceKm,
+          ageMaxLongRunKm,
+        },
+      );
+
       if (
         session.notes &&
         qualityScale < 0.999 &&
@@ -1108,15 +1086,22 @@ export class TrainingPlansService {
       if (!zone) return session;
 
       const paceText = this.formatPace(session.plannedPace);
-      const pacePart = ['interval', 'tempo', 'fartlek', 'race'].includes(
-        session.type,
-      )
+      const pacePart = [
+        'interval',
+        'tempo',
+        'fartlek',
+        'race',
+        'benchmark',
+      ].includes(session.type)
         ? `${session.type === 'interval' ? 'Pace médio por tiro' : 'Pace alvo'}: ${paceText}/km.`
         : `Ritmo de conversa: ${paceText}/km.`;
 
       session.notes = `${session.notes} ${pacePart} ${formatZone(zone, maxHeartRate)}.`;
       return session;
     });
+
+    fitSessionsToWeeklyCap(finalized, ageMaxWeeklyKm);
+    return finalized;
   }
 
   private qualitySession(
@@ -1323,19 +1308,20 @@ export class TrainingPlansService {
 
   private describePlanBasis(profile: AthleteProfile): string | undefined {
     const recent = profile.recentForm;
-    const testPace = profile.threeKm
-      ? ` Teste de 3 km: ${this.formatPace(profile.threeKm.pace)}/km.`
+    const verifiedPace = profile.verifiedBenchmark?.pace;
+    const verifiedNote = verifiedPace
+      ? ` Benchmark de 3 km verificado: ${this.formatPace(verifiedPace)}/km.`
       : '';
 
     if (recent?.hasData) {
-      return `Plano calibrado pelas suas últimas ${recent.weeks} semanas de treino (${recent.weeklyKm} km/semana, longão de ${recent.longestKm} km, ${recent.runs} corridas).${testPace}`;
+      return `Plano calibrado pelas suas últimas ${recent.weeks} semanas de treino (${recent.weeklyKm} km/semana, longão de ${recent.longestKm} km, ${recent.runs} corridas).${verifiedNote}`;
     }
 
-    if (profile.threeKm) {
-      return `Sem corridas nas últimas 3 semanas: o plano parte do seu teste de 3 km (${this.formatPace(profile.threeKm.pace)}/km) e das suas escolhas, com progressão conservadora.`;
+    if (verifiedPace) {
+      return `Sem corridas nas últimas 3 semanas: o plano parte do Benchmark de 3 km verificado (${this.formatPace(verifiedPace)}/km) e das suas escolhas, com progressão conservadora.`;
     }
 
-    return undefined;
+    return 'Sem corridas recentes: o plano parte da base conservadora do seu nível, com progressão conservadora.';
   }
 
   private longRunSession(opts: {
@@ -1421,6 +1407,18 @@ export class TrainingPlansService {
       notes: opts.notes,
       completed: false,
     });
+  }
+
+  private buildBenchmarkSession(
+    composition: BenchmarkComposition,
+    paces: PaceSet,
+  ): { distanceMeters: number; pace: number; notes: string } {
+    const formatKm = (value: number) => String(value).replace('.', ',');
+    return {
+      distanceMeters: Math.round(composition.totalKm * 1000),
+      pace: paces.interval,
+      notes: `Sessão de benchmark: ${formatKm(composition.warmupKm)} km de aquecimento leve + ${formatKm(composition.strongKm)} km fortes no pace de intervalo + ${formatKm(composition.cooldownKm)} km de desaquecimento leve.`,
+    };
   }
 
   private buildWeekLayout(opts: {
@@ -1580,100 +1578,67 @@ export class TrainingPlansService {
     return 4;
   }
 
+  private isBenchmarkInconsistentMaintained(
+    goal: Goal,
+    profile: AthleteProfile,
+  ): boolean {
+    if (goal.threeKmVerifiedAt || !(goal.threeKmTime > 0)) return false;
+    if (profile.level !== 'beginner' && profile.level !== 'novice') {
+      return false;
+    }
+    const runEfforts = (profile.recentBestEfforts ?? []).filter(
+      (effort) => effort.source !== 'benchmark',
+    );
+    const reference = selectReferencePerformance(runEfforts);
+    if (!reference) return false;
+    const equivalent3Km = resolveThreeKmEquivalent(reference.vdot);
+    if (equivalent3Km === undefined) return false;
+    return assessBenchmarkConsistency(goal.threeKmTime, equivalent3Km)
+      .inconsistent;
+  }
+
   private buildPaces(
     goal: Goal,
     profile: AthleteProfile,
     totalWeeks: number,
   ): { paces: PaceSet; assessment?: RaceTargetAssessment } {
-    const threeKmPace =
-      goal.threeKmTime > 0
-        ? this.clamp(goal.threeKmTime / 3, MIN_PACE, 420)
-        : undefined;
-
-    const shortRefs = [threeKmPace, profile.bestShortPace].filter(
-      (pace): pace is number => pace !== undefined,
+    const runEfforts = (profile.recentBestEfforts ?? []).filter(
+      (effort) => effort.source !== 'benchmark',
     );
-    const shortRef = shortRefs.length > 0 ? Math.min(...shortRefs) : undefined;
+    const verifiedBenchmark =
+      profile.verifiedBenchmark ??
+      (goal.threeKmVerifiedAt && goal.threeKmTime > 0
+        ? {
+            time: goal.threeKmTime,
+            pace: Math.round((goal.threeKmTime / 3) * 10) / 10,
+            level: profile.level,
+            verifiedAt: new Date(goal.threeKmVerifiedAt).toISOString(),
+          }
+        : undefined);
 
-    const pattern = profile.pattern;
-    const observedIntervalPace = pattern?.typicalQuality.interval?.repPace;
-    const observedTempoPace = pattern?.typicalQuality.tempo?.repPace;
+    const benchmarkInconsistentMaintained =
+      this.isBenchmarkInconsistentMaintained(goal, profile);
 
-    const intervalCandidates = [
-      shortRef ? shortRef * 1.03 : undefined,
-      observedIntervalPace ? observedIntervalPace * 1.02 : undefined,
-    ].filter((pace): pace is number => pace !== undefined);
-
-    const intervalBase =
-      intervalCandidates.length > 0
-        ? Math.min(...intervalCandidates)
-        : this.defaultIntervalPace(profile.level);
-
-    const thresholdEstimate = shortRef
-      ? shortRef * Math.pow(10 / 3, 0.06)
-      : intervalBase * 1.06;
-
-    const threshold = this.clamp(
-      Math.max(
-        thresholdEstimate,
-        profile.bestMediumPace ?? 0,
-        observedTempoPace ?? 0,
-        intervalBase + 5,
-      ),
-      MIN_PACE + 10,
-      470,
-    );
-
-    const interval = this.clamp(
-      Math.min(intervalBase, threshold - 15),
-      MIN_PACE,
-      430,
-    );
-
-    const demonstratedEasy = profile.pattern?.easyPace;
-    const easyTarget =
-      demonstratedEasy && demonstratedEasy > threshold
-        ? demonstratedEasy
-        : threshold + 65;
-    const easy = this.clamp(Math.max(easyTarget, threshold + 35), 300, 520);
-    const recovery = this.clamp(easy + 20, 320, 540);
-
-    const predictedGoalPace = this.estimateGoalPace(
-      goal,
-      profile,
-      interval,
-      threshold,
-      threeKmPace,
-    );
-
-    let goalPace = predictedGoalPace;
-    let assessment: RaceTargetAssessment | undefined;
-
-    if (goal.targetTime && goal.targetTime > 0) {
-      const raceKm = Math.max(goal.targetDistance / 1000, 1);
-      assessment = assessRaceTarget({
-        targetTime: goal.targetTime,
-        raceKm,
-        predictedPace: predictedGoalPace,
-        level: profile.level,
-        totalWeeks,
-      });
-      goalPace = this.clamp(
-        assessment.realisticPace,
-        interval + 5,
-        Math.min(threshold + 120, MAX_PACE),
-      );
-    }
+    const resolved = resolvePlanPaces({
+      level: profile.level,
+      targetDistanceMeters: goal.targetDistance,
+      targetTime: goal.targetTime,
+      totalWeeks,
+      recentFormHasData: !!profile.recentForm?.hasData,
+      runBestEfforts: runEfforts,
+      verifiedBenchmark: verifiedBenchmark
+        ? {
+            timeSeconds: verifiedBenchmark.time,
+            verifiedAt: verifiedBenchmark.verifiedAt,
+          }
+        : null,
+      benchmarkInconsistentMaintained,
+      easyPaceDemonstrated: profile.pattern?.easyPace,
+    });
 
     return {
-      paces: {
-        interval: Math.round(interval),
-        threshold: Math.round(threshold),
-        easy: Math.round(easy),
-        recovery: Math.round(recovery),
-        goal: Math.round(goalPace),
-      },
-      assessment,
+      paces: resolved.paces,
+      assessment: resolved.assessment,
     };
   }
 
@@ -1704,50 +1669,6 @@ export class TrainingPlansService {
     }
 
     return `Meta de tempo: ${target} (${targetPace}/km) está fora do alcance para este ciclo: exige cerca de ${need}% de melhora contra ~${cap}% esperados em ${weeks} (potencial atual: ${predicted} / ${predictedPace}/km). O plano usará o pace realista de ${realisticPace}/km — reavalie a meta depois dos próximos testes.`;
-  }
-
-  private estimateGoalPace(
-    goal: Goal,
-    profile: AthleteProfile,
-    interval: number,
-    threshold: number,
-    threeKmPace?: number,
-  ): number {
-    const raceKm = Math.max(goal.targetDistance / 1000, 1);
-    const refs = buildRaceReferences(profile, threeKmPace);
-
-    const paceFloor =
-      raceKm <= 11
-        ? threshold - 10
-        : raceKm <= 22
-          ? threshold + 5
-          : threshold + 25;
-
-    const pace = predictRacePace(refs, raceKm);
-
-    if (pace === undefined) {
-      return this.clamp(
-        Math.max(interval * 1.08, paceFloor),
-        MIN_PACE,
-        MAX_PACE,
-      );
-    }
-
-    return this.clamp(
-      Math.max(pace, paceFloor),
-      Math.max(interval + 5, MIN_PACE),
-      Math.min(threshold + 120, MAX_PACE),
-    );
-  }
-
-  private defaultIntervalPace(level: AthleteLevel): number {
-    const defaults: Record<AthleteLevel, number> = {
-      beginner: 340,
-      novice: 320,
-      intermediate: 295,
-      advanced: 275,
-    };
-    return defaults[level];
   }
 
   private resolveRunDays(goal: Goal, pattern?: TrainingPattern): string[] {
@@ -1876,70 +1797,6 @@ export class TrainingPlansService {
     }
 
     return result;
-  }
-
-  private longRunCap(
-    raceKm: number,
-    level: AthleteLevel,
-    age?: number,
-  ): number {
-    const caps: Record<AthleteLevel, Record<string, number>> = {
-      beginner: { '5': 8, '10': 12, '21.1': 15, '42.2': 25 },
-      novice: { '5': 10, '10': 14, '21.1': 18, '42.2': 28 },
-      intermediate: { '5': 12, '10': 16, '21.1': 21, '42.2': 32 },
-      advanced: { '5': 14, '10': 18, '21.1': 24, '42.2': 35 },
-    };
-
-    let cap = caps[level]['5'];
-    for (const { minKm, key } of DISTANCE_TARGETS) {
-      if (raceKm >= minKm) {
-        cap = caps[level][key];
-        break;
-      }
-    }
-
-    const adjustment = planAgeAdjustment(age);
-    if (adjustment?.maxLongRunKm !== undefined) {
-      cap = Math.min(cap, adjustment.maxLongRunKm);
-    } else if (adjustment?.volumeFactor !== undefined) {
-      cap = Math.round(cap * adjustment.volumeFactor * 10) / 10;
-    }
-
-    return cap;
-  }
-
-  private peakWeeklyVolume(
-    raceKm: number,
-    level: AthleteLevel,
-    age?: number,
-  ): number {
-    const volumes: Record<AthleteLevel, Record<string, number>> = {
-      beginner: { '5': 18, '10': 25, '21.1': 35, '42.2': 45 },
-      novice: { '5': 22, '10': 30, '21.1': 40, '42.2': 55 },
-      intermediate: { '5': 25, '10': 35, '21.1': 50, '42.2': 65 },
-      advanced: { '5': 28, '10': 40, '21.1': 60, '42.2': 80 },
-    };
-
-    let volume = Math.max(15, raceKm * 1.5);
-    for (const { minKm, key } of DISTANCE_TARGETS) {
-      if (raceKm >= minKm) {
-        volume = volumes[level][key];
-        break;
-      }
-    }
-
-    const adjustment = planAgeAdjustment(age);
-    if (adjustment?.maxWeeklyKm !== undefined) {
-      volume = Math.min(volume, adjustment.maxWeeklyKm);
-    } else if (adjustment?.volumeFactor !== undefined) {
-      volume = Math.round(volume * adjustment.volumeFactor * 10) / 10;
-    }
-
-    return volume;
-  }
-
-  private isDeloadWeek(weekIndex: number, totalWeeks: number): boolean {
-    return weekIndex % 4 === 3 && weekIndex > 0 && weekIndex < totalWeeks - 2;
   }
 
   private raceProximity(

@@ -18,6 +18,7 @@ export const TRAINING_SESSION_TYPES = [
   'rest',
   'recovery',
   'race',
+  'benchmark',
 ];
 
 export const TRAINING_SESSION_DAYS = [
