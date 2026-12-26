@@ -14,6 +14,8 @@ import type { Activity } from 'src/activities/entities/activity.entity';
 import type { AthleteProfile } from './athlete-profile.service';
 import { TrainingPlan } from './entities/training-plan.entity';
 import { TrainingSession } from './entities/training-session.entity';
+import { PlanCalibration } from './entities/plan-calibration.entity';
+import { resolvePlanPaces } from './recent-evidence';
 import { WeeklyReview } from 'src/weekly-reviews/entities/weekly-review.entity';
 import type { PlanReview } from 'src/ai/ai.service';
 import { AiProviderStateService } from 'src/ai/ai-provider-state.service';
@@ -297,6 +299,16 @@ function createMocks(profile: AthleteProfile) {
 
   const redis = fakeRedis();
   const aiProviderState = new AiProviderStateService(redis as any);
+  const planCalibrationRepository = {
+    create: jest.fn((data: Partial<PlanCalibration>) => ({ ...data })),
+    save: jest.fn((row: PlanCalibration) => Promise.resolve(row)),
+    findOne: jest.fn(() => Promise.resolve(null)),
+    manager: {
+      transaction: jest.fn(async (cb: (manager: unknown) => Promise<unknown>) =>
+        cb({ getRepository: () => planCalibrationRepository }),
+      ),
+    },
+  };
 
   const service = new TrainingPlansService(
     planRepository as any,
@@ -308,6 +320,8 @@ function createMocks(profile: AthleteProfile) {
     aiProviderState,
     activityMatcher as any,
     {} as any,
+    planCalibrationRepository as any,
+    redis as any,
   );
 
   return {
@@ -1689,6 +1703,8 @@ describe('updateSessionsBatch', () => {
       new AiProviderStateService(fakeRedis() as any),
       {} as any,
       dataSource as any,
+      {} as any,
+      fakeRedis() as any,
     );
     return {
       service,
@@ -2481,6 +2497,8 @@ describe('leitura de plano', () => {
       new AiProviderStateService(redis as any),
       {} as any,
       {} as any,
+      {} as any,
+      redis as any,
     );
     return {
       service,
@@ -2886,6 +2904,8 @@ describe('backfill da anotação do plano', () => {
       new AiProviderStateService(redis as any),
       {} as any,
       {} as any,
+      {} as any,
+      redis as any,
     );
 
     return {
@@ -3281,6 +3301,8 @@ describe('exclusão de planos da meta', () => {
       new AiProviderStateService(fakeRedis() as any),
       {} as any,
       {} as any,
+      {} as any,
+      fakeRedis() as any,
     );
 
     return {
@@ -3399,5 +3421,1034 @@ describe('exclusão de planos da meta', () => {
       'review-plan-other-goal',
       'review-plan-other-user',
     ]);
+  });
+});
+
+/* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-argument, @typescript-eslint/require-await */
+describe('TrainingPlansService — Calibração do plano (F07-T05)', () => {
+  const WEEK1_DATE = new Date(2026, 8, 7, 0, 0, 0); // seg 07/09/2026
+  const WEEK2_DATE = new Date(2026, 8, 14, 0, 0, 0); // seg 14/09/2026
+  const NOW_OPEN = new Date(2026, 8, 10, 12, 0, 0); // qui na semana 1
+  const NOW_AFTER_WEEK1 = new Date(2026, 8, 15, 12, 0, 0); // ter após domingo
+  const PACES = {
+    easy: 380,
+    recovery: 420,
+    threshold: 350,
+    interval: 330,
+    rep: 310,
+    goal: 345,
+  };
+
+  function calSession(
+    id: string,
+    planId: string,
+    day: string,
+    dayOrder: number,
+    type: string,
+    plannedDistance: number,
+    plannedPace: number,
+    extra: Partial<TrainingSession> = {},
+  ): TrainingSession {
+    return {
+      id,
+      planId,
+      day,
+      dayOrder,
+      type,
+      plannedDistance,
+      plannedPace,
+      notes: `nota ${id}`,
+      completed: false,
+      ...extra,
+    } as TrainingSession;
+  }
+
+  function defaultWeek1Sessions(planId = 'plan-cal-week1'): TrainingSession[] {
+    return [
+      calSession('w1-seg', planId, 'Seg', 0, 'easy', 5000, 380, {
+        completed: true,
+      }),
+      calSession('w1-ter', planId, 'Ter', 1, 'tempo', 6000, 400, {
+        completed: true,
+      }),
+      calSession('w1-qua', planId, 'Qua', 2, 'rest', 0, 0),
+      calSession('w1-qui', planId, 'Qui', 3, 'easy', 5000, 380),
+      calSession('w1-sex', planId, 'Sex', 4, 'rest', 0, 0),
+      calSession('w1-sab', planId, 'Sáb', 5, 'long_run', 9000, 400),
+      calSession('w1-dom', planId, 'Dom', 6, 'rest', 0, 0),
+    ];
+  }
+
+  function defaultWeek2Sessions(planId = 'plan-cal-week2'): TrainingSession[] {
+    return [
+      calSession('w2-seg', planId, 'Seg', 0, 'easy', 4000, 420, {
+        notes: 'fácil antigo',
+      }),
+      calSession('w2-ter', planId, 'Ter', 1, 'interval', 5000, 400, {
+        notes: 'intervalado antigo',
+      }),
+      calSession('w2-qua', planId, 'Qua', 2, 'rest', 0, 0, {
+        notes: 'descanso antigo',
+      }),
+      calSession('w2-qui', planId, 'Qui', 3, 'easy', 3000, 420, {
+        notes: 'fácil antigo',
+      }),
+      calSession('w2-sex', planId, 'Sex', 4, 'tempo', 4500, 395, {
+        notes: 'tempo antigo',
+      }),
+      calSession('w2-sab', planId, 'Sáb', 5, 'long_run', 8000, 430, {
+        notes: 'longão antigo',
+      }),
+      calSession('w2-dom', planId, 'Dom', 6, 'recovery', 2500, 440, {
+        notes: 'recuperação antiga',
+      }),
+    ];
+  }
+
+  function makeCalibrationGoal(overrides: Partial<Goal> = {}): Goal {
+    return {
+      id: 'goal-cal-1',
+      userId: 'user-1',
+      title: '10 km de teste',
+      targetDistance: 10000,
+      targetDate: new Date(2026, 11, 6, 15, 0, 0).toISOString(),
+      discipline: 'Corrida de rua',
+      currentProgress: 0,
+      status: 'active',
+      runDays: ['Seg', 'Ter', 'Qui', 'Sáb'],
+      longRunDay: 'Sáb',
+      daysPerWeek: 4,
+      threeKmTime: 1080,
+      threeKmVerifiedAt: new Date(2026, 8, 8, 10, 0, 0),
+      targetTime: 3000,
+      milestones: [],
+      ...overrides,
+    } as Goal;
+  }
+
+  function makeCalibrationProfile(
+    overrides: Partial<AthleteProfile> = {},
+  ): AthleteProfile {
+    return makeProfile({
+      level: 'intermediate',
+      hasData: false,
+      recentWeeklyKm: 0,
+      peakWeeklyKm: 0,
+      longestRunKm: 0,
+      runsPerWeek: 0,
+      pattern: emptyTrainingPattern(),
+      recentBestEfforts: [],
+      recentLongest90dKm: 0,
+      referenceLongestKm: 0,
+      recentForm: {
+        windowStart: '2026-08-17T03:00:00.000Z',
+        windowEnd: '2026-09-07T03:00:00.000Z',
+        weeks: 3,
+        hasData: false,
+        runs: 0,
+        weeklyKm: 0,
+        peakWeeklyKm: 0,
+        runsPerWeek: 0,
+        longestKm: 0,
+      },
+      ...overrides,
+    });
+  }
+
+  function makeCalibrationPlans(
+    opts: {
+      week1Sessions?: TrainingSession[];
+      week2Sessions?: TrainingSession[];
+      week2FrozenAt?: Date | null;
+      week1Id?: string;
+    } = {},
+  ): TrainingPlan[] {
+    const week1Id = opts.week1Id ?? 'plan-cal-week1';
+    const week1 = {
+      id: week1Id,
+      userId: 'user-1',
+      goalId: 'goal-cal-1',
+      weekStart: WEEK1_DATE.toISOString(),
+      plannedWeeklyKm: 15000,
+      frozenAt: null,
+      sessions: opts.week1Sessions ?? defaultWeek1Sessions(week1Id),
+    } as TrainingPlan;
+    const week2 = {
+      id: 'plan-cal-week2',
+      userId: 'user-1',
+      goalId: 'goal-cal-1',
+      weekStart: WEEK2_DATE.toISOString(),
+      plannedWeeklyKm: 30000,
+      frozenAt: opts.week2FrozenAt ?? null,
+      sessions: opts.week2Sessions ?? defaultWeek2Sessions('plan-cal-week2'),
+    } as TrainingPlan;
+    return [week1, week2];
+  }
+
+  function calibrationRow(
+    id: string,
+    planId: string,
+    overrides: Partial<PlanCalibration> = {},
+  ): PlanCalibration {
+    return {
+      id,
+      userId: 'user-1',
+      planId,
+      weekStart: WEEK1_DATE.toISOString(),
+      status: 'partial',
+      content: {
+        summary: 'proposta',
+        changes: {
+          paces: { before: PACES, after: PACES },
+          weeks: [],
+        },
+      },
+      inputHash: 'hash-antigo',
+      generatedAt: new Date(2026, 8, 9, 12, 0, 0),
+      finalizedAt: null,
+      decidedAt: null,
+      decisionReason: null,
+      ...overrides,
+    } as PlanCalibration;
+  }
+
+  interface HarnessOptions {
+    goal?: Goal | null;
+    plans?: TrainingPlan[];
+    calibrations?: PlanCalibration[];
+    profile?: AthleteProfile;
+    linkedActivities?: Activity[];
+    now?: Date;
+    redis?: ReturnType<typeof fakeRedis>;
+  }
+
+  function calibrationHarness(options: HarnessOptions = {}) {
+    const goal =
+      options.goal === undefined ? makeCalibrationGoal() : options.goal;
+    const plans = options.plans ?? makeCalibrationPlans();
+    const profile = options.profile ?? makeCalibrationProfile();
+    const redis = options.redis ?? fakeRedis();
+    const rows = (options.calibrations ?? []).map((row) => ({ ...row }));
+    let rowCounter = 0;
+    let sessionCounter = 0;
+
+    const calibrationRepository: any = {
+      rows,
+      create: jest.fn((data: Partial<PlanCalibration>) => ({
+        ...data,
+        id:
+          data.id ??
+          `01900000-0000-7000-8000-${String(++rowCounter).padStart(12, '0')}`,
+      })),
+      save: jest.fn(async (row: PlanCalibration) => {
+        const index = rows.findIndex(
+          (item) => item.id === row.id && item.userId === row.userId,
+        );
+        if (index >= 0) rows[index] = { ...row };
+        else rows.push({ ...row });
+        return row;
+      }),
+      findOne: jest.fn(async (query: any) => {
+        const where = query?.where ?? {};
+        return (
+          rows.find((row) =>
+            Object.entries(where).every(
+              ([key, value]) =>
+                (row as unknown as Record<string, unknown>)[key] === value,
+            ),
+          ) ?? null
+        );
+      }),
+    };
+
+    const manager = {
+      getRepository: jest.fn((entity: unknown) => {
+        if (entity !== PlanCalibration) {
+          throw new Error('repositório inesperado na transação');
+        }
+        return calibrationRepository;
+      }),
+      transaction: jest.fn(
+        async <T>(callback: (entityManager: typeof manager) => Promise<T>) => {
+          const snapshot = rows.map((row) => ({ ...row }));
+          try {
+            return await callback(manager);
+          } catch (err) {
+            rows.splice(0, rows.length, ...snapshot);
+            throw err;
+          }
+        },
+      ),
+    };
+    calibrationRepository.manager = manager;
+
+    const planRepository = {
+      find: jest.fn(async (query: any = {}) => {
+        const where = query.where ?? {};
+        return plans.filter(
+          (plan) =>
+            (!where.userId || plan.userId === where.userId) &&
+            (!where.goalId || plan.goalId === where.goalId),
+        );
+      }),
+      findOne: jest.fn(async (query: any = {}) => {
+        const where = query.where ?? {};
+        return (
+          plans.find(
+            (plan) =>
+              (!where.id || plan.id === where.id) &&
+              (!where.userId || plan.userId === where.userId) &&
+              (!where.goalId || plan.goalId === where.goalId),
+          ) ?? null
+        );
+      }),
+      create: jest.fn((data: Partial<TrainingPlan>) => ({ ...data })),
+      save: jest.fn(async (plan: TrainingPlan) => plan),
+      update: jest.fn(async () => undefined),
+      delete: jest.fn(async () => undefined),
+    };
+
+    const sessionRepository = {
+      create: jest.fn((data: Partial<TrainingSession>) => ({
+        ...data,
+        id: `gen-session-${++sessionCounter}`,
+      })),
+      save: jest.fn(
+        async (sessions: TrainingSession | TrainingSession[]) => sessions,
+      ),
+      find: jest.fn(async () => [] as TrainingSession[]),
+      findOne: jest.fn(async () => null),
+      update: jest.fn(async () => undefined),
+      delete: jest.fn(async () => undefined),
+    };
+
+    const goalRepository = {
+      findOne: jest.fn(async (query: any = {}) => {
+        if (!goal) return null;
+        const where = query.where ?? {};
+        if (where.id && where.id !== goal.id) return null;
+        if (where.userId && where.userId !== goal.userId) return null;
+        if (where.status && where.status !== goal.status) return null;
+        return goal;
+      }),
+      find: jest.fn(async () => (goal ? [goal] : [])),
+      update: jest.fn(async () => undefined),
+      delete: jest.fn(async () => undefined),
+    };
+
+    const activityRepository = {
+      find: jest.fn(async () => options.linkedActivities ?? []),
+      findOne: jest.fn(async () => null),
+    };
+
+    const athleteProfileService = {
+      build: jest.fn(async () => profile),
+      getAge: jest.fn(async () => profile.age),
+    };
+
+    const aiService = {
+      isConfigured: jest.fn(() => true),
+      generatePlanReview: jest.fn(async () => null),
+      generateWeeklyReview: jest.fn(async () => null),
+    };
+
+    const service = new TrainingPlansService(
+      planRepository as any,
+      sessionRepository as any,
+      goalRepository as any,
+      activityRepository as any,
+      athleteProfileService as any,
+      aiService as any,
+      new AiProviderStateService(redis as any),
+      {} as any,
+      {} as any,
+      calibrationRepository,
+      redis as any,
+    );
+
+    return {
+      service,
+      goal,
+      plans,
+      profile,
+      redis,
+      rows,
+      calibrationRepository,
+      manager,
+      planRepository,
+      sessionRepository,
+      goalRepository,
+      activityRepository,
+      athleteProfileService,
+      aiService,
+      now: options.now ?? NOW_OPEN,
+    };
+  }
+
+  async function catchError(action: () => Promise<unknown>) {
+    try {
+      await action();
+    } catch (err) {
+      return err;
+    }
+    throw new Error('expected an error');
+  }
+
+  it('devolve no_plan sem meta ativa ou sem plano da semana 1', async () => {
+    const withoutGoal = calibrationHarness({ goal: null });
+    const noGoalView = await withoutGoal.service.getCalibration(
+      'user-1',
+      NOW_OPEN,
+    );
+    expect(noGoalView).toEqual({
+      state: 'no_plan',
+      weekStart: null,
+      missingEvidence: null,
+      applicable: false,
+      calibration: null,
+    });
+    expect(withoutGoal.calibrationRepository.findOne).not.toHaveBeenCalled();
+
+    const withoutPlans = calibrationHarness({ plans: [] });
+    const noPlanView = await withoutPlans.service.getCalibration(
+      'user-1',
+      NOW_OPEN,
+    );
+    expect(noPlanView).toEqual({
+      state: 'no_plan',
+      weekStart: null,
+      missingEvidence: null,
+      applicable: false,
+      calibration: null,
+    });
+    expect(withoutPlans.calibrationRepository.create).not.toHaveBeenCalled();
+  });
+
+  it('devolve not_started antes do início da semana 1', async () => {
+    const harness = calibrationHarness();
+    const view = await harness.service.getCalibration(
+      'user-1',
+      new Date(2026, 8, 1, 12, 0, 0),
+    );
+
+    expect(view).toEqual({
+      state: 'not_started',
+      weekStart: '2026-09-07',
+      missingEvidence: null,
+      applicable: false,
+      calibration: null,
+    });
+    expect(harness.calibrationRepository.create).not.toHaveBeenCalled();
+    expect(harness.calibrationRepository.save).not.toHaveBeenCalled();
+  });
+
+  it('devolve not_enough_evidence sem criar linha', async () => {
+    const week1Sessions = [
+      calSession('w1-seg', 'plan-cal-week1', 'Seg', 0, 'easy', 5000, 380, {
+        completed: true,
+      }),
+      calSession('w1-ter', 'plan-cal-week1', 'Ter', 1, 'easy', 5000, 380),
+      calSession('w1-qua', 'plan-cal-week1', 'Qua', 2, 'rest', 0, 0),
+    ];
+    const harness = calibrationHarness({
+      plans: makeCalibrationPlans({ week1Sessions }),
+    });
+
+    const view = await harness.service.getCalibration('user-1', NOW_OPEN);
+
+    expect(view).toEqual({
+      state: 'not_enough_evidence',
+      weekStart: '2026-09-07',
+      missingEvidence: {
+        benchmarkCompleted: false,
+        completedSessions: 1,
+        requiredSessions: 2,
+      },
+      applicable: false,
+      calibration: null,
+    });
+    expect(harness.calibrationRepository.create).not.toHaveBeenCalled();
+    expect(harness.calibrationRepository.save).not.toHaveBeenCalled();
+    expect(harness.rows).toHaveLength(0);
+  });
+
+  it('cria Calibração com Benchmark concluído ou duas sessões concluídas independente do nível', async () => {
+    const benchmarkOnly = [
+      calSession('w1-seg', 'plan-cal-week1', 'Seg', 0, 'benchmark', 6500, 330, {
+        completed: true,
+      }),
+      calSession('w1-ter', 'plan-cal-week1', 'Ter', 1, 'easy', 5000, 380),
+      calSession('w1-qua', 'plan-cal-week1', 'Qua', 2, 'rest', 0, 0),
+    ];
+
+    for (const level of ['beginner', 'novice'] as const) {
+      const harness = calibrationHarness({
+        plans: makeCalibrationPlans({ week1Sessions: benchmarkOnly }),
+        profile: makeCalibrationProfile({ level }),
+      });
+      const view = await harness.service.getCalibration('user-1', NOW_OPEN);
+      expect(view.state).toBe('partial');
+      expect(view.calibration).not.toBeNull();
+      expect(harness.rows).toHaveLength(1);
+      expect(harness.rows[0]).toMatchObject({
+        userId: 'user-1',
+        planId: 'plan-cal-week1',
+        status: 'partial',
+      });
+    }
+
+    for (const level of ['intermediate', 'advanced'] as const) {
+      const harness = calibrationHarness({
+        profile: makeCalibrationProfile({ level }),
+      });
+      const view = await harness.service.getCalibration('user-1', NOW_OPEN);
+      expect(view.state).toBe('partial');
+      expect(harness.rows).toHaveLength(1);
+      expect(harness.rows[0].status).toBe('partial');
+    }
+  });
+
+  it('gera Calibração determinística sem chamar IA usando a metodologia atual e o Benchmark verificado', async () => {
+    const first = calibrationHarness();
+    const firstView = await first.service.getCalibration('user-1', NOW_OPEN);
+    const second = calibrationHarness();
+    const secondView = await second.service.getCalibration('user-1', NOW_OPEN);
+
+    expect(firstView.state).toBe('partial');
+    expect(firstView.applicable).toBe(true);
+    expect(firstView.calibration?.content).not.toBeNull();
+    expect(firstView.calibration?.content).toEqual(
+      secondView.calibration?.content,
+    );
+
+    const content = firstView.calibration!.content!;
+    expect(content.summary).toContain('Sua Calibração do plano está pronta');
+    expect(
+      content.changes.weeks.every(
+        (week) => week.weekStart !== WEEK1_DATE.toISOString(),
+      ),
+    ).toBe(true);
+    expect(Object.keys(content.changes.paces.before).sort()).toEqual([
+      'easy',
+      'goal',
+      'interval',
+      'recovery',
+      'rep',
+      'threshold',
+    ]);
+    expect(content.changes.weeks.length).toBeGreaterThan(0);
+    expect(
+      content.changes.weeks[0].sessions.some(
+        (item) =>
+          Object.keys(item.changes).length > 0 && item.before && item.after,
+      ),
+    ).toBe(true);
+
+    const startWeek = new Date(WEEK1_DATE.getTime());
+    const totalWeeks = Math.max(
+      Math.ceil(
+        (new Date(first.goal.targetDate).getTime() - startWeek.getTime()) /
+          (7 * 24 * 60 * 60 * 1000),
+      ),
+      1,
+    );
+    const expectedPaces = resolvePlanPaces({
+      level: first.profile.level,
+      targetDistanceMeters: first.goal.targetDistance,
+      targetTime: first.goal.targetTime,
+      totalWeeks,
+      recentFormHasData: false,
+      runBestEfforts: [],
+      verifiedBenchmark: {
+        timeSeconds: first.goal.threeKmTime,
+        verifiedAt: (first.goal.threeKmVerifiedAt as Date).toISOString(),
+      },
+      benchmarkInconsistentMaintained: false,
+      easyPaceDemonstrated: first.profile.pattern?.easyPace,
+    }).paces;
+    expect(content.changes.paces.after).toEqual(expectedPaces);
+
+    expect(first.aiService.isConfigured).not.toHaveBeenCalled();
+    expect(first.aiService.generatePlanReview).not.toHaveBeenCalled();
+    expect(first.aiService.generateWeeklyReview).not.toHaveBeenCalled();
+  });
+
+  it('preserva semanas com frozenAt fora da proposta', async () => {
+    const harness = calibrationHarness({
+      plans: makeCalibrationPlans({
+        week2FrozenAt: new Date(2026, 8, 10, 10, 0, 0),
+      }),
+    });
+
+    const view = await harness.service.getCalibration('user-1', NOW_OPEN);
+
+    expect(view.state).toBe('partial');
+    expect(view.calibration!.content).not.toBeNull();
+    expect(view.calibration!.content!.changes.weeks).toEqual([]);
+    expect(view.applicable).toBe(false);
+    expect(harness.planRepository.save).not.toHaveBeenCalled();
+    expect(harness.sessionRepository.save).not.toHaveBeenCalled();
+  });
+
+  it('não altera plano nem Meta ao gerar a proposta', async () => {
+    const harness = calibrationHarness();
+    const plansSnapshot = JSON.stringify(harness.plans);
+    const goalSnapshot = JSON.stringify(harness.goal);
+
+    const view = await harness.service.getCalibration('user-1', NOW_OPEN);
+
+    expect(view.state).toBe('partial');
+    expect(JSON.stringify(harness.plans)).toBe(plansSnapshot);
+    expect(JSON.stringify(harness.goal)).toBe(goalSnapshot);
+    expect(harness.planRepository.save).not.toHaveBeenCalled();
+    expect(harness.planRepository.update).not.toHaveBeenCalled();
+    expect(harness.sessionRepository.save).not.toHaveBeenCalled();
+    expect(harness.sessionRepository.update).not.toHaveBeenCalled();
+    expect(harness.goalRepository.update).not.toHaveBeenCalled();
+  });
+
+  it('atualiza a mesma linha partial quando o hash muda e não recalcula com hash igual', async () => {
+    const harness = calibrationHarness();
+    const firstView = await harness.service.getCalibration('user-1', NOW_OPEN);
+    const rowId = firstView.calibration!.id;
+    const firstGeneratedAt = firstView.calibration!.generatedAt;
+    const firstContent = JSON.stringify(firstView.calibration!.content);
+    expect(harness.rows).toHaveLength(1);
+    expect(harness.calibrationRepository.save).toHaveBeenCalledTimes(1);
+
+    harness.calibrationRepository.save.mockClear();
+    const sameView = await harness.service.getCalibration('user-1', NOW_OPEN);
+    expect(sameView.calibration!.id).toBe(rowId);
+    expect(sameView.calibration!.generatedAt).toBe(firstGeneratedAt);
+    expect(JSON.stringify(sameView.calibration!.content)).toBe(firstContent);
+    expect(harness.calibrationRepository.save).not.toHaveBeenCalled();
+    expect(harness.rows).toHaveLength(1);
+
+    harness.plans[1].sessions[0].plannedDistance = 3500;
+    const nextNow = new Date(NOW_OPEN.getTime() + 60 * 60 * 1000);
+    const changedView = await harness.service.getCalibration('user-1', nextNow);
+    expect(changedView.calibration!.id).toBe(rowId);
+    expect(changedView.calibration!.status).toBe('partial');
+    expect(changedView.calibration!.generatedAt).toBe(nextNow.toISOString());
+    expect(harness.calibrationRepository.save).toHaveBeenCalledTimes(1);
+    expect(harness.rows).toHaveLength(1);
+    expect(harness.rows[0].id).toBe(rowId);
+  });
+
+  it('finaliza uma vez na primeira leitura após o domingo e não atualiza mais', async () => {
+    const harness = calibrationHarness();
+    const partial = await harness.service.getCalibration('user-1', NOW_OPEN);
+    const rowId = partial.calibration!.id;
+    harness.calibrationRepository.save.mockClear();
+
+    const finalView = await harness.service.getCalibration(
+      'user-1',
+      NOW_AFTER_WEEK1,
+    );
+    expect(finalView.state).toBe('final');
+    expect(finalView.calibration!.id).toBe(rowId);
+    expect(finalView.calibration!.status).toBe('final');
+    expect(finalView.calibration!.finalizedAt).toBe(
+      NOW_AFTER_WEEK1.toISOString(),
+    );
+    expect(harness.calibrationRepository.save).toHaveBeenCalledTimes(1);
+    const finalizedContent = JSON.stringify(finalView.calibration!.content);
+    const finalizedAt = finalView.calibration!.finalizedAt;
+
+    harness.calibrationRepository.save.mockClear();
+    harness.plans[1].sessions[0].plannedDistance = 9000;
+    harness.goal.targetTime = 2800;
+    const later = new Date(NOW_AFTER_WEEK1.getTime() + 24 * 60 * 60 * 1000);
+    const laterView = await harness.service.getCalibration('user-1', later);
+    expect(laterView.state).toBe('final');
+    expect(laterView.calibration!.id).toBe(rowId);
+    expect(laterView.calibration!.finalizedAt).toBe(finalizedAt);
+    expect(JSON.stringify(laterView.calibration!.content)).toBe(
+      finalizedContent,
+    );
+    expect(harness.calibrationRepository.save).not.toHaveBeenCalled();
+
+    // Primeira leitura já depois do domingo cria direto o retrato final.
+    const fresh = calibrationHarness();
+    const directFinal = await fresh.service.getCalibration(
+      'user-1',
+      NOW_AFTER_WEEK1,
+    );
+    expect(directFinal.state).toBe('final');
+    expect(directFinal.calibration!.finalizedAt).toBe(
+      NOW_AFTER_WEEK1.toISOString(),
+    );
+    expect(fresh.rows[0].status).toBe('final');
+  });
+
+  it('grava failed com content nulo quando a geração falha', async () => {
+    const harness = calibrationHarness();
+    harness.athleteProfileService.build.mockRejectedValueOnce(
+      new Error('falha na geração'),
+    );
+
+    const failedView = await harness.service.getCalibration('user-1', NOW_OPEN);
+
+    expect(failedView.state).toBe('failed');
+    expect(failedView.applicable).toBe(false);
+    expect(failedView.calibration).not.toBeNull();
+    expect(failedView.calibration!.status).toBe('failed');
+    expect(failedView.calibration!.content).toBeNull();
+    expect(harness.rows).toHaveLength(1);
+    expect(harness.rows[0]).toMatchObject({
+      status: 'failed',
+      content: null,
+      inputHash: null,
+    });
+
+    harness.calibrationRepository.save.mockClear();
+    harness.athleteProfileService.build.mockClear();
+    const again = await harness.service.getCalibration('user-1', NOW_OPEN);
+    expect(again.state).toBe('failed');
+    expect(again.calibration!.content).toBeNull();
+    expect(harness.calibrationRepository.save).not.toHaveBeenCalled();
+  });
+
+  it('retry rejeita trava ocupada, tolera Redis fora e libera a trava ao fim', async () => {
+    const failedRow = calibrationRow(
+      '01900000-0000-7000-8000-000000000021',
+      'plan-cal-week1',
+      {
+        status: 'failed',
+        content: null,
+        inputHash: null,
+        generatedAt: null,
+        finalizedAt: null,
+      },
+    );
+
+    // Trava ocupada: devolve a visão atual sem gerar.
+    const busyHarness = calibrationHarness({ calibrations: [failedRow] });
+    await busyHarness.redis.setNx(
+      'plan-calibration:attempt:plan-cal-week1',
+      'ocupada',
+      60,
+    );
+    const busyView = await busyHarness.service.retryCalibration(
+      'user-1',
+      NOW_OPEN,
+    );
+    expect(busyView.state).toBe('failed');
+    expect(busyView.calibration!.id).toBe(failedRow.id);
+    expect(busyHarness.athleteProfileService.build).not.toHaveBeenCalled();
+    expect(busyHarness.calibrationRepository.save).not.toHaveBeenCalled();
+
+    // Redis fora: tolera e gera mesmo assim, sem falhar ao liberar.
+    const redisDownHarness = calibrationHarness({ calibrations: [failedRow] });
+    redisDownHarness.redis.setNx.mockRejectedValueOnce(new Error('redis fora'));
+    redisDownHarness.redis.del.mockRejectedValueOnce(new Error('redis fora'));
+    const retried = await redisDownHarness.service.retryCalibration(
+      'user-1',
+      NOW_OPEN,
+    );
+    expect(retried.state).toBe('partial');
+    expect(retried.calibration!.id).toBe(failedRow.id);
+    expect(retried.calibration!.content).not.toBeNull();
+    expect(redisDownHarness.redis.setNx).toHaveBeenCalledWith(
+      'plan-calibration:attempt:plan-cal-week1',
+      expect.any(String),
+      60,
+    );
+    expect(redisDownHarness.redis.del).toHaveBeenCalledWith(
+      'plan-calibration:attempt:plan-cal-week1',
+    );
+    expect(redisDownHarness.rows).toHaveLength(1);
+    expect(redisDownHarness.rows[0].status).toBe('partial');
+
+    // Caminho normal: a trava é liberada ao fim.
+    const normalHarness = calibrationHarness({ calibrations: [failedRow] });
+    const done = await normalHarness.service.retryCalibration(
+      'user-1',
+      NOW_OPEN,
+    );
+    expect(done.state).toBe('partial');
+    expect(normalHarness.redis.setNx).toHaveBeenCalledWith(
+      'plan-calibration:attempt:plan-cal-week1',
+      expect.any(String),
+      60,
+    );
+    expect(normalHarness.redis.del).toHaveBeenCalledWith(
+      'plan-calibration:attempt:plan-cal-week1',
+    );
+    expect(
+      await normalHarness.redis.get('plan-calibration:attempt:plan-cal-week1'),
+    ).toBeNull();
+  });
+
+  it('rejeita Calibração com motivo opcional e grava rejected/decidedAt sem tocar sessões', async () => {
+    const row = calibrationRow(
+      '01900000-0000-7000-8000-000000000031',
+      'plan-cal-week1',
+    );
+    const harness = calibrationHarness({ calibrations: [row] });
+    const contentSnapshot = JSON.stringify(row.content);
+
+    const view = await harness.service.decideCalibration(
+      'user-1',
+      row.id,
+      'rejected',
+      '  Lesão no joelho  ',
+      NOW_OPEN,
+    );
+
+    expect(view.state).toBe('rejected');
+    expect(view.weekStart).toBe('2026-09-07');
+    expect(view.applicable).toBe(false);
+    expect(view.calibration).toMatchObject({
+      id: row.id,
+      status: 'rejected',
+      content: row.content,
+      decision: {
+        decision: 'rejected',
+        reason: 'Lesão no joelho',
+        decidedAt: NOW_OPEN.toISOString(),
+      },
+    });
+    expect(harness.rows[0]).toMatchObject({
+      status: 'rejected',
+      decisionReason: 'Lesão no joelho',
+      decidedAt: NOW_OPEN,
+    });
+    expect(JSON.stringify(harness.rows[0].content)).toBe(contentSnapshot);
+    expect(harness.manager.transaction).toHaveBeenCalledTimes(1);
+    expect(harness.calibrationRepository.findOne).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: row.id, userId: 'user-1' },
+        lock: { mode: 'pessimistic_write' },
+      }),
+    );
+    expect(harness.planRepository.save).not.toHaveBeenCalled();
+    expect(harness.planRepository.update).not.toHaveBeenCalled();
+    expect(harness.sessionRepository.save).not.toHaveBeenCalled();
+    expect(harness.sessionRepository.update).not.toHaveBeenCalled();
+
+    for (const reason of [undefined, '   ']) {
+      const optionalHarness = calibrationHarness({
+        calibrations: [
+          {
+            ...row,
+            id: `01900000-0000-7000-8000-00000000003${reason === undefined ? '2' : '3'}`,
+            status: 'partial',
+            decidedAt: null,
+            decisionReason: null,
+          },
+        ],
+      });
+      const optionalRow = optionalHarness.rows[0];
+      const optionalView = await optionalHarness.service.decideCalibration(
+        'user-1',
+        optionalRow.id,
+        'rejected',
+        reason,
+        NOW_OPEN,
+      );
+      expect(optionalView.calibration!.decision).toEqual({
+        decision: 'rejected',
+        reason: null,
+        decidedAt: NOW_OPEN.toISOString(),
+      });
+      expect(optionalHarness.rows[0].decisionReason).toBeNull();
+    }
+  });
+
+  it('escopa decisão por id e userId e devolve CALIBRATION_NOT_FOUND', async () => {
+    const otherUserRow = calibrationRow(
+      '01900000-0000-7000-8000-000000000041',
+      'plan-cal-week1',
+      { userId: 'user-2' },
+    );
+    const harness = calibrationHarness({ calibrations: [otherUserRow] });
+
+    for (const calibrationId of [
+      otherUserRow.id,
+      '01900000-0000-7000-8000-000000000099',
+      'nao-uuid',
+    ]) {
+      const err = await catchError(() =>
+        harness.service.decideCalibration(
+          'user-1',
+          calibrationId,
+          'rejected',
+          undefined,
+          NOW_OPEN,
+        ),
+      );
+      expect(err.getStatus()).toBe(404);
+      expect(err.getResponse()).toMatchObject({
+        code: 'CALIBRATION_NOT_FOUND',
+      });
+    }
+    expect(harness.rows[0].status).toBe('partial');
+    expect(harness.calibrationRepository.save).not.toHaveBeenCalled();
+  });
+
+  it('recusa decisão repetida com CALIBRATION_DECIDED e estado sem proposta com CALIBRATION_NOT_READY', async () => {
+    const decidedRow = calibrationRow(
+      '01900000-0000-7000-8000-000000000051',
+      'plan-cal-week1',
+      {
+        status: 'rejected',
+        decidedAt: new Date(2026, 8, 9, 12, 0, 0),
+        decisionReason: 'já recusada',
+      },
+    );
+    const decidedHarness = calibrationHarness({ calibrations: [decidedRow] });
+    const decidedErr = await catchError(() =>
+      decidedHarness.service.decideCalibration(
+        'user-1',
+        decidedRow.id,
+        'rejected',
+        undefined,
+        NOW_OPEN,
+      ),
+    );
+    expect(decidedErr.getStatus()).toBe(400);
+    expect(decidedErr.getResponse()).toMatchObject({
+      code: 'CALIBRATION_DECIDED',
+    });
+
+    const appliedRow = calibrationRow(
+      '01900000-0000-7000-8000-000000000052',
+      'plan-cal-week1',
+      { status: 'applied' },
+    );
+    const appliedHarness = calibrationHarness({ calibrations: [appliedRow] });
+    const appliedErr = await catchError(() =>
+      appliedHarness.service.decideCalibration(
+        'user-1',
+        appliedRow.id,
+        'rejected',
+        undefined,
+        NOW_OPEN,
+      ),
+    );
+    expect(appliedErr.getResponse()).toMatchObject({
+      code: 'CALIBRATION_DECIDED',
+    });
+
+    for (const row of [
+      calibrationRow('01900000-0000-7000-8000-000000000053', 'plan-cal-week1', {
+        status: 'failed',
+        content: null,
+      }),
+      calibrationRow('01900000-0000-7000-8000-000000000054', 'plan-cal-week1', {
+        status: 'partial',
+        content: null,
+      }),
+    ]) {
+      const harness = calibrationHarness({ calibrations: [row] });
+      const err = await catchError(() =>
+        harness.service.decideCalibration(
+          'user-1',
+          row.id,
+          'rejected',
+          undefined,
+          NOW_OPEN,
+        ),
+      );
+      expect(err.getStatus()).toBe(400);
+      expect(err.getResponse()).toMatchObject({
+        code: 'CALIBRATION_NOT_READY',
+      });
+      expect(harness.calibrationRepository.save).not.toHaveBeenCalled();
+    }
+  });
+
+  it('recusa plano não vigente ou sem sessão futura com CALIBRATION_NOT_APPLICABLE', async () => {
+    const row = calibrationRow(
+      '01900000-0000-7000-8000-000000000061',
+      'plan-cal-week1',
+    );
+
+    const noGoal = calibrationHarness({ calibrations: [row], goal: null });
+    const noGoalErr = await catchError(() =>
+      noGoal.service.decideCalibration(
+        'user-1',
+        row.id,
+        'rejected',
+        undefined,
+        NOW_OPEN,
+      ),
+    );
+    expect(noGoalErr.getStatus()).toBe(400);
+    expect(noGoalErr.getResponse()).toMatchObject({
+      code: 'CALIBRATION_NOT_APPLICABLE',
+    });
+
+    const oldPlanRow = calibrationRow(
+      '01900000-0000-7000-8000-000000000062',
+      'plan-velho',
+    );
+    const oldPlan = calibrationHarness({ calibrations: [oldPlanRow] });
+    const oldPlanErr = await catchError(() =>
+      oldPlan.service.decideCalibration(
+        'user-1',
+        oldPlanRow.id,
+        'rejected',
+        undefined,
+        NOW_OPEN,
+      ),
+    );
+    expect(oldPlanErr.getResponse()).toMatchObject({
+      code: 'CALIBRATION_NOT_APPLICABLE',
+    });
+
+    const noFuture = calibrationHarness({ calibrations: [row] });
+    const noFutureErr = await catchError(() =>
+      noFuture.service.decideCalibration(
+        'user-1',
+        row.id,
+        'rejected',
+        undefined,
+        new Date(2027, 0, 10, 12, 0, 0),
+      ),
+    );
+    expect(noFutureErr.getStatus()).toBe(400);
+    expect(noFutureErr.getResponse()).toMatchObject({
+      code: 'CALIBRATION_NOT_APPLICABLE',
+    });
+    expect(noFuture.rows[0].status).toBe('partial');
+  });
+
+  it('rejeita decision/reason inválidos com INVALID_CALIBRATION_DECISION', async () => {
+    const row = calibrationRow(
+      '01900000-0000-7000-8000-000000000071',
+      'plan-cal-week1',
+    );
+
+    const invalidCases: Array<[unknown, unknown]> = [
+      ['applied', undefined],
+      ['outra', undefined],
+      [undefined, undefined],
+      ['rejected', 123],
+      ['rejected', null],
+      ['rejected', 'x'.repeat(501)],
+    ];
+
+    for (const [decision, reason] of invalidCases) {
+      const harness = calibrationHarness({
+        calibrations: [{ ...row, decidedAt: null, decisionReason: null }],
+      });
+      const err = await catchError(() =>
+        harness.service.decideCalibration(
+          'user-1',
+          row.id,
+          decision,
+          reason,
+          NOW_OPEN,
+        ),
+      );
+      expect(err.getStatus()).toBe(400);
+      expect(err.getResponse()).toMatchObject({
+        code: 'INVALID_CALIBRATION_DECISION',
+      });
+      expect(harness.rows[0].status).toBe('partial');
+      expect(harness.calibrationRepository.save).not.toHaveBeenCalled();
+    }
   });
 });
