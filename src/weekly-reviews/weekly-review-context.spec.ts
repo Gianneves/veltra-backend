@@ -2,6 +2,8 @@ import type { Activity } from 'src/activities/entities/activity.entity';
 import { buildRecentActivitySummary } from 'src/activities/recent-activity-summary';
 import type { BestEffort, Trophy } from 'src/achievements/achievement-rules';
 import type { Goal } from 'src/goals/entities/goal.entity';
+import type { StrengthWorkout } from 'src/strength-workouts/entities/strength-workout.entity';
+import type { StrengthWorkoutExercise } from 'src/strength-workouts/entities/strength-workout-exercise.entity';
 import type { AthleteProfile } from 'src/training-plans/athlete-profile.service';
 import type { TrainingPlan } from 'src/training-plans/entities/training-plan.entity';
 import type { TrainingSession } from 'src/training-plans/entities/training-session.entity';
@@ -52,10 +54,40 @@ function activity(overrides: Partial<Activity> = {}): Activity {
   } as Activity;
 }
 
+function exercise(
+  overrides: Partial<StrengthWorkoutExercise> = {},
+): StrengthWorkoutExercise {
+  return {
+    id: 'exercise-1',
+    workoutId: 'workout-1',
+    position: 0,
+    name: 'Supino',
+    sets: 3,
+    reps: 10,
+    loadKg: 40,
+    ...overrides,
+  } as StrengthWorkoutExercise;
+}
+
+function strengthWorkout(
+  overrides: Partial<StrengthWorkout> = {},
+): StrengthWorkout {
+  return {
+    id: 'workout-1',
+    userId: 'user-1',
+    date: '2026-12-01',
+    name: 'Upper 1',
+    completed: false,
+    exercises: [exercise()],
+    ...overrides,
+  } as StrengthWorkout;
+}
+
 function metrics(
   sessions: TrainingSession[],
   activities: Activity[],
   now: Date = AFTER_WEEK,
+  strengthWorkouts: StrengthWorkout[] = [],
 ): WeeklyReviewMetrics {
   return buildWeeklyReviewMetrics({
     sessions,
@@ -63,6 +95,7 @@ function metrics(
     weekStart: WEEK_START,
     weekEnd: WEEK_END,
     now,
+    strengthWorkouts,
   });
 }
 
@@ -731,5 +764,334 @@ describe('weekly-review-context', () => {
 
     expect(resolveWeeklyReviewWindow('2026-11-29')).toBeNull();
     expect(resolveWeeklyReviewWindow('2026-13-01')).toBeNull();
+  });
+
+  it('soma Treinos de força da semana em plannedSessions e completedSessions sem contar descanso nem mudar as métricas de corrida', () => {
+    const sessions = [
+      session({
+        id: 'rest',
+        type: 'rest',
+        dayOrder: 6,
+        plannedDistance: 0,
+        plannedPace: 0,
+      }),
+      session({
+        id: 'long',
+        type: 'long_run',
+        dayOrder: 2,
+        plannedDistance: 18000,
+        plannedPace: 360,
+        completed: true,
+        activityId: 'activity-long',
+        actualDistance: 18400,
+        actualPace: 365,
+      }),
+      session({
+        id: 'easy',
+        dayOrder: 4,
+        plannedDistance: 5000,
+        plannedPace: 380,
+        completed: false,
+      }),
+    ];
+    const activities = [
+      activity({
+        id: 'activity-long',
+        distance: 18400,
+        moving_time: 6716,
+        start_date: new Date(2026, 11, 2, 7, 0, 0),
+      }),
+      activity({
+        id: 'activity-extra',
+        distance: 3000,
+        moving_time: 1050,
+        start_date: new Date(2026, 11, 4, 7, 0, 0),
+      }),
+    ];
+    const strengthWorkouts = [
+      strengthWorkout({
+        id: 'workout-monday',
+        date: '2026-11-30',
+        completed: true,
+      }),
+      strengthWorkout({
+        id: 'workout-sunday',
+        date: '2026-12-06',
+        completed: false,
+      }),
+      strengthWorkout({
+        id: 'workout-before',
+        date: '2026-11-29',
+        completed: true,
+      }),
+      strengthWorkout({
+        id: 'workout-next-monday',
+        date: '2026-12-07',
+        completed: true,
+      }),
+      strengthWorkout({
+        id: 'workout-after',
+        date: '2026-12-10',
+        completed: true,
+      }),
+    ];
+
+    const withoutStrength = metrics(sessions, activities);
+    const result = metrics(sessions, activities, AFTER_WEEK, strengthWorkouts);
+
+    expect(withoutStrength.plannedSessions).toBe(2);
+    expect(withoutStrength.completedSessions).toBe(1);
+    expect(result.plannedSessions).toBe(4);
+    expect(result.completedSessions).toBe(2);
+    expect(result.plannedKm).toBe(withoutStrength.plannedKm);
+    expect(result.actualKm).toBe(withoutStrength.actualKm);
+    expect(result.longRun).toEqual(withoutStrength.longRun);
+    expect(result.quality).toEqual(withoutStrength.quality);
+    expect(result.pace).toEqual(withoutStrength.pace);
+    expect(result.extraActivities).toBe(withoutStrength.extraActivities);
+    expect(result.noRuns).toBe(withoutStrength.noRuns);
+    expect(result.noRunSessions).toBe(false);
+
+    const restOnly = metrics(
+      [
+        session({
+          id: 'rest-only',
+          type: 'rest',
+          plannedDistance: 0,
+          plannedPace: 0,
+        }),
+      ],
+      [],
+      AFTER_WEEK,
+      [strengthWorkout({ date: '2026-12-01', completed: true })],
+    );
+    expect(restOnly.plannedSessions).toBe(1);
+    expect(restOnly.completedSessions).toBe(1);
+    expect(restOnly.noRunSessions).toBe(true);
+    expect(restOnly.plannedKm).toBe(0);
+  });
+
+  it('inclui treinosDeForca no contexto JSON com data, nome, concluido e exercícios', () => {
+    const strengthWorkouts = [
+      strengthWorkout({
+        id: 'workout-wed',
+        date: '2026-12-02',
+        name: 'Lower',
+        completed: true,
+        exercises: [
+          exercise({
+            id: 'ex-2',
+            position: 1,
+            name: 'Agachamento',
+            sets: 4,
+            reps: 8,
+            loadKg: 60,
+          }),
+          exercise({
+            id: 'ex-1',
+            position: 0,
+            name: 'Leg press',
+            sets: 3,
+            reps: 12,
+            loadKg: 80,
+          }),
+        ],
+      }),
+      strengthWorkout({
+        id: 'workout-mon',
+        date: '2026-11-30',
+        name: 'Upper 1',
+        completed: false,
+        exercises: [
+          exercise({ name: 'Supino', sets: 3, reps: 10, loadKg: 40 }),
+        ],
+      }),
+      strengthWorkout({ id: 'workout-out', date: '2026-12-07', name: 'Fora' }),
+    ];
+
+    const context = JSON.parse(
+      buildWeeklyReviewContext({
+        weekStart: WEEK_START,
+        weekEnd: WEEK_END,
+        now: AFTER_WEEK,
+        plan,
+        sessions: [],
+        activities: [],
+        metrics: metrics([], []),
+        profile,
+        achievements: [],
+        strengthWorkouts,
+      }),
+    ) as { treinosDeForca: unknown };
+
+    expect(context.treinosDeForca).toEqual([
+      {
+        data: '2026-11-30',
+        nome: 'Upper 1',
+        concluido: false,
+        exercicios: [
+          { nome: 'Supino', series: 3, repeticoes: 10, cargaKg: 40 },
+        ],
+      },
+      {
+        data: '2026-12-02',
+        nome: 'Lower',
+        concluido: true,
+        exercicios: [
+          { nome: 'Leg press', series: 3, repeticoes: 12, cargaKg: 80 },
+          { nome: 'Agachamento', series: 4, repeticoes: 8, cargaKg: 60 },
+        ],
+      },
+    ]);
+
+    const empty = JSON.parse(
+      buildWeeklyReviewContext({
+        weekStart: WEEK_START,
+        weekEnd: WEEK_END,
+        now: AFTER_WEEK,
+        plan,
+        sessions: [],
+        activities: [],
+        metrics: metrics([], []),
+        profile,
+        achievements: [],
+      }),
+    ) as { treinosDeForca: unknown };
+    expect(empty.treinosDeForca).toEqual([]);
+  });
+
+  it('muda o hash do Balanço ao incluir, editar, concluir ou excluir um Treino de força', () => {
+    const base = {
+      weekStart: WEEK_START,
+      weekEnd: WEEK_END,
+      plan,
+      sessions: [],
+      activities: [],
+      goal,
+      profile,
+      achievements: [],
+    };
+    const workout = strengthWorkout({
+      id: 'workout-1',
+      date: '2026-12-01',
+      name: 'Upper 1',
+      completed: false,
+      exercises: [
+        exercise({
+          id: 'ex-1',
+          position: 0,
+          name: 'Supino',
+          sets: 3,
+          reps: 10,
+          loadKg: 40,
+        }),
+        exercise({
+          id: 'ex-2',
+          position: 1,
+          name: 'Remada',
+          sets: 4,
+          reps: 8,
+          loadKg: 30,
+        }),
+      ],
+    });
+
+    const withoutWorkouts = buildWeeklyReviewInputHash(base);
+    const withWorkout = buildWeeklyReviewInputHash({
+      ...base,
+      strengthWorkouts: [workout],
+    });
+    expect(withWorkout).not.toBe(withoutWorkouts);
+    expect(buildWeeklyReviewInputHash({ ...base, strengthWorkouts: [] })).toBe(
+      withoutWorkouts,
+    );
+
+    // Ordem de entrada não muda o hash.
+    expect(
+      buildWeeklyReviewInputHash({
+        ...base,
+        strengthWorkouts: [
+          workout,
+          strengthWorkout({ id: 'workout-2', date: '2026-12-03' }),
+        ],
+      }),
+    ).toBe(
+      buildWeeklyReviewInputHash({
+        ...base,
+        strengthWorkouts: [
+          strengthWorkout({ id: 'workout-2', date: '2026-12-03' }),
+          workout,
+        ],
+      }),
+    );
+
+    expect(
+      buildWeeklyReviewInputHash({
+        ...base,
+        strengthWorkouts: [{ ...workout, name: 'Upper 2' }],
+      }),
+    ).not.toBe(withWorkout);
+
+    expect(
+      buildWeeklyReviewInputHash({
+        ...base,
+        strengthWorkouts: [
+          {
+            ...workout,
+            exercises: [
+              exercise({
+                id: 'ex-1',
+                position: 0,
+                name: 'Supino',
+                sets: 3,
+                reps: 10,
+                loadKg: 45,
+              }),
+              workout.exercises![1],
+            ],
+          },
+        ],
+      }),
+    ).not.toBe(withWorkout);
+
+    expect(
+      buildWeeklyReviewInputHash({
+        ...base,
+        strengthWorkouts: [
+          {
+            ...workout,
+            exercises: [
+              exercise({ ...workout.exercises![0], position: 1 }),
+              exercise({ ...workout.exercises![1], position: 0 }),
+            ],
+          },
+        ],
+      }),
+    ).not.toBe(withWorkout);
+
+    expect(
+      buildWeeklyReviewInputHash({
+        ...base,
+        strengthWorkouts: [{ ...workout, completed: true }],
+      }),
+    ).not.toBe(withWorkout);
+
+    expect(
+      buildWeeklyReviewInputHash({
+        ...base,
+        strengthWorkouts: [
+          { ...workout, completed: true },
+          strengthWorkout({ id: 'workout-2', date: '2026-12-03' }),
+        ],
+      }),
+    ).not.toBe(
+      buildWeeklyReviewInputHash({
+        ...base,
+        strengthWorkouts: [
+          workout,
+          strengthWorkout({ id: 'workout-2', date: '2026-12-03' }),
+        ],
+      }),
+    );
   });
 });

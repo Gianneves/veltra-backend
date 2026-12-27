@@ -12,6 +12,8 @@ import type { Goal } from 'src/goals/entities/goal.entity';
 import type { AgePlanAdjustment } from 'src/health/age-policy';
 import type { HealthAlert } from 'src/health/health-alerts.service';
 import { assessAdherence } from 'src/insights/adherence';
+import type { StrengthWorkout } from 'src/strength-workouts/entities/strength-workout.entity';
+import type { StrengthWorkoutExercise } from 'src/strength-workouts/entities/strength-workout-exercise.entity';
 import type { AthleteProfile } from 'src/training-plans/athlete-profile.service';
 import type { TrainingPlan } from 'src/training-plans/entities/training-plan.entity';
 import type { TrainingSession } from 'src/training-plans/entities/training-session.entity';
@@ -85,6 +87,7 @@ export interface WeeklyReviewMetricsInput {
   weekStart: Date;
   weekEnd: Date;
   now: Date;
+  strengthWorkouts?: StrengthWorkout[];
 }
 
 export interface WeeklyReviewAchievementsInput {
@@ -108,6 +111,7 @@ export interface WeeklyReviewContextInput {
   achievements: WeeklyReviewAchievement[];
   recentActivitySummary?: RecentActivitySummary | null;
   proposalTargets?: WeeklyReviewProposalTargets;
+  strengthWorkouts?: StrengthWorkout[];
 }
 
 export interface WeeklyReviewHashWeek {
@@ -126,6 +130,7 @@ export interface WeeklyReviewHashInput {
   achievements: WeeklyReviewAchievement[];
   recentActivitySummary?: RecentActivitySummary | null;
   nextWeeks?: WeeklyReviewHashWeek[];
+  strengthWorkouts?: StrengthWorkout[];
 }
 
 export interface WeeklyReviewProposal {
@@ -222,6 +227,35 @@ export function resolveWeeklyReviewWindow(
   return { weekStart: start, weekEnd };
 }
 
+/**
+ * Data local `YYYY-MM-DD` (ano/mês/dia do servidor, não UTC) para comparar
+ * datas de Treino de força com a janela da semana sem deslocar o dia.
+ */
+export function localDateOnly(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function sortedWorkoutExercises(
+  workout: StrengthWorkout,
+): StrengthWorkoutExercise[] {
+  return [...(workout.exercises ?? [])].sort((a, b) => a.position - b.position);
+}
+
+function workoutsInWeek(
+  workouts: StrengthWorkout[] | undefined,
+  weekStart: Date,
+  weekEnd: Date,
+): StrengthWorkout[] {
+  const start = localDateOnly(weekStart);
+  const end = localDateOnly(weekEnd);
+  return [...(workouts ?? [])]
+    .filter((workout) => workout.date >= start && workout.date < end)
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+
 export function resolveWeeklyReviewAnchor(
   sessions: TrainingSession[] | undefined,
 ): WeeklyReviewAnchor {
@@ -288,6 +322,11 @@ export function buildWeeklyReviewMetrics(
   const { sessions, activities, weekStart, weekEnd, now } = input;
   const trainingSessions = sessions.filter(
     (session) => session.type !== 'rest',
+  );
+  const strengthWorkouts = workoutsInWeek(
+    input.strengthWorkouts,
+    weekStart,
+    weekEnd,
   );
   const runs = activities.filter((activity) =>
     isRunInsideWindow(activity, weekStart, weekEnd),
@@ -361,9 +400,10 @@ export function buildWeeklyReviewMetrics(
   return {
     plannedKm,
     actualKm,
-    plannedSessions: trainingSessions.length,
-    completedSessions: trainingSessions.filter((session) => session.completed)
-      .length,
+    plannedSessions: trainingSessions.length + strengthWorkouts.length,
+    completedSessions:
+      trainingSessions.filter((session) => session.completed).length +
+      strengthWorkouts.filter((workout) => workout.completed).length,
     longRun,
     quality,
     pace,
@@ -590,6 +630,21 @@ export function buildWeeklyReviewContext(
           ? 'rest'
           : sessionStatus(session, input.now, input.weekEnd),
     })),
+    treinosDeForca: workoutsInWeek(
+      input.strengthWorkouts,
+      input.weekStart,
+      input.weekEnd,
+    ).map((workout) => ({
+      data: workout.date,
+      nome: workout.name,
+      concluido: Boolean(workout.completed),
+      exercicios: sortedWorkoutExercises(workout).map((exercise) => ({
+        nome: exercise.name,
+        series: exercise.sets,
+        repeticoes: exercise.reps,
+        cargaKg: exercise.loadKg,
+      })),
+    })),
     atividades: input.activities
       .filter((activity) =>
         isRunInsideWindow(activity, input.weekStart, input.weekEnd),
@@ -731,6 +786,22 @@ export function buildWeeklyReviewInputHash(
       idade: input.profile.age ?? null,
     },
     sessoes: input.sessions.map(hashSession),
+    treinosDeForca: workoutsInWeek(
+      input.strengthWorkouts,
+      input.weekStart,
+      input.weekEnd,
+    ).map((workout) => ({
+      data: workout.date,
+      nome: workout.name,
+      concluido: Boolean(workout.completed),
+      exercicios: sortedWorkoutExercises(workout).map((exercise) => ({
+        posicao: exercise.position,
+        nome: exercise.name,
+        series: exercise.sets,
+        repeticoes: exercise.reps,
+        cargaKg: exercise.loadKg,
+      })),
+    })),
     atividades: input.activities.map((activity) => ({
       id: activity.id,
       data: activityDate(activity)?.toISOString() ?? null,

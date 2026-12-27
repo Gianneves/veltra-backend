@@ -333,6 +333,27 @@ describe('AiService', () => {
     expect(CRITICAL_EVIDENCE_RULES).toMatch(/voltas/i);
   });
 
+  it('prompt do Balanço semanal explica Treinos de força nas métricas e proíbe criar, alterar ou propor', async () => {
+    await service.generateWeeklyReview('contexto do balanço');
+
+    const calls = completeCalls(provider);
+    const [request] = calls[calls.length - 1];
+    const system = request.messages[0].content;
+
+    expect(system).toMatch(
+      /sessoesPlanejadas[\s\S]{0,80}sessoesConcluidas[\s\S]{0,120}Treinos de força/i,
+    );
+    expect(system).toMatch(/treinosDeForca[\s\S]{0,160}comentário em texto/i);
+    expect(system).toMatch(
+      /nunca[\s\S]{0,80}(cria|crie|criar|altera|altere|alterar|propõe|proponha|propor)[\s\S]{0,60}Treino de força/i,
+    );
+    expect(system).toMatch(/Propostas[\s\S]{0,120}Sessões de corrida/i);
+    expect(request.task).toBe('weekly_review');
+    expect(request.temperature).toBe(0.2);
+    expect(request.maxTokens).toBe(2000);
+    expect(request.timeoutMs).toBe(45000);
+  });
+
   it('devolve null quando o parser do balanço semanal não recebe o JSON esperado', async () => {
     provider.complete.mockResolvedValue(result('não é json'));
 

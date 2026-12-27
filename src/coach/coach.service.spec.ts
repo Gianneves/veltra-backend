@@ -8,6 +8,7 @@ import { Goal } from 'src/goals/entities/goal.entity';
 import { HealthAlertsService } from 'src/health/health-alerts.service';
 import { HealthGuidanceService } from 'src/health-guidance/health-guidance.service';
 import { RedisService } from 'src/redis/redis.service';
+import { StrengthWorkoutsService } from 'src/strength-workouts/strength-workouts.service';
 import { AthleteProfileService } from 'src/training-plans/athlete-profile.service';
 import { TrainingPlan } from 'src/training-plans/entities/training-plan.entity';
 import { TrainingSession } from 'src/training-plans/entities/training-session.entity';
@@ -116,6 +117,7 @@ describe('CoachService', () => {
     deleteReportsForConversations: jest.Mock;
   };
   let redis: ReturnType<typeof fakeRedis>;
+  let strengthWorkoutsService: { findForCoach: jest.Mock };
 
   beforeEach(async () => {
     conversationRepository = {
@@ -193,6 +195,9 @@ describe('CoachService', () => {
       deleteReportsForConversations: jest.fn().mockResolvedValue(undefined),
     };
     redis = fakeRedis();
+    strengthWorkoutsService = {
+      findForCoach: jest.fn().mockResolvedValue([]),
+    };
     aiService = {
       generateCoachReplyStream: jest
         .fn()
@@ -233,6 +238,10 @@ describe('CoachService', () => {
         { provide: AthleteProfileService, useValue: athleteProfileService },
         { provide: AiService, useValue: aiService },
         { provide: HealthAlertsService, useValue: healthAlertsService },
+        {
+          provide: StrengthWorkoutsService,
+          useValue: strengthWorkoutsService,
+        },
         {
           provide: HealthGuidanceService,
           useValue: healthGuidanceService,
@@ -323,6 +332,104 @@ describe('CoachService', () => {
 
     const prompt = systemPromptFrom(aiService.generateCoachReplyStream);
     expect(prompt).toContain(CRITICAL_EVIDENCE_RULES);
+  });
+
+  it('inclui os Treinos de força da janela de findForCoach no contexto do chat', async () => {
+    strengthWorkoutsService.findForCoach.mockResolvedValue([
+      {
+        id: 'workout-1',
+        userId: 'user-1',
+        date: '2026-12-01',
+        name: 'Upper 1',
+        completed: true,
+        exercises: [
+          {
+            id: 'ex-2',
+            workoutId: 'workout-1',
+            position: 1,
+            name: 'Remada',
+            sets: 4,
+            reps: 8,
+            loadKg: 30,
+          },
+          {
+            id: 'ex-1',
+            workoutId: 'workout-1',
+            position: 0,
+            name: 'Supino',
+            sets: 3,
+            reps: 10,
+            loadKg: 40,
+          },
+        ],
+      },
+      {
+        id: 'workout-2',
+        userId: 'user-1',
+        date: '2026-12-05',
+        name: 'Lower',
+        completed: false,
+        exercises: [
+          {
+            id: 'ex-3',
+            workoutId: 'workout-2',
+            position: 0,
+            name: 'Agachamento',
+            sets: 4,
+            reps: 6,
+            loadKg: 60,
+          },
+        ],
+      },
+    ]);
+
+    await service.streamMessage(
+      'user-1',
+      'Como estão meus treinos?',
+      'conv-1',
+      jest.fn(),
+    );
+
+    expect(strengthWorkoutsService.findForCoach).toHaveBeenCalledTimes(1);
+    const [userId, calledNow] = strengthWorkoutsService.findForCoach.mock
+      .calls[0] as [string, Date];
+    expect(userId).toBe('user-1');
+    expect(calledNow).toBeInstanceOf(Date);
+    const today = new Date();
+    expect(calledNow.getFullYear()).toBe(today.getFullYear());
+    expect(calledNow.getMonth()).toBe(today.getMonth());
+    expect(calledNow.getDate()).toBe(today.getDate());
+
+    const prompt = systemPromptFrom(aiService.generateCoachReplyStream);
+    expect(prompt).toContain('Treinos de força do atleta:');
+    expect(prompt).toContain(
+      '- 2026-12-01 · Upper 1 · concluído · Supino: 3x10, 40 kg; Remada: 4x8, 30 kg',
+    );
+    expect(prompt).toContain(
+      '- 2026-12-05 · Lower · planejado · Agachamento: 4x6, 60 kg',
+    );
+    expect(prompt.indexOf('2026-12-01')).toBeLessThan(
+      prompt.indexOf('2026-12-05'),
+    );
+    expect(prompt).not.toContain('outro atleta');
+  });
+
+  it('omite a seção de Treinos de força quando não há treinos', async () => {
+    await service.streamMessage('user-1', 'Como estou?', 'conv-1', jest.fn());
+
+    const prompt = systemPromptFrom(aiService.generateCoachReplyStream);
+    expect(prompt).not.toContain('Treinos de força do atleta:');
+  });
+
+  it('prompt do chat comenta Treinos de força em texto e proíbe criar, alterar ou propor', async () => {
+    await service.streamMessage('user-1', 'Como estou?', 'conv-1', jest.fn());
+
+    const prompt = systemPromptFrom(aiService.generateCoachReplyStream);
+    expect(prompt).toMatch(/Treinos de força[\s\S]{0,160}em texto/i);
+    expect(prompt).toMatch(
+      /nunca[\s\S]{0,60}(cria|crie|criar|altera|altere|alterar|propõe|proponha|propor)[\s\S]{0,40}Treino de força/i,
+    );
+    expect(prompt).toMatch(/Propostas[\s\S]{0,100}Sessões de corrida/i);
   });
 
   it('mantém a proposta do chat sujeita à validação existente', async () => {

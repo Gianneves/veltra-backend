@@ -8,6 +8,9 @@ import { ProposalValidationService } from 'src/coach/proposal-validation.service
 import { Goal } from 'src/goals/entities/goal.entity';
 import { HealthAlertsService } from 'src/health/health-alerts.service';
 import { RedisService } from 'src/redis/redis.service';
+import { StrengthWorkout } from 'src/strength-workouts/entities/strength-workout.entity';
+import { StrengthWorkoutExercise } from 'src/strength-workouts/entities/strength-workout-exercise.entity';
+import { StrengthWorkoutsService } from 'src/strength-workouts/strength-workouts.service';
 import { AthleteProfileService } from 'src/training-plans/athlete-profile.service';
 import { TrainingPlan } from 'src/training-plans/entities/training-plan.entity';
 import { TrainingSession } from 'src/training-plans/entities/training-session.entity';
@@ -141,6 +144,33 @@ const extraActivity = {
   start_date: new Date(2026, 11, 3, 8, 0, 0),
 } as Activity;
 
+const strengthExercise = (
+  overrides: Partial<StrengthWorkoutExercise> = {},
+): StrengthWorkoutExercise =>
+  ({
+    id: 'exercise-1',
+    workoutId: 'workout-1',
+    position: 0,
+    name: 'Supino',
+    sets: 3,
+    reps: 10,
+    loadKg: 40,
+    ...overrides,
+  }) as StrengthWorkoutExercise;
+
+const strengthWorkout = (
+  overrides: Partial<StrengthWorkout> = {},
+): StrengthWorkout =>
+  ({
+    id: 'workout-1',
+    userId: 'user-1',
+    date: '2026-12-01',
+    name: 'Upper 1',
+    completed: false,
+    exercises: [strengthExercise()],
+    ...overrides,
+  }) as StrengthWorkout;
+
 const profile = {
   level: 'intermediate',
   hasData: true,
@@ -191,6 +221,7 @@ describe('WeeklyReviewsService', () => {
   let achievementsService: { getAchievements: jest.Mock };
   let healthAlertsService: { getAlerts: jest.Mock };
   let redisService: { setNx: jest.Mock; get: jest.Mock };
+  let strengthWorkoutsService: { findInDateRange: jest.Mock };
   let storedReview: WeeklyReview | null;
   let reviewSequence: number;
 
@@ -339,6 +370,9 @@ describe('WeeklyReviewsService', () => {
       setNx: jest.fn().mockResolvedValue(true),
       get: jest.fn().mockResolvedValue(null),
     };
+    strengthWorkoutsService = {
+      findInDateRange: jest.fn().mockResolvedValue([]),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -358,6 +392,10 @@ describe('WeeklyReviewsService', () => {
         {
           provide: ProposalValidationService,
           useValue: proposalValidationService,
+        },
+        {
+          provide: StrengthWorkoutsService,
+          useValue: strengthWorkoutsService,
         },
       ],
     }).compile();
@@ -1737,5 +1775,225 @@ describe('WeeklyReviewsService', () => {
 
     expect(unchanged.state).toBe('partial');
     expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(1);
+  });
+
+  it('busca os Treinos de força da semana com datas locais e os passa às métricas, ao contexto e ao hash', async () => {
+    const workout = strengthWorkout({
+      date: '2026-12-01',
+      completed: true,
+      exercises: [
+        strengthExercise({
+          id: 'ex-2',
+          position: 1,
+          name: 'Remada',
+          sets: 4,
+          reps: 8,
+          loadKg: 30,
+        }),
+        strengthExercise({
+          id: 'ex-1',
+          position: 0,
+          name: 'Supino',
+          sets: 3,
+          reps: 10,
+          loadKg: 40,
+        }),
+      ],
+    });
+    strengthWorkoutsService.findInDateRange.mockResolvedValue([workout]);
+
+    const first = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    expect(first.state).toBe('pending');
+    expect(first.review?.metrics.plannedSessions).toBe(3);
+    expect(first.review?.metrics.completedSessions).toBe(2);
+
+    expect(strengthWorkoutsService.findInDateRange).toHaveBeenCalledWith(
+      'user-1',
+      '2026-11-30',
+      '2026-12-06',
+    );
+
+    await flush();
+    const second = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+
+    expect(second.state).toBe('partial');
+    expect(second.review?.metrics.plannedSessions).toBe(3);
+    expect(second.review?.metrics.completedSessions).toBe(2);
+
+    const [contextArg] = aiService.generateWeeklyReview.mock.calls[0] as [
+      string,
+    ];
+    const context = JSON.parse(contextArg) as { treinosDeForca: unknown };
+    expect(context.treinosDeForca).toEqual([
+      {
+        data: '2026-12-01',
+        nome: 'Upper 1',
+        concluido: true,
+        exercicios: [
+          { nome: 'Supino', series: 3, repeticoes: 10, cargaKg: 40 },
+          { nome: 'Remada', series: 4, repeticoes: 8, cargaKg: 30 },
+        ],
+      },
+    ]);
+
+    const summary = buildRecentActivitySummary({
+      activities: [activity],
+      profile: profile as never,
+      now: NOW,
+    });
+    expect(storedReview?.inputHash).toBe(
+      buildWeeklyReviewInputHash({
+        weekStart: WEEK_START,
+        weekEnd: WEEK_END,
+        plan,
+        sessions: plan.sessions ?? [],
+        activities: [activity],
+        goal: activeGoal,
+        profile: profile as never,
+        achievements: [],
+        recentActivitySummary: summary,
+        nextWeeks: [],
+        strengthWorkouts: [workout],
+      }),
+    );
+  });
+
+  it('muda o hash e regenera o Balanço partial ao incluir, editar, concluir ou excluir um Treino de força', async () => {
+    await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    await flush();
+
+    expect(storedReview?.status).toBe('partial');
+    const initialHash = storedReview?.inputHash;
+    const baseExpected = (strengthWorkouts: StrengthWorkout[]) => {
+      const summary = buildRecentActivitySummary({
+        activities: [activity],
+        profile: profile as never,
+        now: NOW,
+      });
+      return buildWeeklyReviewInputHash({
+        weekStart: WEEK_START,
+        weekEnd: WEEK_END,
+        plan,
+        sessions: plan.sessions ?? [],
+        activities: [activity],
+        goal: activeGoal,
+        profile: profile as never,
+        achievements: [],
+        recentActivitySummary: summary,
+        nextWeeks: [],
+        strengthWorkouts,
+      });
+    };
+    expect(initialHash).toBe(baseExpected([]));
+
+    const workout = strengthWorkout({ date: '2026-12-01' });
+    const changes: Array<{
+      label: string;
+      workouts: StrengthWorkout[];
+    }> = [
+      { label: 'incluir', workouts: [workout] },
+      { label: 'editar', workouts: [{ ...workout, name: 'Upper 2' }] },
+      {
+        label: 'concluir',
+        workouts: [{ ...workout, name: 'Upper 2', completed: true }],
+      },
+      { label: 'excluir', workouts: [] },
+    ];
+
+    let previousHash = initialHash;
+    let expectedAiCalls = 1;
+    for (const change of changes) {
+      strengthWorkoutsService.findInDateRange.mockResolvedValue(
+        change.workouts,
+      );
+
+      const regenerating = await service.getForWeek(
+        'user-1',
+        WEEK_START_ISO,
+        NOW,
+      );
+      expect(regenerating.state).toBe('pending');
+      await flush();
+
+      const updated = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+      expect(updated.state).toBe('partial');
+      expectedAiCalls += 1;
+      expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(
+        expectedAiCalls,
+      );
+      expect(storedReview?.inputHash).toBe(baseExpected(change.workouts));
+      expect(storedReview?.inputHash).not.toBe(previousHash);
+      expect(updated.review?.metrics.plannedSessions).toBe(
+        2 + change.workouts.length,
+      );
+      expect(updated.review?.metrics.completedSessions).toBe(
+        1 + change.workouts.filter((item) => item.completed).length,
+      );
+      previousHash = storedReview?.inputHash;
+    }
+  });
+
+  it('recalcula as métricas com Treinos de força no Balanço final sem regerar texto nem propostas', async () => {
+    const content = { ...aiContent, achievements: [] };
+    const proposals = [{ key: 'proposal-1' }];
+    storedReview = {
+      id: 'review-1',
+      userId: 'user-1',
+      planId: plan.id,
+      weekStart: WEEK_START_ISO,
+      status: 'final',
+      inputHash: 'hash-final',
+      content,
+      proposals,
+      decisions: [],
+      includedActivityIds: ['activity-long'],
+      generatedAt: NOW,
+      finalizedAt: AFTER_WEEK,
+      updatedAt: NOW,
+    } as WeeklyReview;
+
+    strengthWorkoutsService.findInDateRange.mockResolvedValue([
+      strengthWorkout({ date: '2026-12-01', completed: true }),
+    ]);
+
+    const first = await service.getForWeek(
+      'user-1',
+      WEEK_START_ISO,
+      AFTER_WEEK,
+    );
+
+    expect(first.state).toBe('final');
+    expect(first.review?.metrics.plannedSessions).toBe(3);
+    expect(first.review?.metrics.completedSessions).toBe(2);
+    expect(first.review?.content).toEqual(content);
+    expect(first.review?.proposals).toEqual(proposals);
+    expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
+
+    strengthWorkoutsService.findInDateRange.mockResolvedValue([
+      strengthWorkout({
+        id: 'workout-1',
+        date: '2026-12-01',
+        completed: true,
+      }),
+      strengthWorkout({
+        id: 'workout-2',
+        date: '2026-12-03',
+        completed: false,
+      }),
+    ]);
+
+    const second = await service.getForWeek(
+      'user-1',
+      WEEK_START_ISO,
+      AFTER_WEEK,
+    );
+
+    expect(second.state).toBe('final');
+    expect(second.review?.metrics.plannedSessions).toBe(4);
+    expect(second.review?.metrics.completedSessions).toBe(2);
+    expect(second.review?.content).toEqual(content);
+    expect(second.review?.proposals).toEqual(proposals);
+    expect(storedReview?.inputHash).toBe('hash-final');
+    expect(aiService.generateWeeklyReview).not.toHaveBeenCalled();
   });
 });

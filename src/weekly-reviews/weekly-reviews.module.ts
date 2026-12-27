@@ -7,6 +7,7 @@ import { SessionModule } from 'src/auth/session.module';
 import { CoachModule } from 'src/coach/coach.module';
 import { Goal } from 'src/goals/entities/goal.entity';
 import { HealthModule } from 'src/health/health.module';
+import { StrengthWorkoutsModule } from 'src/strength-workouts/strength-workouts.module';
 import { AthleteProfileService } from 'src/training-plans/athlete-profile.service';
 import { TrainingPlan } from 'src/training-plans/entities/training-plan.entity';
 import { TrainingSession } from 'src/training-plans/entities/training-session.entity';
@@ -30,6 +31,7 @@ import { WeeklyReviewsService } from './weekly-reviews.service';
     AchievementsModule,
     SessionModule,
     CoachModule,
+    StrengthWorkoutsModule,
   ],
   controllers: [WeeklyReviewsController],
   providers: [WeeklyReviewsService, AthleteProfileService],
