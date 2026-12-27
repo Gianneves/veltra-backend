@@ -129,12 +129,17 @@ function createHarness(initial: {
         return Promise.resolve(found ?? null);
       },
     ),
-    save: jest.fn((user: User) => {
-      const index = state.users.findIndex((item) => item.id === user.id);
-      if (index >= 0) state.users[index] = { ...state.users[index], ...user };
-      else state.users.push({ ...user });
-      return Promise.resolve(user);
-    }),
+    update: jest.fn(
+      (id: string, partial: Partial<User>): Promise<{ affected: number }> => {
+        let affected = 0;
+        state.users = state.users.map((user) => {
+          if (user.id !== id) return user;
+          affected += 1;
+          return { ...user, ...partial };
+        });
+        return Promise.resolve({ affected });
+      },
+    ),
     manager: { transaction },
   };
 
@@ -664,6 +669,18 @@ describe('BodyMeasurementsService', () => {
       'BODY_MEASUREMENT_NOT_FOUND',
     );
     expect(harness.state.measurements).toHaveLength(1);
+
+    const view = await service.deleteMeasurement('user-1', '2026-12-01');
+
+    expect(view.measurements).toEqual([]);
+    expect(view.latest).toEqual(EMPTY_LATEST);
+    expect(harness.state.measurements).toHaveLength(0);
+
+    await expectHttpError(
+      service.deleteMeasurement('user-1', '2026-12-01'),
+      404,
+      'BODY_MEASUREMENT_NOT_FOUND',
+    );
   });
 
   it('aceita consentimento de forma idempotente sem criar medida', async () => {

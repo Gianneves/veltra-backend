@@ -29,13 +29,8 @@ export class BodyMeasurementsService {
   ) {}
 
   async getView(userId: string): Promise<BodyMeasurementsView> {
-    const consent = await this.hasConsent(userId);
-    if (!consent) return buildBodyMeasurementsView([], false);
-
-    const rows = await this.measurementRepository.find({
-      where: { userId },
-      order: { date: 'DESC' },
-    });
+    const rows = await this.loadOwnedRows(userId);
+    if (!rows) return buildBodyMeasurementsView([], false);
     return buildBodyMeasurementsView(rows, true);
   }
 
@@ -108,8 +103,9 @@ export class BodyMeasurementsService {
       select: ['id', 'bodyMeasurementsConsentAt'],
     });
     if (user && !user.bodyMeasurementsConsentAt) {
-      user.bodyMeasurementsConsentAt = now;
-      await this.userRepository.save(user);
+      await this.userRepository.update(user.id, {
+        bodyMeasurementsConsentAt: now,
+      });
     }
     return this.getView(userId);
   }
@@ -127,14 +123,19 @@ export class BodyMeasurementsService {
   }
 
   async getSnapshot(userId: string): Promise<BodyMeasurementsSnapshotResult> {
-    const consent = await this.hasConsent(userId);
-    if (!consent) return null;
+    const rows = await this.loadOwnedRows(userId);
+    if (!rows) return null;
+    return buildBodyMeasurementsSnapshot(rows, true);
+  }
 
-    const rows = await this.measurementRepository.find({
+  private async loadOwnedRows(
+    userId: string,
+  ): Promise<BodyMeasurement[] | null> {
+    if (!(await this.hasConsent(userId))) return null;
+    return this.measurementRepository.find({
       where: { userId },
       order: { date: 'DESC' },
     });
-    return buildBodyMeasurementsSnapshot(rows, true);
   }
 
   private async hasConsent(userId: string): Promise<boolean> {
@@ -202,9 +203,10 @@ export class BodyMeasurementsService {
         continue;
       }
       if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
-        throw new BadRequestException(
-          'Valor de medida corporal inválido: informe um número finito e positivo.',
-        );
+        throw new BadRequestException({
+          message:
+            'Valor de medida corporal inválido: informe um número finito e positivo.',
+        });
       }
       values[field] = raw;
     }
