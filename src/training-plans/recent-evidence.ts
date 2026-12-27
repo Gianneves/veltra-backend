@@ -606,7 +606,7 @@ export function resolvePlanPaces(input: PlanPacesInput): ResolvedPlanPaces {
 }
 
 export const BENCHMARK_RETRY_NOTE =
-  'Não encontrei o trecho de 3 km forte na sua atividade. Registre a volta de 3 km no relógio e repita a Sessão de benchmark para eu atualizar seu Benchmark de 3 km.';
+  'Não encontrei o trecho de 3 km na sua corrida. Registre a volta de 3 km e repita o teste de 3 km para eu gerar seu Plano.';
 
 export interface BenchmarkExtractionResult {
   timeSeconds: number;
