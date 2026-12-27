@@ -334,7 +334,7 @@ describe('CoachService', () => {
     expect(prompt).toContain(CRITICAL_EVIDENCE_RULES);
   });
 
-  it('inclui os Treinos de força da janela de findForCoach no contexto do chat', async () => {
+  it('inclui os Treinos de força da janela recente no contexto do chat', async () => {
     strengthWorkoutsService.findForCoach.mockResolvedValue([
       {
         id: 'workout-1',
