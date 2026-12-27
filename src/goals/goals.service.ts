@@ -1,7 +1,11 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import { Goal } from './entities/goal.entity';
+import { Goal, type GoalStatus } from './entities/goal.entity';
 import { Milestone } from './entities/milestone.entity';
 import { CreateGoalDto } from './dto/create-goal.dto';
 import { UpdateGoalDto } from './dto/update-goal.dto';
@@ -25,7 +29,9 @@ interface GoalDraft extends GoalAssessmentDraft {
   targetDate: string;
   discipline: string;
   currentProgress: number;
-  status: string;
+  status: GoalStatus;
+  benchmarkDate?: string | null;
+  benchmarkBeforePlan?: boolean;
   threeKmTime: number;
   targetTime: number | null;
   longestRunDistance?: number;
@@ -78,6 +84,11 @@ export class GoalsService {
     }
 
     const draft = this.draftFromGoal(existing, dto);
+    await this.validateBenchmarkDateForUser(
+      userId,
+      dto.benchmarkDate ?? existing?.benchmarkDate ?? undefined,
+      draft.targetDate,
+    );
     const withMarker = this.withVerifiedMarker(existing, draft);
     const { assessment } = await this.evaluateDraft(
       userId,
@@ -110,6 +121,11 @@ export class GoalsService {
   async create(createGoalDto: CreateGoalDto, userId: string) {
     const choices = validateAssessmentChoices(createGoalDto.assessmentChoices);
     const draft = this.draftFromGoal(null, createGoalDto);
+    const benchmarkDate = await this.validateBenchmarkDateForUser(
+      userId,
+      createGoalDto.benchmarkDate,
+      draft.targetDate,
+    );
     const { assessment } = await this.evaluateDraft(userId, null, draft);
     const adjusted = applyAssessmentChoices(
       draft,
@@ -125,7 +141,9 @@ export class GoalsService {
       startDate,
       discipline: adjusted.discipline ?? adjusted.title,
       currentProgress: adjusted.currentProgress,
-      status: 'active',
+      status: benchmarkDate ? 'pending_benchmark' : 'active',
+      benchmarkDate: benchmarkDate ?? null,
+      benchmarkBeforePlan: true,
       userId,
       runDays: adjusted.runDays,
       longRunDay: adjusted.longRunDay,
@@ -159,6 +177,20 @@ export class GoalsService {
     );
 
     savedGoal.milestones = await this.milestoneRepository.save(milestones);
+
+    if (benchmarkDate) {
+      try {
+        await this.trainingPlansService.startBenchmarkCycle(
+          savedGoal,
+          benchmarkDate,
+        );
+      } catch (err) {
+        console.error('Erro ao gerar Sessão de benchmark:', err);
+        savedGoal.status = 'benchmark_failed';
+        return this.goalRepository.save(savedGoal);
+      }
+      return savedGoal;
+    }
 
     try {
       await this.trainingPlansService.regenerateFromGoal(savedGoal, {
@@ -300,6 +332,8 @@ export class GoalsService {
       discipline: draft.discipline,
       currentProgress: draft.currentProgress,
       status: draft.status,
+      benchmarkDate: draft.benchmarkDate ?? null,
+      benchmarkBeforePlan: draft.benchmarkBeforePlan ?? false,
       runDays: draft.runDays,
       longRunDay: draft.longRunDay,
       daysPerWeek: draft.daysPerWeek,
@@ -335,7 +369,12 @@ export class GoalsService {
           : (goal?.startDate ?? null),
       discipline: pick('discipline', goal?.discipline ?? ''),
       currentProgress: pick('currentProgress', goal?.currentProgress ?? 0),
-      status: pick('status', goal?.status ?? 'active'),
+      status: goal?.status ?? 'active',
+      benchmarkDate:
+        source.benchmarkDate !== undefined
+          ? source.benchmarkDate
+          : (goal?.benchmarkDate ?? null),
+      benchmarkBeforePlan: goal?.benchmarkBeforePlan ?? false,
       threeKmTime: pick('threeKmTime', goal?.threeKmTime ?? 0),
       threeKmVerifiedAt: null,
       targetTime:
@@ -389,6 +428,75 @@ export class GoalsService {
       Math.ceil((target.getTime() - start.getTime()) / WEEK_MS),
       1,
     );
+  }
+
+  private async validateBenchmarkDateForUser(
+    userId: string,
+    raw: string | undefined | null,
+    targetDate: string,
+  ): Promise<string | null> {
+    const age = await this.athleteProfileService.getAge(userId);
+    if (age !== undefined && age < 12) return null;
+
+    return this.validateBenchmarkDate(raw, targetDate);
+  }
+
+  private validateBenchmarkDate(
+    raw: string | undefined | null,
+    targetDate: string,
+  ): string {
+    if (typeof raw !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+      throw this.invalidBenchmarkDate();
+    }
+
+    const [year, month, day] = raw.split('-').map(Number);
+    const date = new Date(year, month - 1, day);
+    if (
+      date.getFullYear() !== year ||
+      date.getMonth() !== month - 1 ||
+      date.getDate() !== day
+    ) {
+      throw this.invalidBenchmarkDate();
+    }
+
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    if (date.getTime() < today.getTime()) {
+      throw this.invalidBenchmarkDate();
+    }
+
+    const target = this.parseLocalTargetDate(targetDate);
+    if (!target || date.getTime() >= target.getTime()) {
+      throw this.invalidBenchmarkDate();
+    }
+
+    return raw;
+  }
+
+  private parseLocalTargetDate(value: string): Date | null {
+    if (typeof value !== 'string' || value.trim().length === 0) return null;
+
+    const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+    if (dateOnly) {
+      const date = new Date(
+        Number(dateOnly[1]),
+        Number(dateOnly[2]) - 1,
+        Number(dateOnly[3]),
+      );
+      return Number.isNaN(date.getTime()) ? null : date;
+    }
+
+    const parsed = new Date(value);
+    if (Number.isNaN(parsed.getTime())) return null;
+    return new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
+  }
+
+  private invalidBenchmarkDate(): BadRequestException {
+    return new BadRequestException({
+      code: 'INVALID_BENCHMARK_DATE',
+      message:
+        'Informe o dia da Sessão de benchmark: ele precisa ser hoje ou uma data futura, anterior à data alvo.',
+    });
   }
 
   private normalizeOptionalDate(value?: string | null): string | null {

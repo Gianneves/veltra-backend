@@ -10,6 +10,14 @@ import {
 import { Milestone } from './milestone.entity';
 import { v7 as uuidv7 } from 'uuid';
 
+export type GoalStatus =
+  | 'active'
+  | 'completed'
+  | 'pending_benchmark'
+  | 'benchmark_failed'
+  | 'plan_failed'
+  | 'superseded';
+
 @Entity('goals')
 export class Goal {
   @PrimaryColumn('uuid')
@@ -37,7 +45,13 @@ export class Goal {
   currentProgress!: number;
 
   @Column({ default: 'active' })
-  status!: string;
+  status!: GoalStatus;
+
+  @Column({ type: 'varchar', nullable: true })
+  benchmarkDate?: string | null;
+
+  @Column({ default: false })
+  benchmarkBeforePlan!: boolean;
 
   @Column('simple-json', { nullable: true })
   runDays?: string[];

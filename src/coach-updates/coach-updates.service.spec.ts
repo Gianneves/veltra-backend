@@ -184,9 +184,9 @@ function createHarness(options: HarnessOptions = {}) {
 
   const goalRepository = {
     findOne: jest.fn(
-      ({ where }: { where: { userId: string; status: string } }) =>
+      ({ where }: { where: { userId: string; status: unknown } }) =>
         Promise.resolve(
-          where.status === 'active'
+          matchesGoalStatus('active', where.status)
             ? { id: GOAL_ID, userId: where.userId, status: 'active' }
             : null,
         ),
@@ -275,6 +275,15 @@ async function buildService(harness: ReturnType<typeof createHarness>) {
   }).compile();
 
   return module.get<CoachUpdatesService>(CoachUpdatesService);
+}
+
+function matchesGoalStatus(actual: string, condition: unknown): boolean {
+  if (typeof condition === 'string') return actual === condition;
+  if (condition && typeof condition === 'object' && 'type' in condition) {
+    const operator = condition as { type: string; value?: unknown };
+    if (operator.type === 'not') return actual !== operator.value;
+  }
+  return true;
 }
 
 describe('CoachUpdatesService', () => {

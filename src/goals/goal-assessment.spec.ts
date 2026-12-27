@@ -62,7 +62,7 @@ function draft(
 }
 
 describe('goal-assessment', () => {
-  it('detecta Benchmark inconsistente só acima de 5%', () => {
+  it('não emite BENCHMARK_INCONSISTENT nem declaredBenchmark e mantém tempo-alvo, maior corrida e dias', () => {
     const equivalent = resolveThreeKmEquivalent(calculateVdot(5, 1500))!;
     const effort = {
       distanceKm: 5,
@@ -72,36 +72,38 @@ describe('goal-assessment', () => {
       achievedAt: '2026-09-10T12:00:00.000Z',
     };
     const p = profile({
-      level: 'novice',
-      recentForm: recentForm({ hasData: true, runs: 9, runsPerWeek: 3 }),
+      level: 'beginner',
       recentBestEfforts: [effort],
+      recentLongest90dRun: {
+        distanceKm: 10,
+        timeSeconds: 3300,
+        achievedAt: '2026-09-10T12:00:00.000Z',
+      },
+    });
+    const predictedTime = Math.round(367.2 * 10);
+
+    const result = evaluateGoalAssessment({
+      draft: draft({
+        threeKmTime: Math.ceil(equivalent * 0.95) - 1,
+        targetTime: Math.round(predictedTime * 0.95),
+        longestRunDistance: 13000,
+        runDays: ['Seg', 'Ter', 'Qua', 'Qui', 'Sex'],
+        longRunDay: 'Sáb',
+      }),
+      profile: p,
+      weeksToGoal: 6,
     });
 
-    const borderline = evaluateGoalAssessment({
-      draft: draft({ threeKmTime: Math.ceil(equivalent * 0.95) }),
-      profile: p,
-      weeksToGoal: 12,
-    });
-    expect(
-      borderline.inconsistencies.some(
-        (item) => item.code === 'BENCHMARK_INCONSISTENT',
-      ),
-    ).toBe(false);
-
-    const fast = evaluateGoalAssessment({
-      draft: draft({ threeKmTime: Math.ceil(equivalent * 0.95) - 1 }),
-      profile: p,
-      weeksToGoal: 12,
-    });
-    const benchmark = fast.inconsistencies.find(
-      (item) => item.code === 'BENCHMARK_INCONSISTENT',
-    );
-    expect(benchmark).toBeDefined();
-    expect(benchmark?.conservative).toEqual({
-      threeKmTime: Math.round(equivalent),
-    });
-    expect(benchmark?.message).toContain('Seu Benchmark de 3 km');
-    expect(benchmark?.message).toContain('Sessão de benchmark');
+    const codes = result.inconsistencies.map((item) => item.code);
+    expect(codes).not.toContain('BENCHMARK_INCONSISTENT');
+    expect(codes).toContain('RACE_TARGET_AGGRESSIVE');
+    expect(codes).toContain('LONGEST_RUN_DECLARED');
+    expect(codes).toContain('TRAINING_DAYS');
+    expect(result.evidence.declaredBenchmark).toBeNull();
+    const context = JSON.parse(result.context) as {
+      meta: { benchmark3KmSegundos: unknown };
+    };
+    expect(context.meta.benchmark3KmSegundos).toBeNull();
 
     const verified = evaluateGoalAssessment({
       draft: draft({
@@ -116,6 +118,11 @@ describe('goal-assessment', () => {
         (item) => item.code === 'BENCHMARK_INCONSISTENT',
       ),
     ).toBe(false);
+    expect(verified.evidence.declaredBenchmark).toBeNull();
+    expect(verified.evidence.verifiedBenchmark).toMatchObject({
+      timeSeconds: Math.ceil(equivalent * 0.95) - 1,
+      verifiedAt: '2026-09-15T12:00:00.000Z',
+    });
   });
 
   it('separa tempo-alvo agressivo e improvável com tempo realista', () => {
@@ -293,45 +300,12 @@ describe('goal-assessment', () => {
     });
   });
 
-  it('não promete Sessão de benchmark ao avançado que mantém o Benchmark', () => {
-    const equivalent = resolveThreeKmEquivalent(calculateVdot(5, 1500))!;
-    const p = profile({
-      level: 'advanced',
-      recentForm: recentForm({
-        hasData: true,
-        runs: 12,
-        runsPerWeek: 4,
-      }),
-      recentBestEfforts: [
-        {
-          distanceKm: 5,
-          timeSeconds: 1500,
-          paceSecondsPerKm: 300,
-          source: 'laps',
-          achievedAt: '2026-09-10T12:00:00.000Z',
-        },
-      ],
-    });
-
-    const result = evaluateGoalAssessment({
-      draft: draft({ threeKmTime: Math.ceil(equivalent * 0.95) - 1 }),
-      profile: p,
-      weeksToGoal: 12,
-    });
-    const item = result.inconsistencies.find(
-      (entry) => entry.code === 'BENCHMARK_INCONSISTENT',
-    );
-
-    expect(item).toBeDefined();
-    expect(item?.message).not.toContain('Sessão de benchmark');
-  });
-
   it('aplica conservador por padrão, respeita keep e rejeita escolha inválida', () => {
     const assessment = {
       evidence: {
         recentBestEfforts: [],
         recentForm: null,
-        declaredBenchmark: { timeSeconds: 900 },
+        declaredBenchmark: null,
         verifiedBenchmark: null,
         declaredLongestRun: { distanceKm: 20, timeSeconds: null },
         demonstratedLongestRun: null,
@@ -341,10 +315,10 @@ describe('goal-assessment', () => {
       context: '{}',
       inconsistencies: [
         {
-          code: 'BENCHMARK_INCONSISTENT' as const,
-          message: 'benchmark',
-          declared: { threeKmTime: 900 },
-          conservative: { threeKmTime: 1200 },
+          code: 'LONGEST_RUN_DECLARED' as const,
+          message: 'longest run',
+          declared: { longestRunDistance: 13000 },
+          conservative: { longestRunDistance: 10000 },
         },
         {
           code: 'TRAINING_DAYS' as const,
@@ -354,24 +328,29 @@ describe('goal-assessment', () => {
         },
       ],
     };
-    const original = draft({ threeKmTime: 900, daysPerWeek: 5 });
+    const original = draft({ longestRunDistance: 13000, daysPerWeek: 5 });
 
     const conservative = applyAssessmentChoices(
       original,
       assessment.inconsistencies,
       [],
     );
-    expect(conservative.threeKmTime).toBe(1200);
+    expect(conservative.longestRunDistance).toBe(10000);
     expect(conservative.daysPerWeek).toBe(4);
 
     const kept = applyAssessmentChoices(original, assessment.inconsistencies, [
-      { code: 'BENCHMARK_INCONSISTENT', choice: 'keep' },
+      { code: 'LONGEST_RUN_DECLARED', choice: 'keep' },
     ]);
-    expect(kept.threeKmTime).toBe(900);
+    expect(kept.longestRunDistance).toBe(13000);
     expect(kept.daysPerWeek).toBe(4);
 
     expect(() =>
       validateAssessmentChoices([{ code: 'UNKNOWN', choice: 'keep' }]),
+    ).toThrow(BadRequestException);
+    expect(() =>
+      validateAssessmentChoices([
+        { code: 'BENCHMARK_INCONSISTENT', choice: 'keep' },
+      ]),
     ).toThrow(BadRequestException);
     expect(() =>
       validateAssessmentChoices([{ code: 'TRAINING_DAYS', choice: 'other' }]),
