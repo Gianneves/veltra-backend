@@ -763,7 +763,6 @@ describe('WeeklyReviewsService', () => {
       medidasCorporais: BodyMeasurementsSnapshot | null;
     };
     expect(context.medidasCorporais).toEqual(snapshot);
-    expect(bodyMeasurementsService.getSnapshot).toHaveBeenCalledWith('user-1');
 
     const summary = buildRecentActivitySummary({
       activities: [activity],

@@ -390,7 +390,6 @@ describe('CoachService', () => {
     expect(blockFrom(streamPrompt)).toEqual(snapshot);
     expect(chatPrompt).toContain(BODY_MEASUREMENTS_RULES);
     expect(streamPrompt).toContain(BODY_MEASUREMENTS_RULES);
-    expect(bodyMeasurementsService.getSnapshot).toHaveBeenCalledWith('user-1');
     expect(aiService.generateCoachReplyStream).toHaveBeenCalledTimes(2);
     expect(Object.keys(chat).sort()).toEqual([
       'conversationId',

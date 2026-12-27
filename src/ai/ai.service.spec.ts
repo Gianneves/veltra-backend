@@ -340,9 +340,11 @@ describe('AiService', () => {
     const [request] = completeCalls(provider)[0];
     expect(request.task).toBe('weekly_review');
     expect(request.messages[0].content).toContain(BODY_MEASUREMENTS_RULES);
-    expect(BODY_MEASUREMENTS_RULES).toMatch(/somente as medidas informadas/i);
-    expect(BODY_MEASUREMENTS_RULES).toMatch(/IMC/i);
-    expect(BODY_MEASUREMENTS_RULES).toMatch(/acompanhamento profissional/i);
+    expect(request.messages[0].content).toMatch(
+      /somente as medidas informadas/i,
+    );
+    expect(request.messages[0].content).toMatch(/IMC/i);
+    expect(request.messages[0].content).toMatch(/acompanhamento profissional/i);
   });
 
   it('devolve null quando o parser do balanço semanal não recebe o JSON esperado', async () => {

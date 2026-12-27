@@ -99,15 +99,20 @@ const plan = {
 } as TrainingPlan;
 
 function bodySnapshot(count = 20): BodyMeasurementsSnapshot {
-  const history = Array.from({ length: count }, (_, index) => ({
-    date: `2026-12-${String(20 - index).padStart(2, '0')}`,
-    weightKg: 80 - index * 0.1,
-    heightCm: index === 0 ? 175 : null,
-    waistCm: null,
-    hipCm: null,
-    armCm: null,
-    thighCm: null,
-  }));
+  const latestDate = new Date(2026, 11, 20);
+  const history = Array.from({ length: count }, (_, index) => {
+    const date = new Date(latestDate.getTime());
+    date.setDate(date.getDate() - index);
+    return {
+      date: `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`,
+      weightKg: 80 - index * 0.1,
+      heightCm: index === 0 ? 175 : null,
+      waistCm: null,
+      hipCm: null,
+      armCm: null,
+      thighCm: null,
+    };
+  });
   return {
     current: {
       weightKg: { value: history[0].weightKg, date: history[0].date },
@@ -118,6 +123,19 @@ function bodySnapshot(count = 20): BodyMeasurementsSnapshot {
       thighCm: null,
     },
     history,
+  };
+}
+
+function hashBase() {
+  return {
+    weekStart: WEEK_START,
+    weekEnd: WEEK_END,
+    plan,
+    sessions: [],
+    activities: [],
+    goal,
+    profile,
+    achievements: [],
   };
 }
 
@@ -660,16 +678,7 @@ describe('weekly-review-context', () => {
     ) as { medidasCorporais: BodyMeasurementsSnapshot | null };
     expect(withoutMeasurements.medidasCorporais).toBeNull();
 
-    const base = {
-      weekStart: WEEK_START,
-      weekEnd: WEEK_END,
-      plan,
-      sessions: [],
-      activities: [],
-      goal,
-      profile,
-      achievements: [],
-    };
+    const base = hashBase();
     expect(
       buildWeeklyReviewInputHash({ ...base, bodyMeasurements: snapshot }),
     ).not.toBe(buildWeeklyReviewInputHash({ ...base, bodyMeasurements: null }));
@@ -677,16 +686,7 @@ describe('weekly-review-context', () => {
 
   it('mantém o hash estável para o mesmo snapshot e sensível a current e aos últimos 20, ignorando registro fora dos 20', () => {
     const snapshot = bodySnapshot(20);
-    const base = {
-      weekStart: WEEK_START,
-      weekEnd: WEEK_END,
-      plan,
-      sessions: [],
-      activities: [],
-      goal,
-      profile,
-      achievements: [],
-    };
+    const base = hashBase();
     const original = buildWeeklyReviewInputHash({
       ...base,
       bodyMeasurements: snapshot,
@@ -748,16 +748,7 @@ describe('weekly-review-context', () => {
   });
 
   it('preserva o hash existente sem snapshot', () => {
-    const base = {
-      weekStart: WEEK_START,
-      weekEnd: WEEK_END,
-      plan,
-      sessions: [],
-      activities: [],
-      goal,
-      profile,
-      achievements: [],
-    };
+    const base = hashBase();
 
     const expected =
       'e482abd70eb7370f6bfe146737ccf252b964ff465bff89276946d24f79386542';
