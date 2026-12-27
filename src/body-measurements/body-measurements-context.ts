@@ -9,6 +9,8 @@ export const BODY_MEASUREMENT_FIELDS = [
 
 export const BODY_MEASUREMENTS_SNAPSHOT_LIMIT = 20;
 
+export const BODY_MEASUREMENTS_RULES = `Medidas corporais: use somente as medidas informadas no contexto, sem inventar valores, estimar composição corporal ou completar campos ausentes. Não classifique o atleta por peso, IMC ou medidas e não infira nem diagnostique condição de saúde; não prescreva tratamento ou dieta. Diante de menção a saúde ou mudança corporal, seja cauteloso e recomende acompanhamento profissional quando fizer sentido. Você pode comentar as medidas em texto e usá-las como contexto para propostas, sempre pelos mecanismos existentes de proposta, validação no servidor e decisão do atleta; as medidas sozinhas não alteram o plano, a política de idade, os alertas de saúde, o analytics semanal nem a aderência, e nunca afirme que alterou o plano.`;
+
 export type BodyMeasurementField = (typeof BODY_MEASUREMENT_FIELDS)[number];
 
 export type BodyMeasurementValues = Record<BodyMeasurementField, number | null>;

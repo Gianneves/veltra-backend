@@ -7,6 +7,10 @@ import {
 import { RUN_SPORTS } from 'src/activities/run-sports';
 import type { BestEffort, Trophy } from 'src/achievements/achievement-rules';
 import type { CoachProposal } from 'src/ai/ai.service';
+import {
+  BODY_MEASUREMENTS_SNAPSHOT_LIMIT,
+  type BodyMeasurementsSnapshot,
+} from 'src/body-measurements/body-measurements-context';
 import type { ProposalSessionBefore } from 'src/coach/proposal-validation.service';
 import type { Goal } from 'src/goals/entities/goal.entity';
 import type { AgePlanAdjustment } from 'src/health/age-policy';
@@ -107,6 +111,7 @@ export interface WeeklyReviewContextInput {
   healthAlerts?: HealthAlert[];
   achievements: WeeklyReviewAchievement[];
   recentActivitySummary?: RecentActivitySummary | null;
+  bodyMeasurements?: BodyMeasurementsSnapshot | null;
   proposalTargets?: WeeklyReviewProposalTargets;
 }
 
@@ -125,6 +130,7 @@ export interface WeeklyReviewHashInput {
   profile: AthleteProfile;
   achievements: WeeklyReviewAchievement[];
   recentActivitySummary?: RecentActivitySummary | null;
+  bodyMeasurements?: BodyMeasurementsSnapshot | null;
   nextWeeks?: WeeklyReviewHashWeek[];
 }
 
@@ -399,6 +405,18 @@ export function buildWeeklyReviewLateActivities(
   };
 }
 
+function normalizeBodyMeasurementsSnapshot(
+  snapshot: BodyMeasurementsSnapshot | null | undefined,
+): BodyMeasurementsSnapshot | null {
+  if (!snapshot) return null;
+  return {
+    current: snapshot.current,
+    history: [...snapshot.history]
+      .sort((a, b) => b.date.localeCompare(a.date))
+      .slice(0, BODY_MEASUREMENTS_SNAPSHOT_LIMIT),
+  };
+}
+
 function inWindow(iso: string | null | undefined, window: WeeklyReviewWindow) {
   if (!iso) return false;
   const date = new Date(iso);
@@ -621,6 +639,7 @@ export function buildWeeklyReviewContext(
     conquistas: input.achievements,
     resumoRicoDeCorridasRecentes:
       input.recentActivitySummary ?? EMPTY_RECENT_ACTIVITY_SUMMARY,
+    medidasCorporais: normalizeBodyMeasurementsSnapshot(input.bodyMeasurements),
     proximasSemanas: [...proposalWeeks.entries()].map(
       ([weekStart, targets]) => ({
         inicio: dateOnly(weekStart),
@@ -701,6 +720,9 @@ function hashSession(session: TrainingSession) {
 export function buildWeeklyReviewInputHash(
   input: WeeklyReviewHashInput,
 ): string {
+  const bodyMeasurements = normalizeBodyMeasurementsSnapshot(
+    input.bodyMeasurements,
+  );
   const payload = {
     semana: {
       inicio: input.weekStart.toISOString(),
@@ -747,6 +769,7 @@ export function buildWeeklyReviewInputHash(
     ...(input.recentActivitySummary
       ? { resumoRicoDeCorridasRecentes: input.recentActivitySummary }
       : {}),
+    ...(bodyMeasurements ? { bodyMeasurements } : {}),
   };
 
   return createHash('sha256')

@@ -19,6 +19,8 @@ import {
   MAX_COACH_PROPOSALS,
   type WeeklyReviewResult,
 } from 'src/ai/ai.service';
+import type { BodyMeasurementsSnapshot } from 'src/body-measurements/body-measurements-context';
+import { BodyMeasurementsService } from 'src/body-measurements/body-measurements.service';
 import {
   MALFORMED_PROPOSAL_MESSAGE,
   ProposalValidationService,
@@ -117,6 +119,7 @@ interface WeeklyReviewInput {
   achievements: WeeklyReviewAchievement[];
   nextWeeks: WeeklyReviewHashWeek[];
   recentActivitySummary: RecentActivitySummary;
+  bodyMeasurements: BodyMeasurementsSnapshot | null;
 }
 
 interface WeeklyReviewRead {
@@ -146,6 +149,7 @@ export class WeeklyReviewsService {
     private readonly healthAlertsService: HealthAlertsService,
     private readonly redis: RedisService,
     private readonly proposalValidationService: ProposalValidationService,
+    private readonly bodyMeasurementsService: BodyMeasurementsService,
   ) {}
 
   async getForWeek(
@@ -675,13 +679,19 @@ export class WeeklyReviewsService {
     now: Date = new Date(),
   ): Promise<WeeklyReviewInput> {
     const goal = await findActiveGoal(this.goalRepository, userId);
-    const [profile, achievementResult, nextWeeks, recentActivities] =
-      await Promise.all([
-        this.athleteProfileService.build(userId, goal ?? undefined),
-        this.achievementsService.getAchievements(userId),
-        this.nextWeeksFor(userId, window.weekStart, goal),
-        this.recentActivitiesFor(userId, now),
-      ]);
+    const [
+      profile,
+      achievementResult,
+      nextWeeks,
+      recentActivities,
+      bodyMeasurements,
+    ] = await Promise.all([
+      this.athleteProfileService.build(userId, goal ?? undefined),
+      this.achievementsService.getAchievements(userId),
+      this.nextWeeksFor(userId, window.weekStart, goal),
+      this.recentActivitiesFor(userId, now),
+      this.bodyMeasurementsService.getSnapshot(userId),
+    ]);
     const recentActivitySummary = buildRecentActivitySummary({
       activities: recentActivities,
       profile,
@@ -694,6 +704,7 @@ export class WeeklyReviewsService {
       achievements: resolveWeeklyReviewAchievements(achievementResult, window),
       nextWeeks,
       recentActivitySummary,
+      bodyMeasurements,
     };
   }
 
@@ -755,6 +766,7 @@ export class WeeklyReviewsService {
       profile: input.profile,
       achievements: input.achievements,
       recentActivitySummary: input.recentActivitySummary,
+      bodyMeasurements: input.bodyMeasurements,
       nextWeeks: input.nextWeeks,
     });
   }
@@ -848,6 +860,7 @@ export class WeeklyReviewsService {
         healthAlerts,
         achievements,
         recentActivitySummary: inputData.recentActivitySummary,
+        bodyMeasurements: inputData.bodyMeasurements,
         proposalTargets,
       });
 

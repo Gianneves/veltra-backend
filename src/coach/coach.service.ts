@@ -11,6 +11,8 @@ import { RUN_SPORTS } from 'src/activities/run-sports';
 import { AiProviderStateService } from 'src/ai/ai-provider-state.service';
 import { AiService, type CoachProposal } from 'src/ai/ai.service';
 import { CRITICAL_EVIDENCE_RULES } from 'src/ai/evidence-rules';
+import { BODY_MEASUREMENTS_RULES } from 'src/body-measurements/body-measurements-context';
+import { BodyMeasurementsService } from 'src/body-measurements/body-measurements.service';
 import { Goal } from 'src/goals/entities/goal.entity';
 import { planAgeAdjustment } from 'src/health/age-policy';
 import { HealthAlertsService } from 'src/health/health-alerts.service';
@@ -109,6 +111,8 @@ Segurança e saúde: você não faz diagnóstico nem prescreve tratamento.
 - Se o atleta relatar sintomas agudos (dor no peito, desmaio, falta de ar), oriente interromper o exercício e procurar atendimento imediatamente (SAMU 192).
 - Nunca proponha distância ou volume acima do limite por idade informado no contexto.
 
+${BODY_MEASUREMENTS_RULES}
+
 ${CRITICAL_EVIDENCE_RULES}`;
 
 @Injectable()
@@ -132,6 +136,7 @@ export class CoachService {
     private readonly aiProviderStateService: AiProviderStateService,
     private readonly proposalValidationService: ProposalValidationService,
     private readonly healthGuidanceService: HealthGuidanceService,
+    private readonly bodyMeasurementsService: BodyMeasurementsService,
   ) {}
 
   async getOrCreateConversation(userId: string, conversationId?: string) {
@@ -637,6 +642,14 @@ export class CoachService {
     lines.push('');
     lines.push('Resumo rico de corridas recentes (JSON):');
     lines.push(JSON.stringify(recentActivitySummary));
+
+    const bodyMeasurements =
+      await this.bodyMeasurementsService.getSnapshot(userId);
+    if (bodyMeasurements) {
+      lines.push('');
+      lines.push('Medidas corporais (JSON):');
+      lines.push(JSON.stringify(bodyMeasurements));
+    }
 
     return {
       context: lines.join('\n'),

@@ -4,6 +4,8 @@ import { Activity } from 'src/activities/entities/activity.entity';
 import { buildRecentActivitySummary } from 'src/activities/recent-activity-summary';
 import { AchievementsService } from 'src/achievements/achievements.service';
 import { AiService } from 'src/ai/ai.service';
+import type { BodyMeasurementsSnapshot } from 'src/body-measurements/body-measurements-context';
+import { BodyMeasurementsService } from 'src/body-measurements/body-measurements.service';
 import { ProposalValidationService } from 'src/coach/proposal-validation.service';
 import { Goal } from 'src/goals/entities/goal.entity';
 import { HealthAlertsService } from 'src/health/health-alerts.service';
@@ -190,6 +192,7 @@ describe('WeeklyReviewsService', () => {
   let proposalValidationService: { validateProposals: jest.Mock };
   let achievementsService: { getAchievements: jest.Mock };
   let healthAlertsService: { getAlerts: jest.Mock };
+  let bodyMeasurementsService: { getSnapshot: jest.Mock };
   let redisService: { setNx: jest.Mock; get: jest.Mock };
   let storedReview: WeeklyReview | null;
   let reviewSequence: number;
@@ -335,6 +338,9 @@ describe('WeeklyReviewsService', () => {
       }),
     };
     healthAlertsService = { getAlerts: jest.fn().mockResolvedValue([]) };
+    bodyMeasurementsService = {
+      getSnapshot: jest.fn().mockResolvedValue(null),
+    };
     redisService = {
       setNx: jest.fn().mockResolvedValue(true),
       get: jest.fn().mockResolvedValue(null),
@@ -354,6 +360,10 @@ describe('WeeklyReviewsService', () => {
         { provide: AiService, useValue: aiService },
         { provide: AchievementsService, useValue: achievementsService },
         { provide: HealthAlertsService, useValue: healthAlertsService },
+        {
+          provide: BodyMeasurementsService,
+          useValue: bodyMeasurementsService,
+        },
         { provide: RedisService, useValue: redisService },
         {
           provide: ProposalValidationService,
@@ -715,6 +725,129 @@ describe('WeeklyReviewsService', () => {
     expect(second.review?.id).toBe(firstId);
     expect(second.review?.metrics.actualKm).toBe(23400);
     expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(2);
+  });
+
+  const bodySnapshot = (weightKg: number): BodyMeasurementsSnapshot => ({
+    current: {
+      weightKg: { value: weightKg, date: '2026-12-01' },
+      heightCm: { value: 175, date: '2026-12-01' },
+      waistCm: null,
+      hipCm: null,
+      armCm: null,
+      thighCm: null,
+    },
+    history: [
+      {
+        date: '2026-12-01',
+        weightKg,
+        heightCm: 175,
+        waistCm: null,
+        hipCm: null,
+        armCm: null,
+        thighCm: null,
+      },
+    ],
+  });
+
+  it('passa o snapshot de Medidas corporais ao contexto e ao hash', async () => {
+    const snapshot = bodySnapshot(72.5);
+    bodyMeasurementsService.getSnapshot.mockResolvedValue(snapshot);
+
+    await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    await flush();
+
+    const [contextArg] = aiService.generateWeeklyReview.mock.calls[0] as [
+      string,
+    ];
+    const context = JSON.parse(contextArg) as {
+      medidasCorporais: BodyMeasurementsSnapshot | null;
+    };
+    expect(context.medidasCorporais).toEqual(snapshot);
+    expect(bodyMeasurementsService.getSnapshot).toHaveBeenCalledWith('user-1');
+
+    const summary = buildRecentActivitySummary({
+      activities: [activity],
+      profile: profile as never,
+      now: NOW,
+    });
+    expect(storedReview?.inputHash).toBe(
+      buildWeeklyReviewInputHash({
+        weekStart: WEEK_START,
+        weekEnd: WEEK_END,
+        plan,
+        sessions: plan.sessions ?? [],
+        activities: [activity],
+        goal: activeGoal,
+        profile: profile as never,
+        achievements: [],
+        recentActivitySummary: summary,
+        bodyMeasurements: snapshot,
+        nextWeeks: [],
+      }),
+    );
+  });
+
+  it('regera a revisão partial quando o snapshot muda e preserva a final', async () => {
+    bodyMeasurementsService.getSnapshot.mockResolvedValue(bodySnapshot(72.5));
+
+    await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    await flush();
+
+    expect(storedReview?.status).toBe('partial');
+    const firstHash = storedReview?.inputHash;
+
+    bodyMeasurementsService.getSnapshot.mockResolvedValue(bodySnapshot(71.8));
+    const regenerating = await service.getForWeek(
+      'user-1',
+      WEEK_START_ISO,
+      NOW,
+    );
+    expect(regenerating.state).toBe('pending');
+    expect(storedReview?.inputHash).toBe(firstHash);
+    await flush();
+
+    const updated = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    expect(updated.state).toBe('partial');
+    expect(storedReview?.inputHash).not.toBe(firstHash);
+    expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(2);
+    const [lastContextArg] = aiService.generateWeeklyReview.mock.calls[1] as [
+      string,
+    ];
+    const lastContext = JSON.parse(lastContextArg) as {
+      medidasCorporais: BodyMeasurementsSnapshot | null;
+    };
+    expect(lastContext.medidasCorporais).toEqual(bodySnapshot(71.8));
+
+    storedReview = {
+      ...storedReview!,
+      status: 'final',
+      finalizedAt: NOW,
+      inputHash: 'hash-final',
+    };
+    bodyMeasurementsService.getSnapshot.mockResolvedValue(bodySnapshot(70));
+
+    const final = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    await flush();
+
+    expect(final.state).toBe('final');
+    expect(storedReview?.status).toBe('final');
+    expect(storedReview?.inputHash).toBe('hash-final');
+    expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(2);
+  });
+
+  it('não chama a IA de novo quando o snapshot não muda', async () => {
+    const snapshot = bodySnapshot(72.5);
+    bodyMeasurementsService.getSnapshot.mockResolvedValue(snapshot);
+
+    await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    await flush();
+
+    const second = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+    const third = await service.getForWeek('user-1', WEEK_START_ISO, NOW);
+
+    expect(second.state).toBe('partial');
+    expect(third.state).toBe('partial');
+    expect(aiService.generateWeeklyReview).toHaveBeenCalledTimes(1);
   });
 
   it('pedido explícito antes da âncora cria a mesma revisão parcial', async () => {
