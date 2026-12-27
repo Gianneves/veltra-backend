@@ -46,6 +46,8 @@ interface NormalizedExercise {
   loadKg: number;
 }
 
+type WorkoutRecord = Omit<StrengthWorkout, 'generateId'>;
+
 @Injectable()
 export class StrengthWorkoutsService {
   constructor(
@@ -95,17 +97,11 @@ export class StrengthWorkoutsService {
     const date = this.requireValidDate(dto?.date);
     const normalized = this.normalizeInput(dto?.name, dto?.exercises);
 
-    const persisted = await this.persistNewWorkout(
-      userId,
-      date,
-      normalized.name,
-      normalized.exercises,
-    );
+    const persisted = await this.persistNewWorkout(userId, date, normalized);
 
-    return this.toDetail({
-      ...persisted.workout,
-      exercises: persisted.exercises,
-    } as StrengthWorkout);
+    return this.toDetail(
+      this.withExercises(persisted.workout, persisted.exercises),
+    );
   }
 
   async copy(
@@ -114,38 +110,34 @@ export class StrengthWorkoutsService {
     dto: CopyStrengthWorkoutDto,
   ): Promise<StrengthWorkoutView> {
     this.assertUuid(id);
-    const origin = await this.workoutRepository.findOne({
-      where: { id, userId },
-      relations: ['exercises'],
-    });
-    if (!origin) {
-      throw this.workoutNotFound();
-    }
-
     const date = this.requireValidDate(dto?.date);
-    const originExercises = [...(origin.exercises ?? [])].sort(
-      (a, b) => a.position - b.position,
-    );
-    const normalizedExercises: NormalizedExercise[] = originExercises.map(
-      (exercise) => ({
-        name: exercise.name,
-        sets: exercise.sets,
-        reps: exercise.reps,
-        loadKg: exercise.loadKg,
-      }),
-    );
 
     const persisted = await this.persistNewWorkout(
       userId,
       date,
-      origin.name,
-      normalizedExercises,
+      async (workoutRepository) => {
+        const origin = await workoutRepository.findOne({
+          where: { id, userId },
+          relations: ['exercises'],
+        });
+        if (!origin) {
+          throw this.workoutNotFound();
+        }
+        return {
+          name: origin.name,
+          exercises: this.sortedExercises(origin).map((exercise) => ({
+            name: exercise.name,
+            sets: exercise.sets,
+            reps: exercise.reps,
+            loadKg: exercise.loadKg,
+          })),
+        };
+      },
     );
 
-    return this.toDetail({
-      ...persisted.workout,
-      exercises: persisted.exercises,
-    } as StrengthWorkout);
+    return this.toDetail(
+      this.withExercises(persisted.workout, persisted.exercises),
+    );
   }
 
   async update(
@@ -176,14 +168,7 @@ export class StrengthWorkoutsService {
         await exerciseRepository.delete({ workoutId: id });
 
         const rows = exerciseRepository.create(
-          normalized.exercises.map((exercise, position) => ({
-            workoutId: id,
-            position,
-            name: exercise.name,
-            sets: exercise.sets,
-            reps: exercise.reps,
-            loadKg: exercise.loadKg,
-          })),
+          this.exerciseRows(id, normalized.exercises),
         );
         const savedExercises = await exerciseRepository.save(rows);
 
@@ -191,10 +176,9 @@ export class StrengthWorkoutsService {
       },
     );
 
-    return this.toDetail({
-      ...persisted.workout,
-      exercises: persisted.exercises,
-    } as StrengthWorkout);
+    return this.toDetail(
+      this.withExercises(persisted.workout, persisted.exercises),
+    );
   }
 
   async complete(userId: string, id: string): Promise<StrengthWorkoutView> {
@@ -220,7 +204,8 @@ export class StrengthWorkoutsService {
     }
     if (workout.completed !== completed) {
       workout.completed = completed;
-      await this.workoutRepository.save(workout);
+      const saved = await this.workoutRepository.save(workout);
+      return this.toDetail(this.withExercises(saved, workout.exercises ?? []));
     }
     return this.toDetail(workout);
   }
@@ -243,8 +228,15 @@ export class StrengthWorkoutsService {
   private async persistNewWorkout(
     userId: string,
     date: string,
-    name: string,
-    exercises: NormalizedExercise[],
+    source:
+      | {
+          name: string;
+          exercises: NormalizedExercise[];
+        }
+      | ((workoutRepository: Repository<StrengthWorkout>) => Promise<{
+          name: string;
+          exercises: NormalizedExercise[];
+        }>),
   ): Promise<{
     workout: StrengthWorkout;
     exercises: StrengthWorkoutExercise[];
@@ -257,6 +249,11 @@ export class StrengthWorkoutsService {
             StrengthWorkoutExercise,
           );
 
+          const resolved =
+            typeof source === 'function'
+              ? await source(workoutRepository)
+              : source;
+
           const existing = await workoutRepository.findOne({
             where: { userId, date },
           });
@@ -268,20 +265,13 @@ export class StrengthWorkoutsService {
             workoutRepository.create({
               userId,
               date,
-              name,
+              name: resolved.name,
               completed: false,
             }),
           );
 
           const rows = exerciseRepository.create(
-            exercises.map((exercise, position) => ({
-              workoutId: created.id,
-              position,
-              name: exercise.name,
-              sets: exercise.sets,
-              reps: exercise.reps,
-              loadKg: exercise.loadKg,
-            })),
+            this.exerciseRows(created.id, resolved.exercises),
           );
           const savedExercises = await exerciseRepository.save(rows);
 
@@ -414,10 +404,35 @@ export class StrengthWorkoutsService {
     return record?.code === '23505' || record?.driverError?.code === '23505';
   }
 
-  private toSummary(workout: StrengthWorkout): StrengthWorkoutView {
-    const exercises = [...(workout.exercises ?? [])].sort(
+  private withExercises(
+    workout: StrengthWorkout,
+    exercises: StrengthWorkoutExercise[],
+  ): StrengthWorkout {
+    return { ...workout, exercises } as StrengthWorkout;
+  }
+
+  private sortedExercises(workout: WorkoutRecord): StrengthWorkoutExercise[] {
+    return [...(workout.exercises ?? [])].sort(
       (a, b) => a.position - b.position,
     );
+  }
+
+  private exerciseRows(
+    workoutId: string,
+    exercises: NormalizedExercise[],
+  ): Partial<StrengthWorkoutExercise>[] {
+    return exercises.map((exercise, position) => ({
+      workoutId,
+      position,
+      name: exercise.name,
+      sets: exercise.sets,
+      reps: exercise.reps,
+      loadKg: exercise.loadKg,
+    }));
+  }
+
+  private toSummary(workout: WorkoutRecord): StrengthWorkoutView {
+    const exercises = this.sortedExercises(workout);
     return {
       id: workout.id,
       user_id: workout.userId,
@@ -437,9 +452,7 @@ export class StrengthWorkoutsService {
     };
   }
 
-  private async toDetail(
-    workout: StrengthWorkout,
-  ): Promise<StrengthWorkoutView> {
+  private async toDetail(workout: WorkoutRecord): Promise<StrengthWorkoutView> {
     const summary = this.toSummary(workout);
     const exercises = [...summary.exercises];
     for (const exercise of exercises) {
@@ -462,12 +475,10 @@ export class StrengthWorkoutsService {
       relations: ['exercises'],
       order: { date: 'ASC' },
     });
-    return workouts.map((workout) => ({
-      ...workout,
-      exercises: [...(workout.exercises ?? [])].sort(
-        (a, b) => a.position - b.position,
-      ),
-    })) as StrengthWorkout[];
+    for (const workout of workouts) {
+      workout.exercises = this.sortedExercises(workout);
+    }
+    return workouts;
   }
 
   async findForCoach(

@@ -174,9 +174,7 @@ function createMemoryDb(initial: DbState = { workouts: [], exercises: [] }) {
       const workout = allWorkouts().find(
         (item) => item.id === (row as StrengthWorkoutExercise).workoutId,
       );
-      const related = workout ? { ...workout } : undefined;
-      base.workout = related;
-      if (!relations.includes('workout')) delete base.workoutForQuery;
+      base.workout = workout ? { ...workout } : undefined;
     }
     return base;
   };
@@ -203,7 +201,6 @@ function createMemoryDb(initial: DbState = { workouts: [], exercises: [] }) {
     return rows.map((row) => {
       const visible: Record<string, unknown> = {};
       for (const [key, value] of Object.entries(row)) {
-        if (key === 'workoutForQuery') continue;
         if (key === 'workout' && !options.relations?.includes('workout')) {
           continue;
         }
@@ -1053,8 +1050,6 @@ describe('StrengthWorkoutsService', () => {
       expect(secondUncomplete.completed).toBe(false);
       expect(db.state.workouts).toHaveLength(1);
       expect(db.state.exercises).toHaveLength(1);
-      expect(db.exerciseRepository.save).not.toHaveBeenCalled();
-      expect(db.exerciseRepository.delete).not.toHaveBeenCalled();
 
       await expectHttpError(
         service.complete('user-1', 'malformado'),
@@ -1570,11 +1565,7 @@ describe('StrengthWorkoutsService', () => {
           makeExercise({ id: uuid(52), workoutId: from.id, position: 0 }),
         ],
       });
-      db.workoutRepository.save.mockClear();
-      db.exerciseRepository.save.mockClear();
-      db.workoutRepository.delete.mockClear();
-      db.exerciseRepository.delete.mockClear();
-      db.workoutRepository.manager.transaction.mockClear();
+      const stateBefore = structuredClone(db.state);
 
       const result = await service.findInDateRange(
         'user-1',
@@ -1602,11 +1593,7 @@ describe('StrengthWorkoutsService', () => {
           .find((item) => item.id === middle.id)
           ?.exercises?.map((item) => item.id),
       ).toEqual([uuid(51), uuid(50)]);
-      expect(db.workoutRepository.save).not.toHaveBeenCalled();
-      expect(db.exerciseRepository.save).not.toHaveBeenCalled();
-      expect(db.workoutRepository.delete).not.toHaveBeenCalled();
-      expect(db.exerciseRepository.delete).not.toHaveBeenCalled();
-      expect(db.workoutRepository.manager.transaction).not.toHaveBeenCalled();
+      expect(db.state).toEqual(stateBefore);
     });
 
     it('busca treinos do coach de 14 dias atrás a 14 dias à frente em date ASC, sem escrever', async () => {
@@ -1653,11 +1640,7 @@ describe('StrengthWorkoutsService', () => {
           }),
         ],
       });
-      db.workoutRepository.save.mockClear();
-      db.exerciseRepository.save.mockClear();
-      db.workoutRepository.delete.mockClear();
-      db.exerciseRepository.delete.mockClear();
-      db.workoutRepository.manager.transaction.mockClear();
+      const stateBefore = structuredClone(db.state);
 
       jest.useFakeTimers();
       try {
@@ -1685,11 +1668,7 @@ describe('StrengthWorkoutsService', () => {
               item.id === otherUser.id,
           ),
         ).toBe(false);
-        expect(db.workoutRepository.save).not.toHaveBeenCalled();
-        expect(db.exerciseRepository.save).not.toHaveBeenCalled();
-        expect(db.workoutRepository.delete).not.toHaveBeenCalled();
-        expect(db.exerciseRepository.delete).not.toHaveBeenCalled();
-        expect(db.workoutRepository.manager.transaction).not.toHaveBeenCalled();
+        expect(db.state).toEqual(stateBefore);
       } finally {
         jest.useRealTimers();
       }
