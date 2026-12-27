@@ -756,6 +756,11 @@ function hashSession(session: TrainingSession) {
 export function buildWeeklyReviewInputHash(
   input: WeeklyReviewHashInput,
 ): string {
+  const strengthWorkouts = workoutsInWeek(
+    input.strengthWorkouts,
+    input.weekStart,
+    input.weekEnd,
+  );
   const payload = {
     semana: {
       inicio: input.weekStart.toISOString(),
@@ -786,22 +791,22 @@ export function buildWeeklyReviewInputHash(
       idade: input.profile.age ?? null,
     },
     sessoes: input.sessions.map(hashSession),
-    treinosDeForca: workoutsInWeek(
-      input.strengthWorkouts,
-      input.weekStart,
-      input.weekEnd,
-    ).map((workout) => ({
-      data: workout.date,
-      nome: workout.name,
-      concluido: Boolean(workout.completed),
-      exercicios: sortedWorkoutExercises(workout).map((exercise) => ({
-        posicao: exercise.position,
-        nome: exercise.name,
-        series: exercise.sets,
-        repeticoes: exercise.reps,
-        cargaKg: exercise.loadKg,
-      })),
-    })),
+    ...(strengthWorkouts.length > 0
+      ? {
+          treinosDeForca: strengthWorkouts.map((workout) => ({
+            data: workout.date,
+            nome: workout.name,
+            concluido: Boolean(workout.completed),
+            exercicios: sortedWorkoutExercises(workout).map((exercise) => ({
+              posicao: exercise.position,
+              nome: exercise.name,
+              series: exercise.sets,
+              repeticoes: exercise.reps,
+              cargaKg: exercise.loadKg,
+            })),
+          })),
+        }
+      : {}),
     atividades: input.activities.map((activity) => ({
       id: activity.id,
       data: activityDate(activity)?.toISOString() ?? null,
