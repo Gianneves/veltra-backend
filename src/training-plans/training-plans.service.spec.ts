@@ -1,4 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
+import { Not } from 'typeorm';
 import { TrainingPlansService } from './training-plans.service';
 import { qualityMainScale, resolvePhase } from './workout-library';
 import {
@@ -40,11 +41,36 @@ function makeGoal(overrides: Partial<Goal> = {}): Goal {
     longRunDay: 'Sáb',
     daysPerWeek: 5,
     threeKmTime: 1200,
+    benchmarkDate: null,
+    benchmarkBeforePlan: false,
     longestRunDistance: 10000,
     longestRunTime: 3600,
     milestones: [],
     ...overrides,
   } as Goal;
+}
+
+function matchesFindValue(actual: unknown, expected: unknown): boolean {
+  if (
+    expected &&
+    typeof expected === 'object' &&
+    '_type' in (expected as Record<string, unknown>)
+  ) {
+    const operator = expected as { type: string; value?: unknown };
+    if (operator.type === 'isNull')
+      return actual === null || actual === undefined;
+    if (operator.type === 'not') return actual !== operator.value;
+  }
+  return actual === expected;
+}
+
+function matchesWhere<T>(
+  item: T,
+  where: Partial<Record<keyof T, unknown>>,
+): boolean {
+  return Object.entries(where).every(([key, value]) =>
+    matchesFindValue(item[key as keyof T], value),
+  );
 }
 
 function makeProfile(overrides: Partial<AthleteProfile> = {}): AthleteProfile {
@@ -328,6 +354,7 @@ function createMocks(profile: AthleteProfile) {
     service,
     planRepository,
     sessionRepository,
+    goalRepository,
     activityRepository,
     athleteProfileService,
     aiService,
@@ -2460,6 +2487,8 @@ describe('leitura de plano', () => {
       goalId: 'goal-1',
       weekStart: weekStart.toISOString(),
       plannedWeeklyKm: 999,
+      kind: 'plan',
+      supersededAt: null,
       sessions,
     } as TrainingPlan;
     const planRepository = {
@@ -2473,10 +2502,10 @@ describe('leitura de plano', () => {
     };
     const goalRepository = {
       findOne: jest.fn(
-        (options: { where: { userId: string; status: string } }) =>
+        (options: { where: { userId: string; status: unknown } }) =>
           Promise.resolve(
             options.where?.userId === 'user-1' &&
-              options.where?.status === 'active'
+              matchesFindValue('active', options.where?.status)
               ? makeGoal({ id: 'goal-1', userId: 'user-1' })
               : null,
           ),
@@ -2560,12 +2589,6 @@ describe('leitura de plano', () => {
     return date.toISOString();
   }
 
-  function matchesWhere<T>(item: T, where: Partial<T>): boolean {
-    return Object.entries(where).every(
-      ([key, value]) => item[key as keyof T] === value,
-    );
-  }
-
   it('devolve em findAll só planos da meta ativa mais recente', async () => {
     const { service, planRepository, goalRepository } = readMocks();
     const base = {
@@ -2603,7 +2626,7 @@ describe('leitura de plano', () => {
 
     expect(result.map((plan) => plan.id)).toEqual(['plan-active']);
     expect(goalRepository.findOne).toHaveBeenCalledWith({
-      where: { userId: 'user-1', status: 'active' },
+      where: { userId: 'user-1', status: Not('superseded') },
       order: { createdAt: 'DESC' },
     });
   });
@@ -2841,6 +2864,8 @@ describe('backfill da anotação do plano', () => {
       userId: 'user-1',
       goalId: 'goal-1',
       weekStart: currentWeekStart.toISOString(),
+      kind: 'plan',
+      supersededAt: null,
       sessions: readSessions(id),
       ...overrides,
     } as TrainingPlan;
@@ -2855,15 +2880,15 @@ describe('backfill da anotação do plano', () => {
   ) {
     const goal = makeGoal({ id: 'goal-1' });
     const planRepository = {
-      findOne: jest.fn(
-        (query: { where: { userId: string; weekStart: string } }) =>
-          Promise.resolve(
-            plans.find(
-              (plan) =>
-                plan.userId === query.where.userId &&
-                plan.weekStart === query.where.weekStart,
-            ) ?? null,
-          ),
+      findOne: jest.fn((query: { where: Partial<TrainingPlan> }) =>
+        Promise.resolve(
+          plans.find(
+            (plan) =>
+              plan.userId === query.where.userId &&
+              plan.weekStart === query.where.weekStart &&
+              matchesWhere(plan, query.where),
+          ) ?? null,
+        ),
       ),
       find: jest.fn(() => Promise.resolve(plans)),
       save: jest.fn((plan: TrainingPlan) => Promise.resolve(plan)),
@@ -3137,7 +3162,7 @@ describe('backfill da anotação do plano', () => {
     expect(mocks.redis.setNx).not.toHaveBeenCalled();
     expect(mocks.goalRepository.findOne).toHaveBeenCalledTimes(1);
     expect(mocks.goalRepository.findOne).toHaveBeenCalledWith({
-      where: { userId: 'user-1', status: 'active' },
+      where: { userId: 'user-1', status: Not('superseded') },
       order: { createdAt: 'DESC' },
     });
   });
@@ -3223,19 +3248,13 @@ describe('exclusão de planos da meta', () => {
       find: jest.fn((options: { where: Partial<TrainingPlan> }) =>
         Promise.resolve(
           state.plans
-            .filter((item) =>
-              Object.entries(options.where ?? {}).every(
-                ([key, value]) => item[key as keyof TrainingPlan] === value,
-              ),
-            )
+            .filter((item) => matchesWhere(item, options.where ?? {}))
             .map(withSessions),
         ),
       ),
       findOne: jest.fn((options: { where: Partial<TrainingPlan> }) => {
         const found = state.plans.find((item) =>
-          Object.entries(options.where ?? {}).every(
-            ([key, value]) => item[key as keyof TrainingPlan] === value,
-          ),
+          matchesWhere(item, options.where ?? {}),
         );
         return Promise.resolve(found ? withSessions(found) : null);
       }),
@@ -3281,10 +3300,10 @@ describe('exclusão de planos da meta', () => {
 
     const goalRepository = {
       findOne: jest.fn(
-        (options: { where: { userId: string; status: string } }) =>
+        (options: { where: { userId: string; status: unknown } }) =>
           Promise.resolve(
             options.where?.userId === 'user-1' &&
-              options.where?.status === 'active'
+              matchesFindValue('active', options.where?.status)
               ? { id: 'goal-1', userId: 'user-1', status: 'active' }
               : null,
           ),
@@ -3763,7 +3782,8 @@ describe('TrainingPlansService — Calibração do plano (F07-T05)', () => {
             (plan) =>
               (!where.id || plan.id === where.id) &&
               (!where.userId || plan.userId === where.userId) &&
-              (!where.goalId || plan.goalId === where.goalId),
+              (!where.goalId || plan.goalId === where.goalId) &&
+              matchesWhere(plan, where),
           ) ?? null
         );
       }),
@@ -3793,7 +3813,8 @@ describe('TrainingPlansService — Calibração do plano (F07-T05)', () => {
         const where = query.where ?? {};
         if (where.id && where.id !== goal.id) return null;
         if (where.userId && where.userId !== goal.userId) return null;
-        if (where.status && where.status !== goal.status) return null;
+        if (where.status && !matchesFindValue(goal.status, where.status))
+          return null;
         return goal;
       }),
       find: jest.fn(async () => (goal ? [goal] : [])),
@@ -5305,5 +5326,306 @@ describe('TrainingPlansService — Calibração do plano (F07-T05)', () => {
       expect(harness.rows[0].status).toBe('partial');
       expect(harness.calibrationRepository.save).not.toHaveBeenCalled();
     }
+  });
+});
+
+describe('ciclo de benchmark pendente (F08-T01)', () => {
+  function localWeekStart(date: Date): Date {
+    const start = new Date(date);
+    start.setHours(0, 0, 0, 0);
+    start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+    return start;
+  }
+
+  it('cria plano pendente de uma única sessão benchmark de 6,5 km com plannedPace 0 e notas por esforço', async () => {
+    const mocks = createMocks(makeProfile());
+    const goal = makeGoal({ id: 'goal-new', userId: 'user-1' });
+
+    const plan = await mocks.service.startBenchmarkCycle(goal, '2027-01-13');
+
+    const expectedWeekStart = new Date(2027, 0, 11).toISOString();
+    expect(mocks.planRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userId: 'user-1',
+        goalId: 'goal-new',
+        weekStart: expectedWeekStart,
+        kind: 'benchmark',
+        plannedWeeklyKm: 6500,
+        supersededAt: null,
+      }),
+    );
+    expect(mocks.sessionRepository.create).toHaveBeenCalledTimes(1);
+    expect(mocks.sessionRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        day: 'Qua',
+        dayOrder: 2,
+        type: 'benchmark',
+        plannedDistance: 6500,
+        plannedPace: 0,
+        completed: false,
+      }),
+    );
+    const createdSession = mocks.sessionRepository.create.mock.calls[0][0] as {
+      notes: string;
+    };
+    expect(createdSession.notes).toContain('2 km de aquecimento leve');
+    expect(createdSession.notes).toContain('3 km fortes');
+    expect(createdSession.notes).toContain('1,5 km de desaquecimento leve');
+    expect(createdSession.notes).toContain(
+      'ritmo forte, mas sustentável, sem pace prescrito',
+    );
+    expect(createdSession.notes).toContain(
+      'Seu resultado define os paces do Plano',
+    );
+    expect(createdSession.notes).not.toMatch(/\d+:\d{2}/);
+    expect(createdSession.notes.toLowerCase()).not.toContain('bpm');
+    expect(mocks.sessionRepository.save).toHaveBeenCalledTimes(1);
+    const savedSessions = mocks.sessionRepository.save.mock
+      .calls[0][0] as TrainingSession[];
+    expect(savedSessions).toHaveLength(1);
+    expect(plan?.kind).toBe('benchmark');
+    expect(plan?.sessions).toHaveLength(1);
+  });
+
+  it('não marca nem remove planos anteriores ao iniciar ciclo de Meta nova', async () => {
+    const mocks = createMocks(makeProfile());
+    const previousPlan = {
+      id: 'plan-previous',
+      userId: 'user-1',
+      goalId: 'goal-previous',
+      weekStart: new Date(2027, 0, 11).toISOString(),
+      kind: 'plan',
+      supersededAt: null,
+      sessions: [],
+    } as TrainingPlan;
+    mocks.planRepository.find.mockResolvedValue([previousPlan]);
+    const regenerateSpy = jest.spyOn(mocks.service, 'regenerateFromGoal');
+
+    await mocks.service.startBenchmarkCycle(
+      makeGoal({ id: 'goal-new', userId: 'user-1' }),
+      '2027-01-14',
+    );
+
+    expect(mocks.planRepository.update).not.toHaveBeenCalled();
+    expect(mocks.planRepository.delete).not.toHaveBeenCalled();
+    expect(mocks.sessionRepository.delete).not.toHaveBeenCalled();
+    expect(mocks.sessionRepository.update).not.toHaveBeenCalled();
+    expect(regenerateSpy).not.toHaveBeenCalled();
+    expect(previousPlan.supersededAt).toBeNull();
+    expect(previousPlan.kind).toBe('plan');
+  });
+
+  it('adquire e libera plan-cycle:attempt:<goalId> com TTL 60 s, tolera Redis fora e respeita trava ocupada', async () => {
+    const acquired = createMocks(makeProfile());
+    await acquired.service.startBenchmarkCycle(
+      makeGoal({ id: 'goal-lock' }),
+      '2027-01-13',
+    );
+    expect(acquired.redis.setNx).toHaveBeenCalledWith(
+      'plan-cycle:attempt:goal-lock',
+      expect.any(String),
+      60,
+    );
+    expect(acquired.redis.del).toHaveBeenCalledWith(
+      'plan-cycle:attempt:goal-lock',
+    );
+
+    const failed = createMocks(makeProfile());
+    failed.sessionRepository.save.mockRejectedValueOnce(new Error('falha'));
+    await expect(
+      failed.service.startBenchmarkCycle(
+        makeGoal({ id: 'goal-lock-fail' }),
+        '2027-01-13',
+      ),
+    ).rejects.toThrow('falha');
+    expect(failed.redis.del).toHaveBeenCalledWith(
+      'plan-cycle:attempt:goal-lock-fail',
+    );
+
+    const noRedis = createMocks(makeProfile());
+    noRedis.redis.setNx.mockRejectedValueOnce(new Error('Redis fora'));
+    const created = await noRedis.service.startBenchmarkCycle(
+      makeGoal({ id: 'goal-no-redis' }),
+      '2027-01-13',
+    );
+    expect(created?.kind).toBe('benchmark');
+    expect(noRedis.planRepository.create).toHaveBeenCalledTimes(1);
+    expect(noRedis.redis.del).not.toHaveBeenCalled();
+
+    const busy = createMocks(makeProfile());
+    busy.redis.setNx.mockResolvedValueOnce(false);
+    const existingPlan = {
+      id: 'plan-existing',
+      kind: 'benchmark',
+      supersededAt: null,
+    } as TrainingPlan;
+    busy.planRepository.findOne.mockResolvedValueOnce(existingPlan);
+    const busyResult = await busy.service.startBenchmarkCycle(
+      makeGoal({ id: 'goal-busy' }),
+      '2027-01-13',
+    );
+    expect(busyResult).toBe(existingPlan);
+    expect(busy.planRepository.create).not.toHaveBeenCalled();
+    expect(busy.sessionRepository.save).not.toHaveBeenCalled();
+    expect(busy.redis.del).not.toHaveBeenCalled();
+  });
+
+  it('devolve só o plano pendente nas três leituras enquanto a Meta corrente aguarda o teste', async () => {
+    const mocks = createMocks(makeProfile());
+    mocks.aiService.isConfigured.mockReturnValue(false);
+    const weekStart = localWeekStart(new Date());
+    const expectedWeekStart = weekStart.toISOString();
+    const currentGoal = makeGoal({
+      id: 'goal-current',
+      userId: 'user-1',
+      status: 'pending_benchmark',
+      benchmarkDate: '2027-01-13',
+      benchmarkBeforePlan: true,
+    });
+    const pendingPlan = {
+      id: 'plan-pending',
+      userId: 'user-1',
+      goalId: 'goal-current',
+      weekStart: expectedWeekStart,
+      kind: 'benchmark',
+      supersededAt: null,
+      plannedWeeklyKm: 6500,
+      sessions: [
+        {
+          id: 'session-bench',
+          planId: 'plan-pending',
+          day: 'Qua',
+          dayOrder: 2,
+          type: 'benchmark',
+          plannedDistance: 6500,
+          plannedPace: 0,
+          notes: 'Sessão de benchmark.',
+          completed: false,
+        },
+      ],
+    } as TrainingPlan;
+    const previousPlan = {
+      id: 'plan-previous',
+      userId: 'user-1',
+      goalId: 'goal-previous',
+      weekStart: expectedWeekStart,
+      kind: 'plan',
+      supersededAt: null,
+      plannedWeeklyKm: 10000,
+      sessions: [],
+    } as TrainingPlan;
+    const supersededPlan = {
+      id: 'plan-superseded',
+      userId: 'user-1',
+      goalId: 'goal-current',
+      weekStart: expectedWeekStart,
+      kind: 'plan',
+      supersededAt: new Date('2027-01-10T12:00:00.000Z'),
+      plannedWeeklyKm: 10000,
+      sessions: [],
+    } as TrainingPlan;
+    const plans = [pendingPlan, previousPlan, supersededPlan];
+
+    mocks.goalRepository.findOne.mockImplementation(
+      (query: { where: Partial<Goal> }) =>
+        Promise.resolve(
+          matchesWhere(currentGoal, query.where) ? currentGoal : null,
+        ),
+    );
+    mocks.planRepository.findOne.mockImplementation(
+      (query: { where: Partial<TrainingPlan> }) =>
+        Promise.resolve(
+          plans.find((plan) => matchesWhere(plan, query.where)) ?? null,
+        ),
+    );
+    mocks.planRepository.find.mockImplementation(
+      (query: { where: Partial<TrainingPlan> }) =>
+        Promise.resolve(
+          plans
+            .filter((plan) => matchesWhere(plan, query.where))
+            .map((plan) => structuredClone(plan)),
+        ),
+    );
+
+    const current = await mocks.service.findCurrent('user-1');
+    const byWeek = await mocks.service.findByWeek('user-1', expectedWeekStart);
+    const all = await mocks.service.findAll('user-1');
+
+    expect(current?.id).toBe('plan-pending');
+    expect(byWeek?.id).toBe('plan-pending');
+    expect(all.map((plan) => plan.id)).toEqual(['plan-pending']);
+    expect(mocks.planRepository.find).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          userId: 'user-1',
+          goalId: 'goal-current',
+          kind: 'benchmark',
+          supersededAt: expect.any(Object),
+        }),
+      }),
+    );
+    expect(previousPlan.supersededAt).toBeNull();
+    expect(mocks.planRepository.update).not.toHaveBeenCalled();
+    expect(mocks.goalRepository.update).not.toHaveBeenCalled();
+  });
+
+  it('oculta planos superseded nas leituras', async () => {
+    const mocks = createMocks(makeProfile());
+    mocks.aiService.isConfigured.mockReturnValue(false);
+    const weekStart = localWeekStart(new Date());
+    const expectedWeekStart = weekStart.toISOString();
+    const activeGoal = makeGoal({
+      id: 'goal-active',
+      userId: 'user-1',
+      status: 'active',
+    });
+    const activePlan = {
+      id: 'plan-active',
+      userId: 'user-1',
+      goalId: 'goal-active',
+      weekStart: expectedWeekStart,
+      kind: 'plan',
+      supersededAt: null,
+      plannedWeeklyKm: 10000,
+      sessions: [],
+    } as TrainingPlan;
+    const supersededPlan = {
+      id: 'plan-superseded',
+      userId: 'user-1',
+      goalId: 'goal-active',
+      weekStart: expectedWeekStart,
+      kind: 'plan',
+      supersededAt: new Date('2027-01-10T12:00:00.000Z'),
+      plannedWeeklyKm: 10000,
+      sessions: [],
+    } as TrainingPlan;
+    const plans = [supersededPlan, activePlan];
+
+    mocks.goalRepository.findOne.mockImplementation(
+      (query: { where: Partial<Goal> }) =>
+        Promise.resolve(
+          matchesWhere(activeGoal, query.where) ? activeGoal : null,
+        ),
+    );
+    mocks.planRepository.findOne.mockImplementation(
+      (query: { where: Partial<TrainingPlan> }) =>
+        Promise.resolve(
+          plans.find((plan) => matchesWhere(plan, query.where)) ?? null,
+        ),
+    );
+    mocks.planRepository.find.mockImplementation(
+      (query: { where: Partial<TrainingPlan> }) =>
+        Promise.resolve(
+          plans.filter((plan) => matchesWhere(plan, query.where)),
+        ),
+    );
+
+    const current = await mocks.service.findCurrent('user-1');
+    const byWeek = await mocks.service.findByWeek('user-1', expectedWeekStart);
+    const all = await mocks.service.findAll('user-1');
+
+    expect(current?.id).toBe('plan-active');
+    expect(byWeek?.id).toBe('plan-active');
+    expect(all.map((plan) => plan.id)).toEqual(['plan-active']);
   });
 });

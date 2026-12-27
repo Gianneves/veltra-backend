@@ -8,7 +8,9 @@ import {
   DataSource,
   EntityManager,
   FindOptionsOrder,
+  FindOptionsWhere,
   In,
+  IsNull,
   MoreThanOrEqual,
   Repository,
 } from 'typeorm';
@@ -73,6 +75,7 @@ import {
   selectReferencePerformance,
 } from './recent-evidence';
 import {
+  BENCHMARK_FULL_COMPOSITION,
   benchmarkCompositionForAge,
   buildVolumePlanModel,
   capSessionDistanceMeters,
@@ -91,7 +94,11 @@ import {
 } from './training-session-state';
 import { buildPlanAnnotations } from './plan-annotations';
 import type { PlanAnnotations } from './plan-annotations';
-import { findActiveGoal, planBelongsToActiveGoal } from './active-plan';
+import {
+  findActiveGoal,
+  findCurrentGoal,
+  planBelongsToActiveGoal,
+} from './active-plan';
 import {
   PlanReviewPaces,
   PlanReviewSession,
@@ -151,6 +158,8 @@ const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
 export const PLAN_CALIBRATION_LOCK_PREFIX = 'plan-calibration:attempt:';
 export const PLAN_CALIBRATION_LOCK_TTL_SECONDS = 60;
+export const PLAN_CYCLE_LOCK_PREFIX = 'plan-cycle:attempt:';
+export const PLAN_CYCLE_LOCK_TTL_SECONDS = 60;
 
 const CALIBRATION_QUALITY_TYPES = ['interval', 'tempo', 'fartlek'];
 
@@ -180,23 +189,22 @@ export class TrainingPlansService {
   ) {}
 
   async findCurrent(userId: string) {
-    const activeGoal = await findActiveGoal(this.goalRepository, userId);
-    if (!activeGoal) return null;
+    const context = await this.resolvePlanReadContext(userId);
+    if (!context) return null;
 
     const now = new Date();
     const weekStart = this.getWeekStart(now);
 
     const plan = await this.planRepository.findOne({
       where: {
-        userId,
-        goalId: activeGoal.id,
+        ...this.planReadWhere(userId, context),
         weekStart: weekStart.toISOString(),
       },
       relations: ['sessions'],
       order: SESSIONS_ORDER,
     });
 
-    if (!plan || !planBelongsToActiveGoal(plan, activeGoal)) return null;
+    if (!plan || !this.isPlanVisible(plan, context)) return null;
 
     const normalized = normalizePlanReadState(plan);
     this.schedulePlanAnnotationBackfill(normalized);
@@ -204,17 +212,17 @@ export class TrainingPlansService {
   }
 
   async findAll(userId: string) {
-    const activeGoal = await findActiveGoal(this.goalRepository, userId);
-    if (!activeGoal) return [];
+    const context = await this.resolvePlanReadContext(userId);
+    if (!context) return [];
 
     const plans = await this.planRepository.find({
-      where: { userId, goalId: activeGoal.id },
+      where: this.planReadWhere(userId, context),
       relations: ['sessions'],
       order: { weekStart: 'ASC', ...SESSIONS_ORDER },
     });
 
     const normalized = plans
-      .filter((plan) => planBelongsToActiveGoal(plan, activeGoal))
+      .filter((plan) => this.isPlanVisible(plan, context))
       .map((plan) => normalizePlanReadState(plan));
     const weekStart = this.getWeekStart(new Date()).toISOString();
     const current = normalized.find((plan) => plan.weekStart === weekStart);
@@ -225,18 +233,180 @@ export class TrainingPlansService {
   }
 
   async findByWeek(userId: string, weekStart: string) {
-    const activeGoal = await findActiveGoal(this.goalRepository, userId);
-    if (!activeGoal) return null;
+    const context = await this.resolvePlanReadContext(userId);
+    if (!context) return null;
 
     const plan = await this.planRepository.findOne({
-      where: { userId, goalId: activeGoal.id, weekStart },
+      where: {
+        ...this.planReadWhere(userId, context),
+        weekStart,
+      },
       relations: ['sessions'],
       order: SESSIONS_ORDER,
     });
 
-    if (!plan || !planBelongsToActiveGoal(plan, activeGoal)) return null;
+    if (!plan || !this.isPlanVisible(plan, context)) return null;
 
     return normalizePlanReadState(plan);
+  }
+
+  private async resolvePlanReadContext(
+    userId: string,
+  ): Promise<{ goal: Goal; pending: boolean } | null> {
+    const goal = await findCurrentGoal(this.goalRepository, userId);
+    if (!goal) return null;
+
+    if (
+      goal.status === 'pending_benchmark' ||
+      goal.status === 'benchmark_failed' ||
+      goal.status === 'plan_failed'
+    ) {
+      return { goal, pending: true };
+    }
+    if (goal.status === 'active') return { goal, pending: false };
+    return null;
+  }
+
+  private planReadWhere(
+    userId: string,
+    context: { goal: Goal; pending: boolean },
+  ): FindOptionsWhere<TrainingPlan> {
+    return {
+      userId,
+      goalId: context.goal.id,
+      supersededAt: IsNull(),
+      ...(context.pending ? { kind: 'benchmark' as const } : {}),
+    };
+  }
+
+  private isPlanVisible(
+    plan: TrainingPlan,
+    context: { goal: Goal; pending: boolean },
+  ): boolean {
+    if (!planBelongsToActiveGoal(plan, context.goal)) return false;
+    if (plan.supersededAt != null) return false;
+    if (context.pending && plan.kind !== 'benchmark') return false;
+    return true;
+  }
+
+  async startBenchmarkCycle(
+    goal: Goal,
+    benchmarkDate: string,
+  ): Promise<TrainingPlan | null> {
+    const lock = await this.acquireCycleLock(goal.id);
+    if (lock === 'busy') {
+      return this.findPendingBenchmarkPlan(goal.userId, goal.id);
+    }
+
+    try {
+      const existing = await this.findPendingBenchmarkPlan(
+        goal.userId,
+        goal.id,
+      );
+      if (existing) return existing;
+      return await this.createPendingBenchmarkPlan(goal, benchmarkDate);
+    } finally {
+      if (lock === 'acquired') await this.releaseCycleLock(goal.id);
+    }
+  }
+
+  private findPendingBenchmarkPlan(
+    userId: string,
+    goalId: string,
+  ): Promise<TrainingPlan | null> {
+    return this.planRepository.findOne({
+      where: {
+        userId,
+        goalId,
+        kind: 'benchmark',
+        supersededAt: IsNull(),
+      },
+      relations: ['sessions'],
+      order: SESSIONS_ORDER,
+    });
+  }
+
+  private async createPendingBenchmarkPlan(
+    goal: Goal,
+    benchmarkDate: string,
+  ): Promise<TrainingPlan> {
+    const [year, month, dayOfMonth] = benchmarkDate.split('-').map(Number);
+    const date = new Date(year, month - 1, dayOfMonth);
+    const weekStart = this.getWeekStart(date);
+    const day = ALL_DAY_SHORTS[date.getDay()];
+    const dayOrder = DAY_ORDER[day] ?? 0;
+    const composition = { ...BENCHMARK_FULL_COMPOSITION };
+    const distanceMeters = Math.round(composition.totalKm * 1000);
+
+    const plan = this.planRepository.create({
+      userId: goal.userId,
+      goalId: goal.id,
+      weekStart: weekStart.toISOString(),
+      kind: 'benchmark',
+      supersededAt: null,
+      plannedWeeklyKm: distanceMeters,
+    });
+    const savedPlan = await this.planRepository.save(plan);
+
+    const session = this.sessionRepository.create({
+      planId: savedPlan.id,
+      day,
+      dayOrder,
+      type: 'benchmark',
+      plannedDistance: distanceMeters,
+      plannedPace: 0,
+      notes: this.buildPendingBenchmarkNotes(composition),
+      completed: false,
+    });
+    savedPlan.sessions = await this.sessionRepository.save([session]);
+    return savedPlan;
+  }
+
+  private formatKm(value: number): string {
+    return String(value).replace('.', ',');
+  }
+
+  private buildPendingBenchmarkNotes(
+    composition: BenchmarkComposition,
+  ): string {
+    return `Sessão de benchmark: ${this.formatKm(composition.warmupKm)} km de aquecimento leve + ${this.formatKm(composition.strongKm)} km fortes + ${this.formatKm(composition.cooldownKm)} km de desaquecimento leve. Corra os 3 km em ritmo forte, mas sustentável, sem pace prescrito. Seu resultado define os paces do Plano.`;
+  }
+
+  private async acquireCycleLock(
+    goalId: string,
+  ): Promise<'acquired' | 'busy' | 'unavailable'> {
+    return this.acquireRedisLock(
+      `${PLAN_CYCLE_LOCK_PREFIX}${goalId}`,
+      PLAN_CYCLE_LOCK_TTL_SECONDS,
+    );
+  }
+
+  private async releaseCycleLock(goalId: string): Promise<void> {
+    await this.releaseRedisLock(`${PLAN_CYCLE_LOCK_PREFIX}${goalId}`);
+  }
+
+  private async acquireRedisLock(
+    key: string,
+    ttlSeconds: number,
+  ): Promise<'acquired' | 'busy' | 'unavailable'> {
+    try {
+      const acquired = await this.redis.setNx(
+        key,
+        String(Date.now()),
+        ttlSeconds,
+      );
+      return acquired ? 'acquired' : 'busy';
+    } catch {
+      return 'unavailable';
+    }
+  }
+
+  private async releaseRedisLock(key: string): Promise<void> {
+    try {
+      await this.redis.del(key);
+    } catch {
+      // Redis fora é tolerado; o TTL de 60 s libera a trava sozinho.
+    }
   }
 
   async getPattern(userId: string) {
@@ -707,6 +877,8 @@ export class TrainingPlansService {
         userId: goal.userId,
         goalId: goal.id,
         weekStart: weekStartIso,
+        kind: 'plan',
+        supersededAt: null,
         plannedWeeklyKm,
       });
 
@@ -1461,11 +1633,10 @@ export class TrainingPlansService {
     composition: BenchmarkComposition,
     paces: PaceSet,
   ): { distanceMeters: number; pace: number; notes: string } {
-    const formatKm = (value: number) => String(value).replace('.', ',');
     return {
       distanceMeters: Math.round(composition.totalKm * 1000),
       pace: paces.interval,
-      notes: `Sessão de benchmark: ${formatKm(composition.warmupKm)} km de aquecimento leve + ${formatKm(composition.strongKm)} km fortes no pace de intervalo + ${formatKm(composition.cooldownKm)} km de desaquecimento leve.`,
+      notes: `Sessão de benchmark: ${this.formatKm(composition.warmupKm)} km de aquecimento leve + ${this.formatKm(composition.strongKm)} km fortes no pace de intervalo + ${this.formatKm(composition.cooldownKm)} km de desaquecimento leve.`,
     };
   }
 
@@ -1906,6 +2077,7 @@ export class TrainingPlansService {
   }
 
   private schedulePlanAnnotationBackfill(plan: TrainingPlan): void {
+    if (plan.kind === 'benchmark') return;
     if (!this.aiService.isConfigured()) return;
     if (plan.focus || plan.coachNotes) return;
 
@@ -3126,23 +3298,16 @@ export class TrainingPlansService {
   }
 
   private async tryAcquireCalibrationLock(planId: string): Promise<boolean> {
-    try {
-      return await this.redis.setNx(
+    return (
+      (await this.acquireRedisLock(
         `${PLAN_CALIBRATION_LOCK_PREFIX}${planId}`,
-        String(Date.now()),
         PLAN_CALIBRATION_LOCK_TTL_SECONDS,
-      );
-    } catch {
-      return true;
-    }
+      )) !== 'busy'
+    );
   }
 
   private async releaseCalibrationLock(planId: string): Promise<void> {
-    try {
-      await this.redis.del(`${PLAN_CALIBRATION_LOCK_PREFIX}${planId}`);
-    } catch {
-      // Redis fora é tolerado; o TTL de 60 s libera a trava sozinho.
-    }
+    await this.releaseRedisLock(`${PLAN_CALIBRATION_LOCK_PREFIX}${planId}`);
   }
 }
 

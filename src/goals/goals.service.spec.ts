@@ -10,10 +10,6 @@ import type {
   RecentForm,
 } from 'src/training-plans/athlete-profile.service';
 import { emptyTrainingPattern } from 'src/training-plans/training-pattern';
-import {
-  calculateVdot,
-  resolveThreeKmEquivalent,
-} from 'src/training-plans/recent-evidence';
 import { GOAL_ASSESSMENT_FALLBACK_SUMMARY } from './goal-assessment';
 
 interface DbState {
@@ -459,11 +455,13 @@ function goalSetup(profile: AthleteProfile, existingGoal?: Goal) {
   };
   const trainingPlansService = {
     regenerateFromGoal: jest.fn(() => Promise.resolve({ plans: [] })),
+    startBenchmarkCycle: jest.fn(() => Promise.resolve(null)),
     hasCompletedSessions: jest.fn(() => Promise.resolve(false)),
     deletePlansForGoal: jest.fn(),
   };
   const athleteProfileService = {
     build: jest.fn(() => Promise.resolve(profile)),
+    getAge: jest.fn(() => Promise.resolve(30)),
   };
   const aiService = {
     generateGoalAssessment: jest.fn(() =>
@@ -490,9 +488,9 @@ function goalSetup(profile: AthleteProfile, existingGoal?: Goal) {
 const baseGoalDto = {
   title: 'Meia maratona',
   targetDistance: 21097,
-  targetDate: '2026-12-20T12:00:00.000Z',
+  targetDate: '2027-12-20T12:00:00.000Z',
   discipline: 'Corrida de rua',
-  threeKmTime: 1200,
+  benchmarkDate: '2027-01-10',
   runDays: ['Seg', 'Ter', 'Qui', 'Sex'],
   longRunDay: 'Sex',
   daysPerWeek: 4,
@@ -574,9 +572,7 @@ describe('GoalsService.assess', () => {
 });
 
 describe('GoalsService.create e update com Avaliação', () => {
-  it('aplica o conservador por padrão, respeita keep e regenera o plano', async () => {
-    const equivalent = resolveThreeKmEquivalent(calculateVdot(5, 1500))!;
-    const declaredFast = Math.floor(equivalent * 0.95) - 1;
+  it('aplica o conservador por padrão, respeita keep e inicia o ciclo', async () => {
     const profile = makeProfile({
       level: 'novice',
       recentForm: makeRecentForm({
@@ -606,7 +602,6 @@ describe('GoalsService.create e update com Avaliação', () => {
     const saved = await service.create(
       {
         ...baseGoalDto,
-        threeKmTime: declaredFast,
         longestRunDistance: 13000,
         longestRunTime: 4000,
         assessmentChoices: [{ code: 'TRAINING_DAYS', choice: 'keep' }],
@@ -614,19 +609,19 @@ describe('GoalsService.create e update com Avaliação', () => {
       'user-1',
     );
 
-    expect(saved.threeKmTime).toBe(Math.round(equivalent));
+    expect(saved.threeKmTime).toBe(0);
     expect(saved.longestRunDistance).toBe(10000);
     expect(saved.longestRunTime).toBe(3300);
     expect(saved.daysPerWeek).toBe(4);
     expect(saved.runDays).toEqual(['Seg', 'Ter', 'Qui', 'Sex']);
-    expect(trainingPlansService.regenerateFromGoal).toHaveBeenCalledTimes(1);
+    expect(trainingPlansService.startBenchmarkCycle).toHaveBeenCalledTimes(1);
+    expect(trainingPlansService.regenerateFromGoal).not.toHaveBeenCalled();
 
     const { service: service2, trainingPlansService: plans2 } =
       goalSetup(profile);
     const kept = await service2.create(
       {
         ...baseGoalDto,
-        threeKmTime: declaredFast,
         longestRunDistance: 13000,
         longestRunTime: 4000,
         assessmentChoices: [{ code: 'LONGEST_RUN_DECLARED', choice: 'keep' }],
@@ -636,10 +631,11 @@ describe('GoalsService.create e update com Avaliação', () => {
 
     expect(kept.longestRunDistance).toBe(13000);
     expect(kept.longestRunTime).toBe(4000);
-    expect(kept.threeKmTime).toBe(Math.round(equivalent));
+    expect(kept.threeKmTime).toBe(0);
     expect(kept.daysPerWeek).toBe(3);
     expect(kept.runDays).toEqual(['Seg', 'Ter', 'Sex']);
-    expect(plans2.regenerateFromGoal).toHaveBeenCalledTimes(1);
+    expect(plans2.startBenchmarkCycle).toHaveBeenCalledTimes(1);
+    expect(plans2.regenerateFromGoal).not.toHaveBeenCalled();
     expect(goalRepository.create).toHaveBeenCalledTimes(1);
   });
 
@@ -666,7 +662,7 @@ describe('GoalsService.create e update com Avaliação', () => {
     expect(trainingPlansService.regenerateFromGoal).not.toHaveBeenCalled();
   });
 
-  it('salva e regenera sem inconsistências e sem persistir a Avaliação', async () => {
+  it('salva em pending_benchmark sem persistir a Avaliação', async () => {
     const { service, goalRepository, trainingPlansService, aiService } =
       goalSetup(makeProfile());
 
@@ -682,7 +678,213 @@ describe('GoalsService.create e update com Avaliação', () => {
     expect(created).not.toHaveProperty('assessment');
     expect(created).not.toHaveProperty('goalId');
     expect(aiService.generateGoalAssessment).not.toHaveBeenCalled();
-    expect(trainingPlansService.regenerateFromGoal).toHaveBeenCalledTimes(1);
+    expect(trainingPlansService.startBenchmarkCycle).toHaveBeenCalledTimes(1);
+    expect(trainingPlansService.regenerateFromGoal).not.toHaveBeenCalled();
+  });
+
+  it('recusa benchmarkDate ausente, inválido, passado ou não anterior à data alvo sem criar Meta', async () => {
+    jest.useFakeTimers().setSystemTime(new Date(2027, 0, 10, 12, 0, 0));
+    try {
+      const targetDate = new Date(2027, 1, 20, 12, 0, 0).toISOString();
+      const invalidDates = [
+        undefined,
+        '2027/01/15',
+        '2027-02-30',
+        '2027-01-09',
+        '2027-02-20',
+        '2027-02-21',
+      ];
+      for (const benchmarkDate of invalidDates) {
+        const { service, goalRepository, trainingPlansService } =
+          goalSetup(makeProfile());
+
+        const error: unknown = await service
+          .create(
+            {
+              ...baseGoalDto,
+              targetDate,
+              benchmarkDate,
+            },
+            'user-1',
+          )
+          .catch((caught: unknown) => caught);
+
+        expect((error as { getStatus: () => number }).getStatus()).toBe(400);
+        expect(
+          (error as { getResponse: () => { code: string } }).getResponse().code,
+        ).toBe('INVALID_BENCHMARK_DATE');
+        expect(goalRepository.create).not.toHaveBeenCalled();
+        expect(goalRepository.save).not.toHaveBeenCalled();
+        expect(trainingPlansService.startBenchmarkCycle).not.toHaveBeenCalled();
+        expect(trainingPlansService.regenerateFromGoal).not.toHaveBeenCalled();
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('cria Meta sem threeKmTime e valida benchmarkDate na Avaliação', async () => {
+    jest.useFakeTimers().setSystemTime(new Date(2027, 0, 10, 12, 0, 0));
+    try {
+      const today = '2027-01-10';
+      const { service, trainingPlansService } = goalSetup(makeProfile());
+
+      const created = await service.create(
+        {
+          ...baseGoalDto,
+          benchmarkDate: today,
+        },
+        'user-1',
+      );
+      expect(created.status).toBe('pending_benchmark');
+      expect(trainingPlansService.startBenchmarkCycle).toHaveBeenCalledTimes(1);
+
+      const assessment = await service.assess('user-1', {
+        ...baseGoalDto,
+        benchmarkDate: today,
+      });
+      expect(assessment.evidence.declaredBenchmark).toBeNull();
+      expect(
+        assessment.inconsistencies.some(
+          (item) => item.code === 'BENCHMARK_INCONSISTENT',
+        ),
+      ).toBe(false);
+
+      for (const benchmarkDate of [
+        undefined,
+        '2027/01/15',
+        '2027-01-09',
+        '2027-12-20',
+      ]) {
+        const { service: assessService } = goalSetup(makeProfile());
+        const error: unknown = await assessService
+          .assess('user-1', {
+            ...baseGoalDto,
+            benchmarkDate,
+          })
+          .catch((caught: unknown) => caught);
+        expect((error as { getStatus: () => number }).getStatus()).toBe(400);
+        expect(
+          (error as { getResponse: () => { code: string } }).getResponse().code,
+        ).toBe('INVALID_BENCHMARK_DATE');
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('cria Meta validada em pending_benchmark e delega o plano pendente sem gerar Plano completo', async () => {
+    const {
+      service,
+      goalRepository,
+      milestoneRepository,
+      trainingPlansService,
+    } = goalSetup(makeProfile());
+
+    const saved = await service.create(
+      {
+        ...baseGoalDto,
+        benchmarkDate: '2027-01-10',
+      },
+      'user-1',
+    );
+
+    expect(saved.status).toBe('pending_benchmark');
+    expect(saved.benchmarkBeforePlan).toBe(true);
+    expect(saved.benchmarkDate).toBe('2027-01-10');
+    expect(saved.threeKmTime).toBe(0);
+    expect(goalRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: 'pending_benchmark',
+        benchmarkBeforePlan: true,
+        benchmarkDate: '2027-01-10',
+      }),
+    );
+    expect(milestoneRepository.save).toHaveBeenCalledTimes(1);
+    expect(trainingPlansService.startBenchmarkCycle).toHaveBeenCalledWith(
+      saved,
+      '2027-01-10',
+    );
+    expect(trainingPlansService.regenerateFromGoal).not.toHaveBeenCalled();
+    expect(trainingPlansService.deletePlansForGoal).not.toHaveBeenCalled();
+  });
+
+  it('persiste benchmark_failed ao falhar o plano pendente sem perder a Meta', async () => {
+    const { service, goalRepository, trainingPlansService } =
+      goalSetup(makeProfile());
+    const consoleError = jest
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
+    trainingPlansService.startBenchmarkCycle.mockRejectedValueOnce(
+      new Error('falha ao gerar sessão'),
+    );
+
+    const saved = await service.create(
+      {
+        ...baseGoalDto,
+        title: 'Meta preservada',
+        benchmarkDate: '2027-01-10',
+      },
+      'user-1',
+    );
+
+    expect(saved.title).toBe('Meta preservada');
+    expect(saved.status).toBe('benchmark_failed');
+    expect(saved.benchmarkDate).toBe('2027-01-10');
+    expect(saved.benchmarkBeforePlan).toBe(true);
+    expect(goalRepository.save).toHaveBeenCalledTimes(2);
+    expect(goalRepository.save).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        status: 'benchmark_failed',
+        title: 'Meta preservada',
+      }),
+    );
+    consoleError.mockRestore();
+  });
+
+  it('valida e persiste benchmarkDate no update da Meta', async () => {
+    jest.useFakeTimers().setSystemTime(new Date(2027, 0, 10, 12, 0, 0));
+    try {
+      const existing = {
+        id: 'goal-1',
+        userId: 'user-1',
+        title: 'Meta',
+        targetDistance: 10000,
+        targetDate: '2027-02-20T12:00:00.000Z',
+        discipline: 'Rua',
+        currentProgress: 0,
+        status: 'active',
+        benchmarkDate: '2027-01-10',
+        benchmarkBeforePlan: true,
+        threeKmTime: 0,
+        milestones: [],
+      } as Goal;
+
+      const updatedSetup = goalSetup(makeProfile(), existing);
+      const updated = await updatedSetup.service.update('goal-1', 'user-1', {
+        benchmarkDate: '2027-01-15',
+      });
+      expect(updated?.benchmarkDate).toBe('2027-01-15');
+      expect(updatedSetup.goalRepository.save).toHaveBeenCalledTimes(1);
+
+      const invalidSetup = goalSetup(makeProfile(), {
+        ...existing,
+        benchmarkDate: '2027-01-10',
+      } as Goal);
+      const error: unknown = await invalidSetup.service
+        .update('goal-1', 'user-1', { benchmarkDate: '2027-01-09' })
+        .catch((caught: unknown) => caught);
+      expect((error as { getStatus: () => number }).getStatus()).toBe(400);
+      expect(
+        (error as { getResponse: () => { code: string } }).getResponse().code,
+      ).toBe('INVALID_BENCHMARK_DATE');
+      expect(invalidSetup.goalRepository.save).not.toHaveBeenCalled();
+      expect(
+        invalidSetup.trainingPlansService.regenerateFromGoal,
+      ).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('avalia e aplica daysPerWeek mesmo sem reenviar runDays no update', async () => {
@@ -738,6 +940,8 @@ describe('GoalsService.create e update com Avaliação', () => {
         discipline: 'Rua',
         currentProgress: 0,
         status: 'active',
+        benchmarkDate: '2027-01-10',
+        benchmarkBeforePlan: true,
         threeKmTime: 1200,
         milestones: [],
       } as Goal;

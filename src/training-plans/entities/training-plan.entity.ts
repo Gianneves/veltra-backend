@@ -42,6 +42,12 @@ export class TrainingPlan {
   @Column({ type: 'timestamp with time zone', nullable: true })
   volumeAdjustedAt?: Date | null;
 
+  @Column({ type: 'varchar', default: 'plan' })
+  kind!: 'plan' | 'benchmark';
+
+  @Column({ type: 'timestamptz', nullable: true })
+  supersededAt?: Date | null;
+
   @OneToMany(() => TrainingSession, (session) => session.plan, {
     cascade: true,
   })

@@ -29,8 +29,13 @@ export class CreateGoalDto {
   discipline!: string;
 
   @IsNumber()
+  @IsOptional()
   @Min(1)
-  threeKmTime!: number;
+  threeKmTime?: number;
+
+  @IsString()
+  @IsOptional()
+  benchmarkDate?: string;
 
   @IsNumber()
   @IsOptional()
