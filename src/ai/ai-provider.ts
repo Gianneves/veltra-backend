@@ -21,7 +21,8 @@ export interface AiProviderRequest {
   routing: RoutingSignals;
 }
 
-export type AiProviderName = 'openai' | 'deepseek';
+export const PRIMARY_AI_PROVIDER = 'opencode-go' as const;
+export type AiProviderName = 'opencode-go' | 'deepseek' | 'openai';
 
 export interface AiProviderResult {
   text: string;
