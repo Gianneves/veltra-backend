@@ -10,7 +10,9 @@ import {
 import { AiFailoverService } from './ai-failover.service';
 import { AiProviderStateService } from './ai-provider-state.service';
 import { DeepSeekProvider } from './deepseek-provider';
+import { EmbeddingProvider } from './embedding-provider';
 import { OpenAiProvider } from './openai-provider';
+import { OpenCodeGoProvider } from './opencode-go-provider';
 import type { RedisService } from 'src/redis/redis.service';
 import type { AiTier, AiTask, ModelDecision } from './model-router';
 import { CRITICAL_EVIDENCE_RULES } from './evidence-rules';
@@ -114,7 +116,7 @@ function streamCalls(
 describe('AiService', () => {
   let service: AiService;
   let provider: FakeProvider;
-  let openAi: { createEmbedding: jest.Mock };
+  let embeddingProvider: { embed: jest.Mock };
   const originalApiKey = process.env.OPENAI_API_KEY;
 
   beforeEach(async () => {
@@ -143,13 +145,13 @@ describe('AiService', () => {
       canEscalate: jest.fn(() => true),
       isConfigured: jest.fn(() => true),
     };
-    openAi = { createEmbedding: jest.fn(() => Promise.resolve([0.1, 0.2])) };
+    embeddingProvider = { embed: jest.fn(() => Promise.resolve([0.1, 0.2])) };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         AiService,
         { provide: AiProvider, useValue: provider },
-        { provide: OpenAiProvider, useValue: openAi },
+        { provide: EmbeddingProvider, useValue: embeddingProvider },
       ],
     }).compile();
 
@@ -540,11 +542,11 @@ describe('AiService', () => {
     expect(provider.stream).toHaveBeenCalledTimes(1);
   });
 
-  it('gera o embedding pelo adaptador do OpenAI sem passar pela porta', async () => {
+  it('gera o embedding pela porta de embedding sem passar pela porta de texto', async () => {
     const vector = await service.createEmbedding('texto   com espaços');
 
     expect(vector).toEqual([0.1, 0.2]);
-    expect(openAi.createEmbedding).toHaveBeenCalledWith('texto   com espaços');
+    expect(embeddingProvider.embed).toHaveBeenCalledWith('texto   com espaços');
     expect(provider.decide).not.toHaveBeenCalled();
     expect(provider.complete).not.toHaveBeenCalled();
     expect(provider.stream).not.toHaveBeenCalled();
@@ -558,6 +560,7 @@ describe('AiService com failover', () => {
 
   let primary: FakeProvider;
   let secondary: FakeProvider;
+  let tertiary: FakeProvider;
   let redis: {
     values: Map<string, string>;
     get: jest.Mock;
@@ -570,7 +573,12 @@ describe('AiService com failover', () => {
     return {
       decide: jest.fn(() => ({
         tier: 'cheap' as const,
-        model: provider === 'openai' ? 'gpt-4o-mini' : 'deepseek-chat',
+        model:
+          provider === 'openai'
+            ? 'gpt-4o-mini'
+            : provider === 'opencode-go'
+              ? 'deepseek-v4.1-flash'
+              : 'deepseek-chat',
         reason: 'test',
       })),
       complete: jest.fn((request: AiProviderRequest) =>
@@ -612,19 +620,21 @@ describe('AiService com failover', () => {
     delete process.env.DEEPSEEK_API_KEY;
     delete process.env.AI_FAILOVER_COOLDOWN_SECONDS;
 
-    primary = providerDouble('openai');
+    primary = providerDouble('opencode-go');
     secondary = providerDouble('deepseek');
+    tertiary = providerDouble('openai');
     redis = fakeRedis();
 
     const state = new AiProviderStateService(redis as unknown as RedisService);
     const failover = new AiFailoverService(
-      primary as unknown as OpenAiProvider,
+      primary as unknown as OpenCodeGoProvider,
       secondary as unknown as DeepSeekProvider,
+      tertiary as unknown as OpenAiProvider,
       state,
     );
     service = new AiService(failover, {
-      createEmbedding: jest.fn(() => Promise.resolve([])),
-    } as unknown as OpenAiProvider);
+      embed: jest.fn(() => Promise.resolve([])),
+    });
   });
 
   afterEach(() => {
@@ -636,12 +646,12 @@ describe('AiService com failover', () => {
     else process.env.AI_FAILOVER_COOLDOWN_SECONDS = originalCooldown;
   });
 
-  it('atende pelo alternativo quando o principal falha, em cada caminho de texto', async () => {
+  it('atende pelo segundo fornecedor quando o principal falha, em cada caminho de texto', async () => {
     primary.complete.mockRejectedValue(
-      new AiProviderUnavailableError('openai', 'http', 402),
+      new AiProviderUnavailableError('opencode-go', 'http', 402),
     );
     primary.stream.mockRejectedValue(
-      new AiProviderUnavailableError('openai', 'http', 402),
+      new AiProviderUnavailableError('opencode-go', 'http', 402),
     );
 
     await expect(service.generateInsight('genérico')).resolves.toBe(
@@ -671,6 +681,24 @@ describe('AiService com failover', () => {
     expect(reply?.provider).toBe('deepseek');
     expect(secondary.complete).toHaveBeenCalledTimes(6);
     expect(secondary.stream).toHaveBeenCalledTimes(1);
+    expect(tertiary.complete).not.toHaveBeenCalled();
+  });
+
+  it('usa o DeepSeek como segundo e o OpenAI como terceiro fornecedor', async () => {
+    primary.complete.mockRejectedValue(
+      new AiProviderUnavailableError('opencode-go', 'http', 402),
+    );
+    secondary.complete.mockRejectedValue(
+      new AiProviderUnavailableError('deepseek', 'http', 429),
+    );
+
+    const content = await service.generateActivityInsight('corrida');
+
+    expect(content?.summary).toBe('Resumo');
+    expect(primary.complete).toHaveBeenCalledTimes(1);
+    expect(secondary.complete).toHaveBeenCalledTimes(1);
+    expect(tertiary.complete).toHaveBeenCalledTimes(1);
+    expect(tertiary.complete.mock.calls[0][1]).toBe('cheap');
   });
 
   it('troca de fornecedor quando a resposta sem streaming vem vazia', async () => {
@@ -684,18 +712,19 @@ describe('AiService com failover', () => {
 
   it('não troca de fornecedor em HTTP fora da lista', async () => {
     primary.complete.mockRejectedValue(
-      new AiProviderUnavailableError('openai', 'http', 400),
+      new AiProviderUnavailableError('opencode-go', 'http', 400),
     );
 
     await expect(
       service.generateActivityInsight('corrida'),
     ).resolves.toBeNull();
     expect(secondary.complete).not.toHaveBeenCalled();
+    expect(tertiary.complete).not.toHaveBeenCalled();
   });
 
-  it('vai direto ao alternativo dentro do cooldown e sonda o principal depois do prazo', async () => {
+  it('vai direto ao segundo fornecedor dentro do cooldown e sonda o principal depois do prazo', async () => {
     primary.complete.mockRejectedValueOnce(
-      new AiProviderUnavailableError('openai', 'http', 402),
+      new AiProviderUnavailableError('opencode-go', 'http', 402),
     );
 
     await service.generateActivityInsight('corrida');
@@ -729,10 +758,10 @@ describe('AiService com failover', () => {
   it('renova a marca quando a sonda falha', async () => {
     primary.complete
       .mockRejectedValueOnce(
-        new AiProviderUnavailableError('openai', 'http', 402),
+        new AiProviderUnavailableError('opencode-go', 'http', 402),
       )
       .mockRejectedValueOnce(
-        new AiProviderUnavailableError('openai', 'http', 500),
+        new AiProviderUnavailableError('opencode-go', 'http', 500),
       );
 
     await service.generateActivityInsight('corrida');
@@ -743,22 +772,41 @@ describe('AiService com failover', () => {
     expect(secondary.complete).toHaveBeenCalledTimes(2);
   });
 
-  it('escala para o premium no principal quando o cheap não passa no parser', async () => {
-    primary.complete
-      .mockResolvedValueOnce(result('não é json'))
-      .mockResolvedValueOnce(result(INSIGHT_JSON, 'premium'));
+  it('não escala no principal de modelo único quando o cheap não passa no parser', async () => {
+    primary.complete.mockResolvedValueOnce(
+      result('não é json', 'cheap', 'opencode-go'),
+    );
+
+    await expect(
+      service.generateActivityInsight('corrida'),
+    ).resolves.toBeNull();
+
+    expect(primary.complete).toHaveBeenCalledTimes(1);
+    expect(secondary.complete).not.toHaveBeenCalled();
+    expect(tertiary.complete).not.toHaveBeenCalled();
+  });
+
+  it('escala para o premium no OpenAI quando ele atende como último fallback', async () => {
+    primary.complete.mockRejectedValue(
+      new AiProviderUnavailableError('opencode-go', 'http', 402),
+    );
+    secondary.complete.mockRejectedValue(
+      new AiProviderUnavailableError('deepseek', 'http', 429),
+    );
+    tertiary.complete
+      .mockResolvedValueOnce(result('não é json', 'cheap', 'openai'))
+      .mockResolvedValueOnce(result(INSIGHT_JSON, 'premium', 'openai'));
 
     const content = await service.generateActivityInsight('corrida');
 
     expect(content?.summary).toBe('Resumo');
-    expect(primary.complete).toHaveBeenCalledTimes(2);
-    expect(primary.complete.mock.calls[1][1]).toBe('premium');
-    expect(secondary.complete).not.toHaveBeenCalled();
+    expect(tertiary.complete).toHaveBeenCalledTimes(2);
+    expect(tertiary.complete.mock.calls[1][1]).toBe('premium');
   });
 
   it('não escala no alternativo quando o texto não passa no parser', async () => {
     primary.complete.mockRejectedValue(
-      new AiProviderUnavailableError('openai', 'http', 402),
+      new AiProviderUnavailableError('opencode-go', 'http', 402),
     );
     secondary.complete.mockResolvedValue(
       result('não é json', 'cheap', 'deepseek'),
@@ -768,11 +816,12 @@ describe('AiService com failover', () => {
       service.generateActivityInsight('corrida'),
     ).resolves.toBeNull();
     expect(secondary.complete).toHaveBeenCalledTimes(1);
+    expect(tertiary.complete).not.toHaveBeenCalled();
   });
 
   it('troca de fornecedor no streaming só antes do primeiro token', async () => {
     primary.stream.mockRejectedValueOnce(
-      new AiProviderUnavailableError('openai', 'transport'),
+      new AiProviderUnavailableError('opencode-go', 'transport'),
     );
 
     const switched = await service.generateCoachReplyStream(
@@ -795,7 +844,7 @@ describe('AiService com failover', () => {
         onToken: (token: string) => void,
       ) => {
         onToken('Texto parcial');
-        throw new AiProviderUnavailableError('openai', 'transport');
+        throw new AiProviderUnavailableError('opencode-go', 'transport');
       },
     );
 
@@ -811,12 +860,15 @@ describe('AiService com failover', () => {
     expect(redis.set).toHaveBeenCalledTimes(2);
   });
 
-  it('devolve a falha do fluxo e volta a tentar o principal quando os dois fornecedores falham', async () => {
+  it('devolve a falha do fluxo e volta a tentar o principal quando os três fornecedores falham', async () => {
     primary.complete.mockRejectedValue(
-      new AiProviderUnavailableError('openai', 'http', 402),
+      new AiProviderUnavailableError('opencode-go', 'http', 402),
     );
     secondary.complete.mockRejectedValue(
       new AiProviderUnavailableError('deepseek', 'http', 429),
+    );
+    tertiary.complete.mockRejectedValue(
+      new AiProviderUnavailableError('openai', 'http', 503),
     );
 
     await expect(
@@ -829,12 +881,15 @@ describe('AiService com failover', () => {
     expect(primary.complete).toHaveBeenCalledTimes(2);
   });
 
-  it('devolve a falha do chat quando os dois fornecedores falham', async () => {
+  it('devolve a falha do chat quando os três fornecedores falham', async () => {
     primary.stream.mockRejectedValue(
-      new AiProviderUnavailableError('openai', 'http', 402),
+      new AiProviderUnavailableError('opencode-go', 'http', 402),
     );
     secondary.stream.mockRejectedValue(
       new AiProviderUnavailableError('deepseek', 'http', 503),
+    );
+    tertiary.stream.mockRejectedValue(
+      new AiProviderUnavailableError('openai', 'http', 500),
     );
 
     const reply = await service.generateCoachReplyStream(
@@ -848,7 +903,7 @@ describe('AiService com failover', () => {
     expect(redis.del).toHaveBeenCalledWith(PRIMARY_KEY);
   });
 
-  it('atende pelo alternativo desde a primeira chamada sem a chave do OpenAI', async () => {
+  it('atende pelo DeepSeek desde a primeira chamada sem a chave do OpenCode Go', async () => {
     primary.isConfigured.mockReturnValue(false);
 
     await expect(service.generateInsight('genérico')).resolves.toBe(
@@ -876,9 +931,21 @@ describe('AiService com failover', () => {
     expect(redis.set).not.toHaveBeenCalled();
   });
 
+  it('vai ao OpenAI quando apenas ele está configurado', async () => {
+    primary.isConfigured.mockReturnValue(false);
+    secondary.isConfigured.mockReturnValue(false);
+
+    const content = await service.generateActivityInsight('corrida');
+
+    expect(content?.summary).toBe('Resumo');
+    expect(tertiary.complete).toHaveBeenCalledTimes(1);
+    expect(redis.set).not.toHaveBeenCalled();
+  });
+
   it('segue sem IA quando nenhum fornecedor está configurado', async () => {
     primary.isConfigured.mockReturnValue(false);
     secondary.isConfigured.mockReturnValue(false);
+    tertiary.isConfigured.mockReturnValue(false);
 
     await expect(service.generateInsight('genérico')).resolves.toBeNull();
     await expect(
@@ -899,13 +966,14 @@ describe('AiService com failover', () => {
     expect(service.isConfigured()).toBe(false);
     expect(secondary.complete).not.toHaveBeenCalled();
     expect(secondary.stream).not.toHaveBeenCalled();
+    expect(tertiary.complete).not.toHaveBeenCalled();
   });
 
   it('continua tentando o principal a cada chamada com o Redis fora', async () => {
     redis.get.mockRejectedValue(new Error('redis down'));
     redis.set.mockRejectedValue(new Error('redis down'));
     primary.complete.mockRejectedValue(
-      new AiProviderUnavailableError('openai', 'http', 402),
+      new AiProviderUnavailableError('opencode-go', 'http', 402),
     );
 
     await service.generateActivityInsight('corrida');

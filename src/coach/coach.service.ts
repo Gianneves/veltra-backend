@@ -10,6 +10,7 @@ import {
 import { RUN_SPORTS } from 'src/activities/run-sports';
 import { AiProviderStateService } from 'src/ai/ai-provider-state.service';
 import { AiService, type CoachProposal } from 'src/ai/ai.service';
+import { PRIMARY_AI_PROVIDER } from 'src/ai/ai-provider';
 import { CRITICAL_EVIDENCE_RULES } from 'src/ai/evidence-rules';
 import { BODY_MEASUREMENTS_RULES } from 'src/body-measurements/body-measurements-context';
 import { BodyMeasurementsService } from 'src/body-measurements/body-measurements.service';
@@ -351,7 +352,11 @@ export class CoachService {
         '\n\n_Mostrei seu plano acima, mas não gerei nenhuma mudança — nada foi alterado. Se você quer ajustar algum treino, peça especificando, ex.: "reduz o easy de Qua para 5 km"._';
     }
 
-    if (result?.provider === 'deepseek' && result.text?.trim()) {
+    if (
+      result?.provider &&
+      result.provider !== PRIMARY_AI_PROVIDER &&
+      result.text?.trim()
+    ) {
       const episode = await this.aiProviderStateService.primaryDown();
       if (
         episode &&
@@ -359,7 +364,7 @@ export class CoachService {
       ) {
         text += `\n\n${PROVIDER_NOTICE}`;
       }
-    } else if (result?.provider === 'openai') {
+    } else if (result?.provider === PRIMARY_AI_PROVIDER) {
       const episode = await this.aiProviderStateService.primaryDown();
       if (!episode) await this.aiProviderStateService.clearNotice(userId);
     }

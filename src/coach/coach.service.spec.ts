@@ -592,7 +592,7 @@ describe('CoachService', () => {
       proposal: null,
       proposals: [],
       malformed: false,
-      provider: 'openai',
+      provider: 'opencode-go',
     });
 
     const result = await service.streamMessage(
@@ -615,7 +615,7 @@ describe('CoachService', () => {
       proposal: null,
       proposals: [],
       malformed: false,
-      provider: 'openai',
+      provider: 'opencode-go',
     });
 
     const result = await service.streamMessage(

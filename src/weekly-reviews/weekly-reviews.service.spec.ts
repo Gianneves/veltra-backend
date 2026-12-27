@@ -176,6 +176,15 @@ const activeGoal = {
   threeKmTime: 0,
 } as Goal;
 
+function matchesGoalStatus(actual: string, condition: unknown): boolean {
+  if (typeof condition === 'string') return actual === condition;
+  if (condition && typeof condition === 'object' && 'type' in condition) {
+    const operator = condition as { type: string; value?: unknown };
+    if (operator.type === 'not') return actual !== operator.value;
+  }
+  return true;
+}
+
 describe('WeeklyReviewsService', () => {
   let service: WeeklyReviewsService;
   let reviewRepository: {
@@ -306,10 +315,10 @@ describe('WeeklyReviewsService', () => {
     activityRepository = { find: jest.fn().mockResolvedValue([activity]) };
     goalRepository = {
       findOne: jest.fn(
-        (options: { where: { userId: string; status: string } }) =>
+        (options: { where: { userId: string; status: unknown } }) =>
           Promise.resolve(
             options.where?.userId === 'user-1' &&
-              options.where?.status === 'active'
+              matchesGoalStatus('active', options.where?.status)
               ? activeGoal
               : null,
           ),

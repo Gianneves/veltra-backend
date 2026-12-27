@@ -106,6 +106,9 @@ export const CALIBRATION_REQUIRED_SESSIONS = 2;
 export const CALIBRATION_NOT_ENOUGH_EVIDENCE_MESSAGE =
   'Ainda não dá para calibrar esta semana. Falta concluir a Sessão de benchmark ou pelo menos duas sessões do plano. Quando houver essa evidência, a Calibração do plano aparece aqui.';
 
+export const CALIBRATION_NOT_ENOUGH_EVIDENCE_PLAN_MESSAGE =
+  'Ainda não dá para calibrar esta semana. Falta concluir pelo menos duas sessões do plano. Quando houver essa evidência, a Calibração do plano aparece aqui.';
+
 export type CalibrationSessionLike = Pick<
   TrainingSession,
   | 'id'
@@ -183,19 +186,29 @@ export function isCalibrationTargetSession(
   return sessionDate.getTime() >= today.getTime();
 }
 
+export interface CalibrationEvidenceOptions {
+  benchmarkBeforePlan?: boolean;
+}
+
 export function buildCalibrationMissingEvidence(
   weekOneSessions: CalibrationSessionLike[] | undefined,
+  options?: CalibrationEvidenceOptions,
 ): PlanCalibrationMissingEvidence {
   const sessions = weekOneSessions ?? [];
   const benchmarkCompleted = sessions.some(
     (session) => session.type === 'benchmark' && !!session.completed,
   );
   const completedSessions = sessions.filter(
-    (session) => session.type !== 'rest' && !!session.completed,
+    (session) =>
+      session.type !== 'rest' &&
+      !!session.completed &&
+      !(options?.benchmarkBeforePlan && session.type === 'benchmark'),
   ).length;
 
   return {
-    benchmarkCompleted,
+    benchmarkCompleted: options?.benchmarkBeforePlan
+      ? true
+      : benchmarkCompleted,
     completedSessions,
     requiredSessions: CALIBRATION_REQUIRED_SESSIONS,
   };
@@ -203,8 +216,12 @@ export function buildCalibrationMissingEvidence(
 
 export function hasCalibrationEvidence(
   weekOneSessions: CalibrationSessionLike[] | undefined,
+  options?: CalibrationEvidenceOptions,
 ): boolean {
-  const missing = buildCalibrationMissingEvidence(weekOneSessions);
+  const missing = buildCalibrationMissingEvidence(weekOneSessions, options);
+  if (options?.benchmarkBeforePlan) {
+    return missing.completedSessions >= missing.requiredSessions;
+  }
   return (
     missing.benchmarkCompleted ||
     missing.completedSessions >= missing.requiredSessions
