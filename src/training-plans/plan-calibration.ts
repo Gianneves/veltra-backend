@@ -199,7 +199,10 @@ export function buildCalibrationMissingEvidence(
     (session) => session.type === 'benchmark' && !!session.completed,
   );
   const completedSessions = sessions.filter(
-    (session) => session.type !== 'rest' && !!session.completed,
+    (session) =>
+      session.type !== 'rest' &&
+      !!session.completed &&
+      !(options?.benchmarkBeforePlan && session.type === 'benchmark'),
   ).length;
 
   return {

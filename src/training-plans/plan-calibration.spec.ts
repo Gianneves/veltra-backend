@@ -3,6 +3,7 @@ import { getMetadataArgsStorage } from 'typeorm';
 import { PlanCalibration } from './entities/plan-calibration.entity';
 import { TrainingPlan } from './entities/training-plan.entity';
 import {
+  CALIBRATION_NOT_ENOUGH_EVIDENCE_PLAN_MESSAGE,
   applyCalibrationAgePolicy,
   applyCalibrationDiffToPlan,
   buildCalibrationInputHash,
@@ -208,6 +209,16 @@ describe('plan-calibration helper', () => {
       hasCalibrationEvidence(benchmarkOnly, { benchmarkBeforePlan: true }),
     ).toBe(false);
 
+    const benchmarkAndOneSession = [
+      session('bench', { type: 'benchmark', completed: true }),
+      session('s1', { type: 'easy', completed: true }),
+    ];
+    expect(
+      hasCalibrationEvidence(benchmarkAndOneSession, {
+        benchmarkBeforePlan: true,
+      }),
+    ).toBe(false);
+
     const oneSession = [
       session('s1', { type: 'easy', completed: true }),
       session('rest', { type: 'rest', completed: true }),
@@ -286,6 +297,9 @@ describe('plan-calibration helper', () => {
       completedSessions: 1,
       requiredSessions: 2,
     });
+    expect(CALIBRATION_NOT_ENOUGH_EVIDENCE_PLAN_MESSAGE).toBe(
+      'Ainda não dá para calibrar esta semana. Falta concluir pelo menos duas sessões do plano. Quando houver essa evidência, a Calibração do plano aparece aqui.',
+    );
   });
 
   it('monta diff de paces, volume, longão e qualidade preservando dia e tipo', () => {

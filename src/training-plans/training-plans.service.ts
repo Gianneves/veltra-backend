@@ -123,6 +123,14 @@ interface PaceSet extends PlanReviewPaces {
   rep: number;
 }
 
+interface ConservativeBaseOptions {
+  conservativeBase?: boolean;
+}
+
+function isMinorAge(age?: number): boolean {
+  return age !== undefined && age < 12;
+}
+
 interface GeneratedPlanWeeks {
   plans: TrainingPlan[];
   summaries: PlanReviewWeek[];
@@ -544,9 +552,11 @@ export class TrainingPlansService {
     const age = await this.athleteProfileService.getAge(goal.userId);
     const composition = benchmarkCompositionForAge(age);
     if (!composition) {
-      throw new Error(
-        'Sessão de benchmark não permitida pela política de idade',
-      );
+      throw new BadRequestException({
+        code: 'AGE_POLICY',
+        message:
+          'A Sessão de benchmark não é permitida pela política de idade.',
+      });
     }
     const distanceMeters = Math.round(composition.totalKm * 1000);
     const planRepository = manager.getRepository(TrainingPlan);
@@ -961,7 +971,7 @@ export class TrainingPlansService {
     if (!goal) return { regenerated: false, reason: 'no_active_goal' };
 
     const age = await this.athleteProfileService.getAge(userId);
-    if (age !== undefined && age < 12) {
+    if (isMinorAge(age)) {
       await this.generateConservativePlanForMinor(goal, new Date());
       return { regenerated: true };
     }
@@ -1153,7 +1163,7 @@ export class TrainingPlansService {
     now: Date = new Date(),
   ): Promise<Goal | null> {
     const age = await this.athleteProfileService.getAge(userId);
-    if (age !== undefined && age < 12) {
+    if (isMinorAge(age)) {
       const current = await this.goalRepository.findOne({
         where: { id: goalId, userId },
       });
@@ -1351,10 +1361,9 @@ export class TrainingPlansService {
   private async buildAndSavePlanWeeks(
     goal: Goal,
     profile: AthleteProfile,
-    options: {
+    options: ConservativeBaseOptions & {
       startDate: Date;
       includeWeekOneBenchmark: boolean;
-      conservativeBase?: boolean;
       onPlanSaved?: (plan: TrainingPlan) => void;
     },
   ): Promise<GeneratedPlanWeeks> {
@@ -2150,7 +2159,7 @@ export class TrainingPlansService {
 
   private describePlanBasis(
     profile: AthleteProfile,
-    options?: { conservativeBase?: boolean },
+    options?: ConservativeBaseOptions,
   ): string | undefined {
     if (options?.conservativeBase) {
       return 'Como sua idade não permite a Sessão de benchmark, seu Plano foi gerado com a base conservadora da sua faixa de idade.';
@@ -2449,7 +2458,7 @@ export class TrainingPlansService {
     goal: Goal,
     profile: AthleteProfile,
     totalWeeks: number,
-    options?: { conservativeBase?: boolean },
+    options?: ConservativeBaseOptions,
   ): { paces: PaceSet; assessment?: RaceTargetAssessment } {
     if (options?.conservativeBase) {
       const fallback = fallbackPacesForLevel(profile.level, {
@@ -2929,9 +2938,7 @@ export class TrainingPlansService {
       );
     }
 
-    const evidenceOptions = {
-      benchmarkBeforePlan: !!goal.benchmarkBeforePlan,
-    };
+    const evidenceOptions = this.calibrationEvidenceOptions(goal);
     const missingEvidence = buildCalibrationMissingEvidence(
       week1.sessions,
       evidenceOptions,
@@ -3029,9 +3036,7 @@ export class TrainingPlansService {
       );
     }
 
-    const evidenceOptions = {
-      benchmarkBeforePlan: !!goal.benchmarkBeforePlan,
-    };
+    const evidenceOptions = this.calibrationEvidenceOptions(goal);
     const missingEvidence = buildCalibrationMissingEvidence(
       week1.sessions,
       evidenceOptions,
@@ -3339,6 +3344,10 @@ export class TrainingPlansService {
     const plans = orderedActiveGoalPlans(found, goal);
 
     return { goal, plans, week1: plans[0] ?? null };
+  }
+
+  private calibrationEvidenceOptions(goal: Goal) {
+    return { benchmarkBeforePlan: !!goal.benchmarkBeforePlan };
   }
 
   private findCalibrationRow(

@@ -7285,6 +7285,25 @@ describe('exceção de idade abaixo de 12 anos e composição 12–13 (F08-T04)'
     }
   });
 
+  it('não cria plano pendente nem sessão abaixo de 12 anos', async () => {
+    const mocks = createMocks(makeProfile());
+    mocks.athleteProfileService.getAge.mockResolvedValue(11);
+
+    const error: unknown = await mocks.service
+      .startBenchmarkCycle(
+        makeGoal({ id: 'goal-11', userId: 'user-1' }),
+        '2027-01-13',
+      )
+      .catch((caught: unknown) => caught);
+
+    expect((error as { getStatus: () => number }).getStatus()).toBe(400);
+    expect(
+      (error as { getResponse: () => { code?: string } }).getResponse().code,
+    ).toBe('AGE_POLICY');
+    expect(mocks.planRepository.create).not.toHaveBeenCalled();
+    expect(mocks.sessionRepository.create).not.toHaveBeenCalled();
+  });
+
   it('preserva a composição adulta de 6,5 km no plano pendente', async () => {
     const mocks = createMocks(makeProfile());
     mocks.athleteProfileService.getAge.mockResolvedValue(30);

@@ -125,7 +125,7 @@ export class GoalsService {
     const choices = validateAssessmentChoices(createGoalDto.assessmentChoices);
     const draft = this.draftFromGoal(null, createGoalDto);
     const age = await this.athleteProfileService.getAge(userId);
-    const isMinor = age !== undefined && age < 12;
+    const isMinor = this.isMinorAge(age);
     const benchmarkDate = isMinor
       ? null
       : await this.validateBenchmarkDateForUser(
@@ -186,17 +186,7 @@ export class GoalsService {
     savedGoal.milestones = await this.milestoneRepository.save(milestones);
 
     if (isMinor) {
-      try {
-        const generated =
-          await this.trainingPlansService.generateConservativePlanForMinor(
-            savedGoal,
-          );
-        return generated ?? savedGoal;
-      } catch (err) {
-        console.error('Erro ao gerar plano conservador:', err);
-        savedGoal.status = 'plan_failed';
-        return this.goalRepository.save(savedGoal);
-      }
+      return this.generateConservativePlanForSavedGoal(savedGoal);
     }
 
     if (benchmarkDate) {
@@ -231,7 +221,7 @@ export class GoalsService {
 
     const draft = this.draftFromGoal(goal, updateGoalDto);
     const age = await this.athleteProfileService.getAge(userId);
-    const isMinor = age !== undefined && age < 12;
+    const isMinor = this.isMinorAge(age);
     const previousStatus = goal.status;
     const pendingStatus = previousStatus === 'pending_benchmark';
     const newCycleStatus =
@@ -307,17 +297,7 @@ export class GoalsService {
     if (isMinor) {
       goal.benchmarkBeforePlan = true;
       const savedGoal = await this.goalRepository.save(goal);
-      try {
-        const generated =
-          await this.trainingPlansService.generateConservativePlanForMinor(
-            savedGoal,
-          );
-        return generated ?? savedGoal;
-      } catch (err) {
-        console.error('Erro ao gerar plano conservador:', err);
-        savedGoal.status = 'plan_failed';
-        return this.goalRepository.save(savedGoal);
-      }
+      return this.generateConservativePlanForSavedGoal(savedGoal);
     }
 
     if (pendingStatus) {
@@ -570,13 +550,33 @@ export class GoalsService {
     );
   }
 
+  private isMinorAge(age?: number): boolean {
+    return age !== undefined && age < 12;
+  }
+
+  private async generateConservativePlanForSavedGoal(
+    savedGoal: Goal,
+  ): Promise<Goal> {
+    try {
+      const generated =
+        await this.trainingPlansService.generateConservativePlanForMinor(
+          savedGoal,
+        );
+      return generated ?? savedGoal;
+    } catch (err) {
+      console.error('Erro ao gerar plano conservador:', err);
+      savedGoal.status = 'plan_failed';
+      return this.goalRepository.save(savedGoal);
+    }
+  }
+
   private async validateBenchmarkDateForUser(
     userId: string,
     raw: string | undefined | null,
     targetDate: string,
   ): Promise<string | null> {
     const age = await this.athleteProfileService.getAge(userId);
-    if (age !== undefined && age < 12) return null;
+    if (this.isMinorAge(age)) return null;
 
     return assertValidBenchmarkDate(raw, targetDate);
   }
