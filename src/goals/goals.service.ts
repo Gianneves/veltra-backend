@@ -20,6 +20,7 @@ import {
   validateAssessmentChoices,
   type GoalAssessmentDraft,
 } from './goal-assessment';
+import { assertValidBenchmarkDate } from 'src/utils/benchmark-date';
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const UUID_PATTERN =
@@ -211,14 +212,62 @@ export class GoalsService {
     if (!goal) return null;
 
     const draft = this.draftFromGoal(goal, updateGoalDto);
-    if (updateGoalDto.benchmarkDate !== undefined) {
-      goal.benchmarkDate = await this.validateBenchmarkDateForUser(
+    const previousStatus = goal.status;
+    const pendingStatus = previousStatus === 'pending_benchmark';
+    const newCycleStatus =
+      previousStatus === 'active' ||
+      previousStatus === 'benchmark_failed' ||
+      previousStatus === 'plan_failed';
+    let nextBenchmarkDate: string | null = null;
+    let shouldPersistBenchmarkDate = false;
+
+    if (pendingStatus) {
+      if (
+        updateGoalDto.benchmarkDate !== undefined &&
+        updateGoalDto.benchmarkDate !== goal.benchmarkDate
+      ) {
+        const validated = await this.validateBenchmarkDateForUser(
+          userId,
+          updateGoalDto.benchmarkDate,
+          draft.targetDate,
+        );
+        if (validated) {
+          nextBenchmarkDate = validated;
+          shouldPersistBenchmarkDate = true;
+        }
+      }
+    } else if (newCycleStatus) {
+      const validated = await this.validateBenchmarkDateForUser(
         userId,
         updateGoalDto.benchmarkDate,
         draft.targetDate,
       );
+      if (validated) {
+        nextBenchmarkDate = validated;
+        shouldPersistBenchmarkDate = true;
+      }
+    } else if (updateGoalDto.benchmarkDate !== undefined) {
+      const validated = await this.validateBenchmarkDateForUser(
+        userId,
+        updateGoalDto.benchmarkDate,
+        draft.targetDate,
+      );
+      if (validated) {
+        nextBenchmarkDate = validated;
+        shouldPersistBenchmarkDate = true;
+      }
     }
-    const withMarker = this.withVerifiedMarker(goal, draft);
+
+    const draftForAssessment = {
+      ...draft,
+      ...(shouldPersistBenchmarkDate && nextBenchmarkDate
+        ? { benchmarkDate: nextBenchmarkDate }
+        : {}),
+      ...(newCycleStatus && nextBenchmarkDate
+        ? { benchmarkBeforePlan: true }
+        : {}),
+    };
+    const withMarker = this.withVerifiedMarker(goal, draftForAssessment);
     const { assessment } = await this.evaluateDraft(userId, goal, withMarker);
     const adjusted = applyAssessmentChoices(
       withMarker,
@@ -248,6 +297,37 @@ export class GoalsService {
       updateGoalDto.runDays !== undefined
         ? (adjusted.runDays?.length ?? adjusted.daysPerWeek)
         : adjusted.daysPerWeek;
+    if (shouldPersistBenchmarkDate && nextBenchmarkDate) {
+      goal.benchmarkDate = nextBenchmarkDate;
+      if (newCycleStatus) goal.benchmarkBeforePlan = true;
+    }
+
+    if (pendingStatus) {
+      const savedGoal = await this.goalRepository.save(goal);
+      if (shouldPersistBenchmarkDate && nextBenchmarkDate) {
+        await this.trainingPlansService.reschedulePendingBenchmark(
+          savedGoal,
+          nextBenchmarkDate,
+        );
+      }
+      return savedGoal;
+    }
+
+    if (newCycleStatus && nextBenchmarkDate) {
+      const savedGoal = await this.goalRepository.save(goal);
+      try {
+        const updated =
+          await this.trainingPlansService.startBenchmarkRegeneration(
+            savedGoal,
+            nextBenchmarkDate,
+          );
+        return updated ?? savedGoal;
+      } catch (err) {
+        console.error('Erro ao gerar Sessão de benchmark:', err);
+        savedGoal.status = 'benchmark_failed';
+        return this.goalRepository.save(savedGoal);
+      }
+    }
 
     const savedGoal = await this.goalRepository.save(goal);
 
@@ -294,12 +374,17 @@ export class GoalsService {
     if (!goal) {
       throw this.goalNotFound();
     }
-    if (goal.status !== 'plan_failed') {
+    if (goal.status !== 'plan_failed' && goal.status !== 'benchmark_failed') {
       throw this.goalNotRetryable();
     }
 
     const generated =
-      await this.trainingPlansService.generatePlanAfterBenchmark(id, userId);
+      goal.status === 'benchmark_failed'
+        ? await this.trainingPlansService.retryBenchmarkCycle(id, userId)
+        : await this.trainingPlansService.generatePlanAfterBenchmark(
+            id,
+            userId,
+          );
     const refreshed = await this.findOne(id, userId);
     return refreshed ?? generated ?? goal;
   }
@@ -481,67 +566,7 @@ export class GoalsService {
     const age = await this.athleteProfileService.getAge(userId);
     if (age !== undefined && age < 12) return null;
 
-    return this.validateBenchmarkDate(raw, targetDate);
-  }
-
-  private validateBenchmarkDate(
-    raw: string | undefined | null,
-    targetDate: string,
-  ): string {
-    const date = this.parseLocalDate(raw);
-    if (!date) {
-      throw this.invalidBenchmarkDate();
-    }
-
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    if (date.getTime() < today.getTime()) {
-      throw this.invalidBenchmarkDate();
-    }
-
-    const target = this.parseLocalTargetDate(targetDate);
-    if (!target || date.getTime() >= target.getTime()) {
-      throw this.invalidBenchmarkDate();
-    }
-
-    return raw as string;
-  }
-
-  private parseLocalDate(value: string | undefined | null): Date | null {
-    if (typeof value !== 'string') return null;
-    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
-    if (!match) return null;
-    const year = Number(match[1]);
-    const month = Number(match[2]);
-    const day = Number(match[3]);
-    const date = new Date(year, month - 1, day);
-    if (
-      date.getFullYear() !== year ||
-      date.getMonth() !== month - 1 ||
-      date.getDate() !== day
-    ) {
-      return null;
-    }
-    return date;
-  }
-
-  private parseLocalTargetDate(value: string): Date | null {
-    if (typeof value !== 'string' || value.trim().length === 0) return null;
-
-    const dateOnly = this.parseLocalDate(value);
-    if (dateOnly) return dateOnly;
-
-    const parsed = new Date(value);
-    if (Number.isNaN(parsed.getTime())) return null;
-    return new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
-  }
-
-  private invalidBenchmarkDate(): BadRequestException {
-    return new BadRequestException({
-      code: 'INVALID_BENCHMARK_DATE',
-      message:
-        'Informe o dia da Sessão de benchmark: ele precisa ser hoje ou uma data futura, anterior à data alvo.',
-    });
+    return assertValidBenchmarkDate(raw, targetDate);
   }
 
   private normalizeOptionalDate(value?: string | null): string | null {

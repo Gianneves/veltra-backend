@@ -307,6 +307,7 @@ function createMocks(profile: AthleteProfile) {
 
   const athleteProfileService = {
     build: jest.fn(() => Promise.resolve(profile)),
+    getAge: jest.fn(() => Promise.resolve(30)),
   };
 
   const aiService = {
@@ -1655,7 +1656,13 @@ describe('updateSessionsBatch', () => {
 
   function batchMocks(
     initial: BatchRow[],
-    options: { age?: number; plannedWeeklyKm?: number } = {},
+    options: {
+      age?: number;
+      plannedWeeklyKm?: number;
+      kind?: 'plan' | 'benchmark';
+      weekStart?: string;
+      goal?: Goal;
+    } = {},
   ) {
     const store = new Map<string, BatchRow>(
       initial.map((s) => [s.id, { ...s, planId: 'plan-1' }]),
@@ -1667,6 +1674,9 @@ describe('updateSessionsBatch', () => {
       id: 'plan-1',
       userId: 'user-1',
       plannedWeeklyKm: options.plannedWeeklyKm ?? initialVolume,
+      ...(options.kind ? { kind: options.kind } : {}),
+      ...(options.weekStart ? { weekStart: options.weekStart } : {}),
+      ...(options.goal ? { goalId: options.goal.id } : {}),
     };
     const planRepository = {
       findOne: jest.fn(
@@ -1710,6 +1720,36 @@ describe('updateSessionsBatch', () => {
         },
       ),
     };
+    const goal = options.goal ?? null;
+    const goalRepository = {
+      findOne: jest.fn(
+        ({
+          where,
+        }: {
+          where: { id?: string; userId?: string };
+        }): Promise<Goal | null> =>
+          Promise.resolve(
+            goal && where?.id === goal.id && where?.userId === goal.userId
+              ? goal
+              : null,
+          ),
+      ),
+      update: jest.fn(
+        (
+          criteria: { id?: string; userId?: string },
+          patch: Partial<Goal>,
+        ): Promise<undefined> => {
+          if (
+            goal &&
+            criteria.id === goal.id &&
+            criteria.userId === goal.userId
+          ) {
+            Object.assign(goal, patch);
+          }
+          return Promise.resolve(undefined);
+        },
+      ),
+    };
     const athleteProfileService = {
       getAge: jest.fn(
         (): Promise<number | undefined> => Promise.resolve(options.age),
@@ -1717,7 +1757,11 @@ describe('updateSessionsBatch', () => {
     };
     const manager = {
       getRepository: (entity: unknown) =>
-        entity === TrainingPlan ? planRepository : sessionRepository,
+        entity === Goal
+          ? goalRepository
+          : entity === TrainingPlan
+            ? planRepository
+            : sessionRepository,
     };
     // Serializa as transações como a trava `pessimistic_write` do Postgres: a
     // segunda só lê o estado depois de a primeira terminar.
@@ -1753,6 +1797,7 @@ describe('updateSessionsBatch', () => {
       plan,
       sessionRepository,
       planRepository,
+      goalRepository,
       dataSource,
       athleteProfileService,
     };
@@ -2443,6 +2488,176 @@ describe('updateSessionsBatch', () => {
     expect(updated[0]?.type).toBe('benchmark');
     expect(store.get('bench')?.type).toBe('benchmark');
     expect(plan.plannedWeeklyKm).toBe(11500);
+  });
+
+  function localWeekStart(date: Date): Date {
+    const start = new Date(date);
+    start.setHours(0, 0, 0, 0);
+    start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+    return start;
+  }
+
+  function pendingBenchmarkGoal(overrides: Partial<Goal> = {}): Goal {
+    return makeGoal({
+      id: 'goal-1',
+      userId: 'user-1',
+      status: 'pending_benchmark',
+      benchmarkDate: '2027-01-11',
+      benchmarkBeforePlan: true,
+      targetDate: '2027-02-20T12:00:00.000Z',
+      ...overrides,
+    });
+  }
+
+  it('edita o dia da sessão pendente remarcando benchmarkDate com a mesma validação', async () => {
+    jest.useFakeTimers().setSystemTime(new Date(2027, 0, 11, 12, 0, 0));
+    try {
+      const weekStart = localWeekStart(new Date(2027, 0, 11)).toISOString();
+      const goal = pendingBenchmarkGoal({ benchmarkDate: '2027-01-11' });
+      const {
+        service,
+        store,
+        plan,
+        sessionRepository,
+        planRepository,
+        goalRepository,
+      } = batchMocks(
+        [
+          {
+            id: 's-pending',
+            day: 'Seg',
+            dayOrder: 0,
+            type: 'benchmark',
+            plannedDistance: 6500,
+            plannedPace: 0,
+            notes: 'Sessão de benchmark.',
+          },
+        ],
+        { age: 30, kind: 'benchmark', weekStart, goal },
+      );
+
+      const updated = await service.updateSession(
+        'plan-1',
+        's-pending',
+        'user-1',
+        { day: 'Qua' },
+      );
+
+      expect(updated?.id).toBe('s-pending');
+      expect(updated?.planId).toBe('plan-1');
+      expect(updated?.day).toBe('Qua');
+      expect(updated?.dayOrder).toBe(2);
+      expect(store.get('s-pending')?.day).toBe('Qua');
+      expect(store.get('s-pending')?.dayOrder).toBe(2);
+      expect(goal.benchmarkDate).toBe('2027-01-13');
+      expect(goalRepository.update).toHaveBeenCalledWith(
+        { id: 'goal-1', userId: 'user-1' },
+        { benchmarkDate: '2027-01-13' },
+      );
+      expect(plan.weekStart).toBe(weekStart);
+      expect(sessionRepository.save).toHaveBeenCalledTimes(1);
+      expect(planRepository.save).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('recusa dia inválido na sessão pendente com INVALID_BENCHMARK_DATE sem alterar Meta, plano ou sessão', async () => {
+    jest.useFakeTimers().setSystemTime(new Date(2027, 0, 13, 12, 0, 0));
+    try {
+      const weekStart = localWeekStart(new Date(2027, 0, 11)).toISOString();
+      const cases = [
+        { goal: pendingBenchmarkGoal(), day: 'Ter' },
+        {
+          goal: pendingBenchmarkGoal({
+            targetDate: '2027-01-14T12:00:00.000Z',
+          }),
+          day: 'Qui',
+        },
+      ];
+
+      for (const { goal, day } of cases) {
+        const {
+          service,
+          store,
+          plan,
+          sessionRepository,
+          planRepository,
+          goalRepository,
+        } = batchMocks(
+          [
+            {
+              id: 's-pending',
+              day: 'Qua',
+              dayOrder: 2,
+              type: 'benchmark',
+              plannedDistance: 6500,
+              plannedPace: 0,
+              notes: 'Sessão de benchmark.',
+            },
+          ],
+          { age: 30, kind: 'benchmark', weekStart, goal },
+        );
+
+        const error: unknown = await service
+          .updateSession('plan-1', 's-pending', 'user-1', { day })
+          .catch((caught: unknown) => caught);
+
+        expect((error as { getStatus: () => number }).getStatus()).toBe(400);
+        expect(
+          (error as { getResponse: () => { code?: string } }).getResponse()
+            .code,
+        ).toBe('INVALID_BENCHMARK_DATE');
+        expect(sessionRepository.save).not.toHaveBeenCalled();
+        expect(planRepository.save).not.toHaveBeenCalled();
+        expect(goalRepository.update).not.toHaveBeenCalled();
+        expect(store.get('s-pending')?.day).toBe('Qua');
+        expect(plan.weekStart).toBe(weekStart);
+        expect(goal.benchmarkDate).toBe('2027-01-11');
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('edita outros campos da sessão pendente sem revalidar o dia já escolhido', async () => {
+    jest.useFakeTimers().setSystemTime(new Date(2027, 0, 20, 12, 0, 0));
+    try {
+      const weekStart = localWeekStart(new Date(2027, 0, 11)).toISOString();
+      const goal = pendingBenchmarkGoal({ benchmarkDate: '2027-01-11' });
+      const { service, store, plan, goalRepository } = batchMocks(
+        [
+          {
+            id: 's-pending',
+            day: 'Seg',
+            dayOrder: 0,
+            type: 'benchmark',
+            plannedDistance: 6500,
+            plannedPace: 0,
+            notes: 'Notas antigas',
+          },
+        ],
+        { age: 30, kind: 'benchmark', weekStart, goal },
+      );
+
+      await service.updateSession('plan-1', 's-pending', 'user-1', {
+        notes: 'Novas notas',
+      });
+      expect(store.get('s-pending')?.notes).toBe('Novas notas');
+      expect(store.get('s-pending')?.day).toBe('Seg');
+      expect(goalRepository.update).not.toHaveBeenCalled();
+
+      await service.updateSession('plan-1', 's-pending', 'user-1', {
+        day: 'Seg',
+        notes: 'Outras notas',
+      });
+      expect(store.get('s-pending')?.notes).toBe('Outras notas');
+      expect(goalRepository.update).not.toHaveBeenCalled();
+      expect(plan.weekStart).toBe(weekStart);
+      expect(goal.benchmarkDate).toBe('2027-01-11');
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
 
@@ -6102,5 +6317,506 @@ describe('geração do Plano após Benchmark verificado (F08-T02)', () => {
     expect(planRepository.create).toHaveBeenCalledTimes(createdWeeks);
     expect(athleteProfileService.build).toHaveBeenCalledTimes(1);
     expect(redis.del).not.toHaveBeenCalled();
+  });
+});
+
+describe('remarcação, regeneração e retry do ciclo de benchmark (F08-T03)', () => {
+  const NOW = new Date(2027, 0, 10, 12, 0, 0);
+
+  function pendingPlan(overrides: Partial<TrainingPlan> = {}): TrainingPlan {
+    return {
+      id: 'plan-pending',
+      userId: 'user-1',
+      goalId: 'goal-1',
+      weekStart: new Date(2027, 0, 11).toISOString(),
+      kind: 'benchmark',
+      supersededAt: null,
+      plannedWeeklyKm: 6500,
+      createdAt: new Date('2027-01-10T12:00:00.000Z'),
+      sessions: [
+        {
+          id: 'session-pending',
+          planId: 'plan-pending',
+          day: 'Seg',
+          dayOrder: 0,
+          type: 'benchmark',
+          plannedDistance: 6500,
+          plannedPace: 0,
+          notes: 'Sessão de benchmark.',
+          completed: false,
+        } as TrainingSession,
+      ],
+      ...overrides,
+    } as TrainingPlan;
+  }
+
+  function setup(options?: { goal?: Partial<Goal>; now?: Date }) {
+    const goal = makeGoal({
+      id: 'goal-1',
+      userId: 'user-1',
+      status: 'active',
+      benchmarkBeforePlan: true,
+      benchmarkDate: null,
+      targetDate: '2027-02-20T12:00:00.000Z',
+      ...options?.goal,
+    });
+    const mocks = createMocks(makeProfile());
+    mocks.goalRepository.findOne.mockResolvedValue(goal);
+    mocks.planRepository.find.mockResolvedValue([]);
+    return { ...mocks, goal };
+  }
+
+  it('remarca o mesmo plano pendente para a nova semana e dia sem duplicar a sessão', async () => {
+    const mocks = createMocks(makeProfile());
+    const plan = pendingPlan();
+    mocks.planRepository.findOne.mockResolvedValue(plan);
+    const goal = makeGoal({
+      id: 'goal-1',
+      status: 'pending_benchmark',
+      benchmarkDate: '2027-01-11',
+    });
+
+    await mocks.service.reschedulePendingBenchmark(goal, '2027-01-20');
+
+    expect(plan.id).toBe('plan-pending');
+    expect(plan.weekStart).toBe(new Date(2027, 0, 18).toISOString());
+    expect(plan.sessions).toHaveLength(1);
+    expect(plan.sessions?.[0]?.id).toBe('session-pending');
+    expect(plan.sessions?.[0]?.planId).toBe('plan-pending');
+    expect(plan.sessions?.[0]?.day).toBe('Qua');
+    expect(plan.sessions?.[0]?.dayOrder).toBe(2);
+    expect(mocks.planRepository.save).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'plan-pending',
+        weekStart: new Date(2027, 0, 18).toISOString(),
+      }),
+    );
+    expect(mocks.sessionRepository.save).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'session-pending',
+        planId: 'plan-pending',
+        day: 'Qua',
+        dayOrder: 2,
+      }),
+    );
+    expect(mocks.planRepository.create).not.toHaveBeenCalled();
+    expect(mocks.sessionRepository.create).not.toHaveBeenCalled();
+  });
+
+  it('inicia ciclo de regeneração marcando planos plan da mesma Meta com supersededAt preservando histórico', async () => {
+    const { service, goal, planRepository, sessionRepository, goalRepository } =
+      setup();
+    const previousSame = {
+      id: 'plan-same',
+      userId: 'user-1',
+      goalId: 'goal-1',
+      weekStart: new Date(2027, 0, 4).toISOString(),
+      kind: 'plan',
+      supersededAt: null,
+    } as TrainingPlan;
+    const previousOther = {
+      id: 'plan-other',
+      userId: 'user-1',
+      goalId: 'goal-other',
+      weekStart: new Date(2027, 0, 4).toISOString(),
+      kind: 'plan',
+      supersededAt: null,
+    } as TrainingPlan;
+    const stalePending = pendingPlan({ id: 'plan-stale' });
+    planRepository.find.mockImplementation(
+      (query?: { where?: Partial<TrainingPlan> }) => {
+        if (query?.where?.kind === 'plan') {
+          return Promise.resolve(
+            [previousSame, previousOther].filter((item) =>
+              matchesWhere(item, query.where ?? {}),
+            ),
+          );
+        }
+        if (query?.where?.kind === 'benchmark') {
+          return Promise.resolve(
+            [stalePending].filter((item) =>
+              matchesWhere(item, query.where ?? {}),
+            ),
+          );
+        }
+        return Promise.resolve([]);
+      },
+    );
+
+    const result = await service.startBenchmarkRegeneration(
+      goal,
+      '2027-01-13',
+      NOW,
+    );
+
+    expect(result.status).toBe('pending_benchmark');
+    expect(result.benchmarkDate).toBe('2027-01-13');
+    expect(result.benchmarkBeforePlan).toBe(true);
+    const supersededCall = (
+      planRepository.update.mock.calls as Array<
+        [unknown, Partial<TrainingPlan>]
+      >
+    ).find((call) => call[1]?.supersededAt instanceof Date);
+    expect(supersededCall?.[1]).toEqual({ supersededAt: NOW });
+    expect(supersededCall?.[0]).toEqual({
+      id: expect.objectContaining({ value: ['plan-same'] }),
+    });
+    expect(sessionRepository.delete).toHaveBeenCalledWith({
+      planId: expect.objectContaining({ value: ['plan-stale'] }),
+    });
+    expect(planRepository.delete).toHaveBeenCalledWith({
+      id: expect.objectContaining({ value: ['plan-stale'] }),
+    });
+    expect(planRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userId: 'user-1',
+        goalId: 'goal-1',
+        weekStart: new Date(2027, 0, 11).toISOString(),
+        kind: 'benchmark',
+        supersededAt: null,
+        plannedWeeklyKm: 6500,
+      }),
+    );
+    expect(sessionRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        day: 'Qua',
+        dayOrder: 2,
+        type: 'benchmark',
+        plannedDistance: 6500,
+        plannedPace: 0,
+      }),
+    );
+    expect(goalRepository.update).toHaveBeenCalledWith(
+      { id: 'goal-1', userId: 'user-1' },
+      {
+        status: 'pending_benchmark',
+        benchmarkDate: '2027-01-13',
+        benchmarkBeforePlan: true,
+      },
+    );
+  });
+
+  it('não marca planos de outra Meta ao iniciar ciclo de regeneração', async () => {
+    const { service, goal, planRepository, goalRepository } = setup();
+    const otherPlan = {
+      id: 'plan-other',
+      userId: 'user-1',
+      goalId: 'goal-other',
+      weekStart: new Date(2027, 0, 4).toISOString(),
+      kind: 'plan',
+      supersededAt: null,
+    } as TrainingPlan;
+    planRepository.find.mockImplementation(
+      (query?: { where?: Partial<TrainingPlan> }) =>
+        Promise.resolve(
+          [otherPlan].filter((item) => matchesWhere(item, query?.where ?? {})),
+        ),
+    );
+
+    await service.startBenchmarkRegeneration(goal, '2027-01-13', NOW);
+
+    expect(
+      (
+        planRepository.update.mock.calls as Array<
+          [unknown, Partial<TrainingPlan>]
+        >
+      ).some((call) => call[1]?.supersededAt instanceof Date),
+    ).toBe(false);
+    expect(otherPlan.supersededAt).toBeNull();
+    expect(goalRepository.update).toHaveBeenCalledWith(
+      { id: 'goal-1', userId: 'user-1' },
+      expect.objectContaining({ status: 'pending_benchmark' }),
+    );
+  });
+
+  it('edita Meta benchmark_failed/plan_failed iniciando novo ciclo pendente e caindo para benchmark_failed em falha', async () => {
+    for (const status of ['benchmark_failed', 'plan_failed'] as const) {
+      const success = setup({ goal: { status } });
+      const result = await success.service.startBenchmarkRegeneration(
+        success.goal,
+        '2027-01-13',
+        NOW,
+      );
+      expect(result.status).toBe('pending_benchmark');
+      expect(success.planRepository.create).toHaveBeenCalledTimes(1);
+
+      const failed = setup({ goal: { status } });
+      failed.sessionRepository.save.mockRejectedValueOnce(
+        new Error('falha ao gravar sessão'),
+      );
+      const failedResult = await failed.service.startBenchmarkRegeneration(
+        failed.goal,
+        '2027-01-13',
+        NOW,
+      );
+      expect(failedResult.status).toBe('benchmark_failed');
+      expect(failedResult.benchmarkDate).toBe('2027-01-13');
+      expect(failed.goalRepository.update).toHaveBeenCalledWith(
+        { id: 'goal-1', userId: 'user-1' },
+        expect.objectContaining({
+          status: 'benchmark_failed',
+          benchmarkDate: '2027-01-13',
+        }),
+      );
+    }
+  });
+
+  it('persiste benchmark_failed sem plano pendente parcial quando o ciclo falha', async () => {
+    const mocks = setup();
+    const consoleError = jest
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
+    try {
+      mocks.sessionRepository.save.mockRejectedValueOnce(
+        new Error('falha ao gravar sessão'),
+      );
+
+      const result = await mocks.service.startBenchmarkRegeneration(
+        mocks.goal,
+        '2027-01-13',
+        NOW,
+      );
+
+      expect(result.status).toBe('benchmark_failed');
+      expect(mocks.goalRepository.update).toHaveBeenCalledWith(
+        { id: 'goal-1', userId: 'user-1' },
+        expect.objectContaining({
+          status: 'benchmark_failed',
+          benchmarkDate: '2027-01-13',
+          benchmarkBeforePlan: true,
+        }),
+      );
+      expect(mocks.dataSource.transaction).toHaveBeenCalledTimes(1);
+      expect(mocks.redis.del).toHaveBeenCalledWith('plan-cycle:attempt:goal-1');
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it('regenerateForUser exige benchmarkDate válido e inicia ciclo pendente sem gerar Plano completo', async () => {
+    jest.useFakeTimers().setSystemTime(NOW);
+    try {
+      for (const benchmarkDate of [
+        undefined,
+        '2027-01-09',
+        '2027/01/13',
+        '2027-02-30',
+        '2027-02-20',
+        '2027-02-21',
+      ]) {
+        const {
+          service,
+          goalRepository,
+          planRepository,
+          athleteProfileService,
+        } = setup();
+        const error: unknown = await service
+          .regenerateForUser('user-1', benchmarkDate)
+          .catch((caught: unknown) => caught);
+        expect((error as { getStatus: () => number }).getStatus()).toBe(400);
+        expect(
+          (error as { getResponse: () => { code?: string } }).getResponse()
+            .code,
+        ).toBe('INVALID_BENCHMARK_DATE');
+        expect(goalRepository.update).not.toHaveBeenCalled();
+        expect(planRepository.create).not.toHaveBeenCalled();
+        expect(athleteProfileService.build).not.toHaveBeenCalled();
+      }
+
+      const valid = setup();
+      const result = await valid.service.regenerateForUser(
+        'user-1',
+        '2027-01-13',
+      );
+      expect(result).toEqual({ regenerated: true });
+      expect(valid.goalRepository.update).toHaveBeenCalledWith(
+        { id: 'goal-1', userId: 'user-1' },
+        expect.objectContaining({
+          status: 'pending_benchmark',
+          benchmarkDate: '2027-01-13',
+          benchmarkBeforePlan: true,
+        }),
+      );
+      expect(valid.planRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          goalId: 'goal-1',
+          kind: 'benchmark',
+          weekStart: new Date(2027, 0, 11).toISOString(),
+        }),
+      );
+      expect(valid.athleteProfileService.build).not.toHaveBeenCalled();
+      expect(valid.sessionRepository.save).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('retry de benchmark_failed recria o único plano pendente removendo restos e devolve pending_benchmark', async () => {
+    const mocks = setup({
+      goal: {
+        status: 'benchmark_failed',
+        benchmarkDate: '2027-01-13',
+        benchmarkBeforePlan: true,
+      },
+    });
+    const stalePlans = [
+      pendingPlan({ id: 'plan-stale-1' }),
+      pendingPlan({ id: 'plan-stale-2' }),
+    ];
+    mocks.planRepository.find.mockImplementation(
+      (query?: { where?: Partial<TrainingPlan> }) =>
+        Promise.resolve(
+          stalePlans.filter((item) => matchesWhere(item, query?.where ?? {})),
+        ),
+    );
+
+    const result = await mocks.service.retryBenchmarkCycle('goal-1', 'user-1');
+
+    expect(result?.status).toBe('pending_benchmark');
+    expect(result?.benchmarkDate).toBe('2027-01-13');
+    expect(mocks.sessionRepository.delete).toHaveBeenCalledWith({
+      planId: expect.objectContaining({
+        value: ['plan-stale-1', 'plan-stale-2'],
+      }),
+    });
+    expect(mocks.planRepository.delete).toHaveBeenCalledWith({
+      id: expect.objectContaining({
+        value: ['plan-stale-1', 'plan-stale-2'],
+      }),
+    });
+    expect(mocks.planRepository.create).toHaveBeenCalledTimes(1);
+    expect(mocks.planRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        goalId: 'goal-1',
+        kind: 'benchmark',
+        weekStart: new Date(2027, 0, 11).toISOString(),
+      }),
+    );
+    expect(mocks.sessionRepository.create).toHaveBeenCalledTimes(1);
+    expect(mocks.sessionRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        day: 'Qua',
+        dayOrder: 2,
+        type: 'benchmark',
+        plannedDistance: 6500,
+        plannedPace: 0,
+      }),
+    );
+    expect(mocks.goalRepository.update).toHaveBeenCalledWith(
+      { id: 'goal-1', userId: 'user-1' },
+      { status: 'pending_benchmark' },
+    );
+  });
+
+  it('mantém benchmark_failed e devolve a Meta quando a recriação do pendente falha', async () => {
+    const mocks = setup({
+      goal: {
+        status: 'benchmark_failed',
+        benchmarkDate: '2027-01-13',
+        benchmarkBeforePlan: true,
+      },
+    });
+    const consoleError = jest
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
+    try {
+      mocks.sessionRepository.save.mockRejectedValueOnce(
+        new Error('falha ao gravar sessão'),
+      );
+
+      const result = await mocks.service.retryBenchmarkCycle(
+        'goal-1',
+        'user-1',
+      );
+
+      expect(result?.status).toBe('benchmark_failed');
+      expect(mocks.goalRepository.update).toHaveBeenCalledWith(
+        { id: 'goal-1', userId: 'user-1' },
+        { status: 'benchmark_failed' },
+      );
+      expect(mocks.redis.del).toHaveBeenCalledWith('plan-cycle:attempt:goal-1');
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it('com a trava plan-cycle ocupada o retry de benchmark_failed devolve a Meta atual sem criar plano', async () => {
+    const mocks = setup({
+      goal: {
+        status: 'benchmark_failed',
+        benchmarkDate: '2027-01-13',
+        benchmarkBeforePlan: true,
+      },
+    });
+    mocks.redis.setNx.mockResolvedValueOnce(false);
+
+    const result = await mocks.service.retryBenchmarkCycle('goal-1', 'user-1');
+
+    expect(result?.status).toBe('benchmark_failed');
+    expect(mocks.planRepository.create).not.toHaveBeenCalled();
+    expect(mocks.sessionRepository.save).not.toHaveBeenCalled();
+    expect(mocks.goalRepository.update).not.toHaveBeenCalled();
+    expect(mocks.redis.del).not.toHaveBeenCalled();
+  });
+
+  it('adquire e libera plan-cycle:attempt:<goalId> no ciclo e no retry de benchmark_failed, inclusive em falha, e tolera Redis fora', async () => {
+    const cycle = setup({ goal: { status: 'active' } });
+    await cycle.service.startBenchmarkRegeneration(
+      cycle.goal,
+      '2027-01-13',
+      NOW,
+    );
+    expect(cycle.redis.setNx).toHaveBeenCalledWith(
+      'plan-cycle:attempt:goal-1',
+      expect.any(String),
+      60,
+    );
+    expect(cycle.redis.del).toHaveBeenCalledWith('plan-cycle:attempt:goal-1');
+
+    const retry = setup({
+      goal: {
+        status: 'benchmark_failed',
+        benchmarkDate: '2027-01-13',
+        benchmarkBeforePlan: true,
+      },
+    });
+    await retry.service.retryBenchmarkCycle('goal-1', 'user-1');
+    expect(retry.redis.setNx).toHaveBeenCalledWith(
+      'plan-cycle:attempt:goal-1',
+      expect.any(String),
+      60,
+    );
+    expect(retry.redis.del).toHaveBeenCalledWith('plan-cycle:attempt:goal-1');
+
+    const failed = setup({
+      goal: {
+        status: 'benchmark_failed',
+        benchmarkDate: '2027-01-13',
+        benchmarkBeforePlan: true,
+      },
+    });
+    const consoleError = jest
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
+    try {
+      failed.sessionRepository.save.mockRejectedValueOnce(new Error('falha'));
+      await failed.service.retryBenchmarkCycle('goal-1', 'user-1');
+      expect(failed.redis.del).toHaveBeenCalledWith(
+        'plan-cycle:attempt:goal-1',
+      );
+    } finally {
+      consoleError.mockRestore();
+    }
+
+    const noRedis = setup({ goal: { status: 'active' } });
+    noRedis.redis.setNx.mockRejectedValue(new Error('Redis fora'));
+    const result = await noRedis.service.startBenchmarkRegeneration(
+      noRedis.goal,
+      '2027-01-13',
+      NOW,
+    );
+    expect(result.status).toBe('pending_benchmark');
+    expect(noRedis.planRepository.create).toHaveBeenCalledTimes(1);
+    expect(noRedis.redis.del).not.toHaveBeenCalled();
   });
 });
