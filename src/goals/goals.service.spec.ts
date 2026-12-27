@@ -842,6 +842,51 @@ describe('GoalsService.create e update com Avaliação', () => {
     consoleError.mockRestore();
   });
 
+  it('valida e persiste benchmarkDate no update da Meta', async () => {
+    jest.useFakeTimers().setSystemTime(new Date(2027, 0, 10, 12, 0, 0));
+    try {
+      const existing = {
+        id: 'goal-1',
+        userId: 'user-1',
+        title: 'Meta',
+        targetDistance: 10000,
+        targetDate: '2027-02-20T12:00:00.000Z',
+        discipline: 'Rua',
+        currentProgress: 0,
+        status: 'active',
+        benchmarkDate: '2027-01-10',
+        benchmarkBeforePlan: true,
+        threeKmTime: 0,
+        milestones: [],
+      } as Goal;
+
+      const updatedSetup = goalSetup(makeProfile(), existing);
+      const updated = await updatedSetup.service.update('goal-1', 'user-1', {
+        benchmarkDate: '2027-01-15',
+      });
+      expect(updated?.benchmarkDate).toBe('2027-01-15');
+      expect(updatedSetup.goalRepository.save).toHaveBeenCalledTimes(1);
+
+      const invalidSetup = goalSetup(makeProfile(), {
+        ...existing,
+        benchmarkDate: '2027-01-10',
+      } as Goal);
+      const error: unknown = await invalidSetup.service
+        .update('goal-1', 'user-1', { benchmarkDate: '2027-01-09' })
+        .catch((caught: unknown) => caught);
+      expect((error as { getStatus: () => number }).getStatus()).toBe(400);
+      expect(
+        (error as { getResponse: () => { code: string } }).getResponse().code,
+      ).toBe('INVALID_BENCHMARK_DATE');
+      expect(invalidSetup.goalRepository.save).not.toHaveBeenCalled();
+      expect(
+        invalidSetup.trainingPlansService.regenerateFromGoal,
+      ).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('avalia e aplica daysPerWeek mesmo sem reenviar runDays no update', async () => {
     const existing = {
       id: 'goal-1',
@@ -895,6 +940,8 @@ describe('GoalsService.create e update com Avaliação', () => {
         discipline: 'Rua',
         currentProgress: 0,
         status: 'active',
+        benchmarkDate: '2027-01-10',
+        benchmarkBeforePlan: true,
         threeKmTime: 1200,
         milestones: [],
       } as Goal;

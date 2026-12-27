@@ -209,6 +209,13 @@ export class GoalsService {
     if (!goal) return null;
 
     const draft = this.draftFromGoal(goal, updateGoalDto);
+    if (updateGoalDto.benchmarkDate !== undefined) {
+      goal.benchmarkDate = await this.validateBenchmarkDateForUser(
+        userId,
+        updateGoalDto.benchmarkDate,
+        draft.targetDate,
+      );
+    }
     const withMarker = this.withVerifiedMarker(goal, draft);
     const { assessment } = await this.evaluateDraft(userId, goal, withMarker);
     const adjusted = applyAssessmentChoices(
@@ -445,17 +452,8 @@ export class GoalsService {
     raw: string | undefined | null,
     targetDate: string,
   ): string {
-    if (typeof raw !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
-      throw this.invalidBenchmarkDate();
-    }
-
-    const [year, month, day] = raw.split('-').map(Number);
-    const date = new Date(year, month - 1, day);
-    if (
-      date.getFullYear() !== year ||
-      date.getMonth() !== month - 1 ||
-      date.getDate() !== day
-    ) {
+    const date = this.parseLocalDate(raw);
+    if (!date) {
       throw this.invalidBenchmarkDate();
     }
 
@@ -470,21 +468,32 @@ export class GoalsService {
       throw this.invalidBenchmarkDate();
     }
 
-    return raw;
+    return raw as string;
+  }
+
+  private parseLocalDate(value: string | undefined | null): Date | null {
+    if (typeof value !== 'string') return null;
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+    if (!match) return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const date = new Date(year, month - 1, day);
+    if (
+      date.getFullYear() !== year ||
+      date.getMonth() !== month - 1 ||
+      date.getDate() !== day
+    ) {
+      return null;
+    }
+    return date;
   }
 
   private parseLocalTargetDate(value: string): Date | null {
     if (typeof value !== 'string' || value.trim().length === 0) return null;
 
-    const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
-    if (dateOnly) {
-      const date = new Date(
-        Number(dateOnly[1]),
-        Number(dateOnly[2]) - 1,
-        Number(dateOnly[3]),
-      );
-      return Number.isNaN(date.getTime()) ? null : date;
-    }
+    const dateOnly = this.parseLocalDate(value);
+    if (dateOnly) return dateOnly;
 
     const parsed = new Date(value);
     if (Number.isNaN(parsed.getTime())) return null;

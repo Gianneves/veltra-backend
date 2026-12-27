@@ -8,6 +8,7 @@ import {
   DataSource,
   EntityManager,
   FindOptionsOrder,
+  FindOptionsWhere,
   In,
   IsNull,
   MoreThanOrEqual,
@@ -196,11 +197,8 @@ export class TrainingPlansService {
 
     const plan = await this.planRepository.findOne({
       where: {
-        userId,
-        goalId: context.goal.id,
+        ...this.planReadWhere(userId, context),
         weekStart: weekStart.toISOString(),
-        supersededAt: IsNull(),
-        ...(context.pending ? { kind: 'benchmark' as const } : {}),
       },
       relations: ['sessions'],
       order: SESSIONS_ORDER,
@@ -218,12 +216,7 @@ export class TrainingPlansService {
     if (!context) return [];
 
     const plans = await this.planRepository.find({
-      where: {
-        userId,
-        goalId: context.goal.id,
-        supersededAt: IsNull(),
-        ...(context.pending ? { kind: 'benchmark' as const } : {}),
-      },
+      where: this.planReadWhere(userId, context),
       relations: ['sessions'],
       order: { weekStart: 'ASC', ...SESSIONS_ORDER },
     });
@@ -245,11 +238,8 @@ export class TrainingPlansService {
 
     const plan = await this.planRepository.findOne({
       where: {
-        userId,
-        goalId: context.goal.id,
+        ...this.planReadWhere(userId, context),
         weekStart,
-        supersededAt: IsNull(),
-        ...(context.pending ? { kind: 'benchmark' as const } : {}),
       },
       relations: ['sessions'],
       order: SESSIONS_ORDER,
@@ -275,6 +265,18 @@ export class TrainingPlansService {
     }
     if (goal.status === 'active') return { goal, pending: false };
     return null;
+  }
+
+  private planReadWhere(
+    userId: string,
+    context: { goal: Goal; pending: boolean },
+  ): FindOptionsWhere<TrainingPlan> {
+    return {
+      userId,
+      goalId: context.goal.id,
+      supersededAt: IsNull(),
+      ...(context.pending ? { kind: 'benchmark' as const } : {}),
+    };
   }
 
   private isPlanVisible(
@@ -360,21 +362,38 @@ export class TrainingPlansService {
     return savedPlan;
   }
 
+  private formatKm(value: number): string {
+    return String(value).replace('.', ',');
+  }
+
   private buildPendingBenchmarkNotes(
     composition: BenchmarkComposition,
   ): string {
-    const formatKm = (value: number) => String(value).replace('.', ',');
-    return `Sessão de benchmark: ${formatKm(composition.warmupKm)} km de aquecimento leve + ${formatKm(composition.strongKm)} km fortes + ${formatKm(composition.cooldownKm)} km de desaquecimento leve. Corra os 3 km em ritmo forte, mas sustentável, sem pace prescrito. Seu resultado define os paces do Plano.`;
+    return `Sessão de benchmark: ${this.formatKm(composition.warmupKm)} km de aquecimento leve + ${this.formatKm(composition.strongKm)} km fortes + ${this.formatKm(composition.cooldownKm)} km de desaquecimento leve. Corra os 3 km em ritmo forte, mas sustentável, sem pace prescrito. Seu resultado define os paces do Plano.`;
   }
 
   private async acquireCycleLock(
     goalId: string,
   ): Promise<'acquired' | 'busy' | 'unavailable'> {
+    return this.acquireRedisLock(
+      `${PLAN_CYCLE_LOCK_PREFIX}${goalId}`,
+      PLAN_CYCLE_LOCK_TTL_SECONDS,
+    );
+  }
+
+  private async releaseCycleLock(goalId: string): Promise<void> {
+    await this.releaseRedisLock(`${PLAN_CYCLE_LOCK_PREFIX}${goalId}`);
+  }
+
+  private async acquireRedisLock(
+    key: string,
+    ttlSeconds: number,
+  ): Promise<'acquired' | 'busy' | 'unavailable'> {
     try {
       const acquired = await this.redis.setNx(
-        `${PLAN_CYCLE_LOCK_PREFIX}${goalId}`,
+        key,
         String(Date.now()),
-        PLAN_CYCLE_LOCK_TTL_SECONDS,
+        ttlSeconds,
       );
       return acquired ? 'acquired' : 'busy';
     } catch {
@@ -382,9 +401,9 @@ export class TrainingPlansService {
     }
   }
 
-  private async releaseCycleLock(goalId: string): Promise<void> {
+  private async releaseRedisLock(key: string): Promise<void> {
     try {
-      await this.redis.del(`${PLAN_CYCLE_LOCK_PREFIX}${goalId}`);
+      await this.redis.del(key);
     } catch {
       // Redis fora é tolerado; o TTL de 60 s libera a trava sozinho.
     }
@@ -1614,11 +1633,10 @@ export class TrainingPlansService {
     composition: BenchmarkComposition,
     paces: PaceSet,
   ): { distanceMeters: number; pace: number; notes: string } {
-    const formatKm = (value: number) => String(value).replace('.', ',');
     return {
       distanceMeters: Math.round(composition.totalKm * 1000),
       pace: paces.interval,
-      notes: `Sessão de benchmark: ${formatKm(composition.warmupKm)} km de aquecimento leve + ${formatKm(composition.strongKm)} km fortes no pace de intervalo + ${formatKm(composition.cooldownKm)} km de desaquecimento leve.`,
+      notes: `Sessão de benchmark: ${this.formatKm(composition.warmupKm)} km de aquecimento leve + ${this.formatKm(composition.strongKm)} km fortes no pace de intervalo + ${this.formatKm(composition.cooldownKm)} km de desaquecimento leve.`,
     };
   }
 
@@ -3280,23 +3298,16 @@ export class TrainingPlansService {
   }
 
   private async tryAcquireCalibrationLock(planId: string): Promise<boolean> {
-    try {
-      return await this.redis.setNx(
+    return (
+      (await this.acquireRedisLock(
         `${PLAN_CALIBRATION_LOCK_PREFIX}${planId}`,
-        String(Date.now()),
         PLAN_CALIBRATION_LOCK_TTL_SECONDS,
-      );
-    } catch {
-      return true;
-    }
+      )) !== 'busy'
+    );
   }
 
   private async releaseCalibrationLock(planId: string): Promise<void> {
-    try {
-      await this.redis.del(`${PLAN_CALIBRATION_LOCK_PREFIX}${planId}`);
-    } catch {
-      // Redis fora é tolerado; o TTL de 60 s libera a trava sozinho.
-    }
+    await this.releaseRedisLock(`${PLAN_CALIBRATION_LOCK_PREFIX}${planId}`);
   }
 }
 
