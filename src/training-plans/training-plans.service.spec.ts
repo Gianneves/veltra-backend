@@ -5750,7 +5750,19 @@ describe('geração do Plano após Benchmark verificado (F08-T02)', () => {
       sessionRepository,
       athleteProfileService,
       dataSource,
-    } = setup();
+    } = setup({
+      profile: {
+        recentBestEfforts: [
+          {
+            distanceKm: 5,
+            timeSeconds: 1300,
+            paceSecondsPerKm: 260,
+            source: 'laps',
+            achievedAt: '2026-09-08T12:00:00.000Z',
+          },
+        ],
+      },
+    });
 
     const result = await service.generatePlanAfterBenchmark(
       'goal-pending',
@@ -5780,6 +5792,13 @@ describe('geração do Plano após Benchmark verificado (F08-T02)', () => {
     ).flatMap((call) => (Array.isArray(call[0]) ? call[0] : [call[0]]));
     expect(sessionsSaved.some((session) => session.type === 'benchmark')).toBe(
       false,
+    );
+    const interval = sessionsSaved.find(
+      (session) => session.type === 'interval',
+    );
+    expect(interval?.plannedPace).toBeLessThan(295);
+    expect(allCoachNotes(planRepository)).toContain(
+      'Benchmark de 3 km verificado',
     );
     expect(dataSource.transaction).toHaveBeenCalledTimes(1);
     expect(goal.status).toBe('active');
@@ -5946,6 +5965,7 @@ describe('geração do Plano após Benchmark verificado (F08-T02)', () => {
       goalRepository,
       redis,
       dataSource,
+      pending,
     } = setup();
     const pendingBefore = structuredClone(goal);
     sessionRepository.save.mockRejectedValueOnce(new Error('falha ao gravar'));
@@ -5985,6 +6005,7 @@ describe('geração do Plano após Benchmark verificado (F08-T02)', () => {
     expect(goal.threeKmTime).toBe(pendingBefore.threeKmTime);
     expect(goal.threeKmVerifiedAt).toEqual(pendingBefore.threeKmVerifiedAt);
     expect(goal.benchmarkRetryAt).toEqual(pendingBefore.benchmarkRetryAt);
+    expect(pending.sessions?.[0]?.completed).toBe(true);
     expect(dataSource.transaction).toHaveBeenCalledTimes(1);
     expect(redis.del).toHaveBeenCalledWith('plan-cycle:attempt:goal-pending');
   });

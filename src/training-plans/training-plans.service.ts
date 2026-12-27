@@ -712,12 +712,14 @@ export class TrainingPlansService {
   }
 
   async hasCompletedSessions(userId: string, weekStart: Date) {
-    const plan = await this.planRepository.findOne({
+    const plans = await this.planRepository.find({
       where: { userId, weekStart: weekStart.toISOString() },
       relations: ['sessions'],
     });
 
-    return !!plan?.sessions?.some((s) => s.completed);
+    return plans.some((plan) =>
+      (plan.sessions ?? []).some((session) => session.completed),
+    );
   }
 
   async deleteFuturePlansForUser(userId: string, from: Date) {
@@ -861,25 +863,8 @@ export class TrainingPlansService {
       }
     }
 
-    const completed = await this.hasCompletedSessionsInWeek(
-      goal.userId,
-      currentWeek,
-    );
+    const completed = await this.hasCompletedSessions(goal.userId, currentWeek);
     return completed ? this.nextMonday(now) : currentWeek;
-  }
-
-  private async hasCompletedSessionsInWeek(
-    userId: string,
-    weekStart: Date,
-  ): Promise<boolean> {
-    const plans = await this.planRepository.find({
-      where: { userId, weekStart: weekStart.toISOString() },
-      relations: ['sessions'],
-    });
-
-    return plans.some((plan) =>
-      (plan.sessions ?? []).some((session) => session.completed),
-    );
   }
 
   private async finalizePlanAfterBenchmark(
