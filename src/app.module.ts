@@ -20,6 +20,7 @@ import { StravaWebhookModule } from './strava-webhook/strava-webhook.module';
 import { HealthModule } from './health/health.module';
 import { HealthGuidanceModule } from './health-guidance/health-guidance.module';
 import { WeeklyReviewsModule } from './weekly-reviews/weekly-reviews.module';
+import { BodyMeasurementsModule } from './body-measurements/body-measurements.module';
 
 @Module({
   imports: [
@@ -61,6 +62,7 @@ import { WeeklyReviewsModule } from './weekly-reviews/weekly-reviews.module';
     HealthModule,
     WeeklyReviewsModule,
     CoachUpdatesModule,
+    BodyMeasurementsModule,
   ],
   controllers: [],
   providers: [
