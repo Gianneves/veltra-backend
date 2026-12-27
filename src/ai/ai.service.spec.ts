@@ -16,6 +16,7 @@ import { OpenCodeGoProvider } from './opencode-go-provider';
 import type { RedisService } from 'src/redis/redis.service';
 import type { AiTier, AiTask, ModelDecision } from './model-router';
 import { CRITICAL_EVIDENCE_RULES } from './evidence-rules';
+import { BODY_MEASUREMENTS_RULES } from 'src/body-measurements/body-measurements-context';
 
 type FakeProvider = {
   decide: jest.Mock<ModelDecision, [AiProviderRequest]>;
@@ -333,6 +334,19 @@ describe('AiService', () => {
     expect(CRITICAL_EVIDENCE_RULES).toMatch(/frequência cardíaca/i);
     expect(CRITICAL_EVIDENCE_RULES).toMatch(/esforço relativo/i);
     expect(CRITICAL_EVIDENCE_RULES).toMatch(/voltas/i);
+  });
+
+  it('inclui a regra de Medidas corporais no prompt do Balanço semanal', async () => {
+    await service.generateWeeklyReview('contexto do balanço');
+
+    const [request] = completeCalls(provider)[0];
+    expect(request.task).toBe('weekly_review');
+    expect(request.messages[0].content).toContain(BODY_MEASUREMENTS_RULES);
+    expect(request.messages[0].content).toMatch(
+      /somente as medidas informadas/i,
+    );
+    expect(request.messages[0].content).toMatch(/IMC/i);
+    expect(request.messages[0].content).toMatch(/acompanhamento profissional/i);
   });
 
   it('devolve null quando o parser do balanço semanal não recebe o JSON esperado', async () => {

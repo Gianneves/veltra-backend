@@ -1,6 +1,7 @@
 import type { Activity } from 'src/activities/entities/activity.entity';
 import { buildRecentActivitySummary } from 'src/activities/recent-activity-summary';
 import type { BestEffort, Trophy } from 'src/achievements/achievement-rules';
+import type { BodyMeasurementsSnapshot } from 'src/body-measurements/body-measurements-context';
 import type { Goal } from 'src/goals/entities/goal.entity';
 import type { AthleteProfile } from 'src/training-plans/athlete-profile.service';
 import type { TrainingPlan } from 'src/training-plans/entities/training-plan.entity';
@@ -96,6 +97,47 @@ const plan = {
   focus: 'Base',
   coachNotes: 'Semana de base',
 } as TrainingPlan;
+
+function bodySnapshot(count = 20): BodyMeasurementsSnapshot {
+  const latestDate = new Date(2026, 11, 20);
+  const history = Array.from({ length: count }, (_, index) => {
+    const date = new Date(latestDate.getTime());
+    date.setDate(date.getDate() - index);
+    return {
+      date: `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`,
+      weightKg: 80 - index * 0.1,
+      heightCm: index === 0 ? 175 : null,
+      waistCm: null,
+      hipCm: null,
+      armCm: null,
+      thighCm: null,
+    };
+  });
+  return {
+    current: {
+      weightKg: { value: history[0].weightKg, date: history[0].date },
+      heightCm: { value: 175, date: history[0].date },
+      waistCm: null,
+      hipCm: null,
+      armCm: null,
+      thighCm: null,
+    },
+    history,
+  };
+}
+
+function hashBase() {
+  return {
+    weekStart: WEEK_START,
+    weekEnd: WEEK_END,
+    plan,
+    sessions: [],
+    activities: [],
+    goal,
+    profile,
+    achievements: [],
+  };
+}
 
 describe('weekly-review-context', () => {
   it('calcula volume, longão, qualidade e pace na janela da semana', () => {
@@ -595,6 +637,128 @@ describe('weekly-review-context', () => {
         recentActivitySummary: second,
       }),
     );
+  });
+
+  it('inclui Medidas corporais no contexto e no hash do Balanço', () => {
+    const snapshot = bodySnapshot(21);
+    const context = JSON.parse(
+      buildWeeklyReviewContext({
+        weekStart: WEEK_START,
+        weekEnd: WEEK_END,
+        now: AFTER_WEEK,
+        plan,
+        sessions: [],
+        activities: [],
+        metrics: metrics([], []),
+        profile,
+        achievements: [],
+        bodyMeasurements: snapshot,
+      }),
+    ) as {
+      medidasCorporais: BodyMeasurementsSnapshot | null;
+    };
+
+    expect(context.medidasCorporais?.current).toEqual(snapshot.current);
+    expect(context.medidasCorporais?.history).toHaveLength(20);
+    expect(context.medidasCorporais?.history[0].date).toBe('2026-12-20');
+    expect(context.medidasCorporais?.history[19].date).toBe('2026-12-01');
+
+    const withoutMeasurements = JSON.parse(
+      buildWeeklyReviewContext({
+        weekStart: WEEK_START,
+        weekEnd: WEEK_END,
+        now: AFTER_WEEK,
+        plan,
+        sessions: [],
+        activities: [],
+        metrics: metrics([], []),
+        profile,
+        achievements: [],
+      }),
+    ) as { medidasCorporais: BodyMeasurementsSnapshot | null };
+    expect(withoutMeasurements.medidasCorporais).toBeNull();
+
+    const base = hashBase();
+    expect(
+      buildWeeklyReviewInputHash({ ...base, bodyMeasurements: snapshot }),
+    ).not.toBe(buildWeeklyReviewInputHash({ ...base, bodyMeasurements: null }));
+  });
+
+  it('mantém o hash estável para o mesmo snapshot e sensível a current e aos últimos 20, ignorando registro fora dos 20', () => {
+    const snapshot = bodySnapshot(20);
+    const base = hashBase();
+    const original = buildWeeklyReviewInputHash({
+      ...base,
+      bodyMeasurements: snapshot,
+    });
+
+    expect(
+      buildWeeklyReviewInputHash({
+        ...base,
+        bodyMeasurements: {
+          ...snapshot,
+          history: [...snapshot.history].reverse(),
+        },
+      }),
+    ).toBe(original);
+
+    expect(
+      buildWeeklyReviewInputHash({
+        ...base,
+        bodyMeasurements: {
+          ...snapshot,
+          current: {
+            ...snapshot.current,
+            weightKg: { value: 81, date: '2026-12-20' },
+          },
+        },
+      }),
+    ).not.toBe(original);
+
+    expect(
+      buildWeeklyReviewInputHash({
+        ...base,
+        bodyMeasurements: {
+          ...snapshot,
+          history: snapshot.history.map((row, index) =>
+            index === 20 - 1 ? { ...row, weightKg: 70 } : row,
+          ),
+        },
+      }),
+    ).not.toBe(original);
+
+    const olderRecord = {
+      date: '2026-11-30',
+      weightKg: 95,
+      heightCm: 160,
+      waistCm: 95,
+      hipCm: 95,
+      armCm: 40,
+      thighCm: 65,
+    };
+    expect(
+      buildWeeklyReviewInputHash({
+        ...base,
+        bodyMeasurements: {
+          ...snapshot,
+          history: [...snapshot.history, olderRecord],
+        },
+      }),
+    ).toBe(original);
+  });
+
+  it('preserva o hash existente sem snapshot', () => {
+    const base = hashBase();
+
+    const expected =
+      'e482abd70eb7370f6bfe146737ccf252b964ff465bff89276946d24f79386542';
+    expect(buildWeeklyReviewInputHash(base)).toBe(expected);
+    expect(
+      buildWeeklyReviewInputHash({ ...base, bodyMeasurements: null }),
+    ).toBe(expected);
+    expect(
+      buildWeeklyReviewInputHash({ ...base, bodyMeasurements: undefined }),
+    ).toBe(expected);
   });
 
   it('numera só as sessões futuras das três semanas seguintes, com descanso para ativação e treino para desativação', () => {
