@@ -21,6 +21,7 @@ import { HealthGuidanceService } from 'src/health-guidance/health-guidance.servi
 import { safetyInstructions } from 'src/health-guidance/health-guidance-prompt';
 import type { HealthRiskSessionReference } from 'src/health-guidance/health-risk-context';
 import { assessAdherence, type AdherenceVerdict } from 'src/insights/adherence';
+import { StrengthWorkoutsService } from 'src/strength-workouts/strength-workouts.service';
 import {
   AthleteProfileService,
   type AthleteProfile,
@@ -107,6 +108,11 @@ Negociação de treinos: quando o atleta pedir ou quando fizer sentido, você po
 - Se o atleta citar um dia da semana, considere a próxima ocorrência futura desse dia a partir de hoje, conferindo a data de cada sessão no contexto.
 - Campos permitidos em changes: type, plannedDistance (metros), plannedPace (segundos por km), day, notes. Se não houver mudança concreta, não inclua o bloco.
 
+Treinos de força: o contexto pode trazer os "Treinos de força do atleta" da janela recente (data, nome, conclusão e exercícios com séries, repetições e carga em kg).
+- Comente esses Treinos de força apenas em texto (situação, exercícios, séries, repetições, carga), quando fizer sentido para a pergunta do atleta.
+- Você nunca cria, altera ou propõe Treino de força: não inclua treino de força no bloco <proposta> nem peça para o atleta aplicar mudanças em treino de força.
+- As Propostas continuam valendo somente para Sessões de corrida do plano.
+
 Segurança e saúde: você não faz diagnóstico nem prescreve tratamento.
 - Se houver alertas de saúde no contexto, explique com cautela, sem alarmar, e recomende acompanhamento profissional quando indicado.
 - Se o atleta relatar sintomas agudos (dor no peito, desmaio, falta de ar), oriente interromper o exercício e procurar atendimento imediatamente (SAMU 192).
@@ -137,6 +143,7 @@ export class CoachService {
     private readonly aiProviderStateService: AiProviderStateService,
     private readonly proposalValidationService: ProposalValidationService,
     private readonly healthGuidanceService: HealthGuidanceService,
+    private readonly strengthWorkoutsService: StrengthWorkoutsService,
     private readonly bodyMeasurementsService: BodyMeasurementsService,
   ) {}
 
@@ -648,6 +655,25 @@ export class CoachService {
     lines.push('Resumo rico de corridas recentes (JSON):');
     lines.push(JSON.stringify(recentActivitySummary));
 
+    const strengthWorkouts = await this.strengthWorkoutsService.findForCoach(
+      userId,
+      now,
+    );
+    if (strengthWorkouts.length > 0) {
+      lines.push('');
+      lines.push('Treinos de força do atleta:');
+      for (const workout of strengthWorkouts) {
+        const exercises = [...(workout.exercises ?? [])]
+          .sort((a, b) => a.position - b.position)
+          .map(
+            (exercise) =>
+              `${exercise.name}: ${exercise.sets}x${exercise.reps}, ${exercise.loadKg} kg`,
+          )
+          .join('; ');
+        lines.push(
+          `- ${workout.date} · ${workout.name} · ${workout.completed ? 'concluído' : 'planejado'}${exercises ? ` · ${exercises}` : ''}`,
+        );
+      }
     const bodyMeasurements =
       await this.bodyMeasurementsService.getSnapshot(userId);
     if (bodyMeasurements) {

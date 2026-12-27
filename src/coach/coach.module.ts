@@ -16,6 +16,7 @@ import { AuthModule } from 'src/auth/auth.module';
 import { BodyMeasurementsModule } from 'src/body-measurements/body-measurements.module';
 import { HealthModule } from 'src/health/health.module';
 import { HealthGuidanceModule } from 'src/health-guidance/health-guidance.module';
+import { StrengthWorkoutsModule } from 'src/strength-workouts/strength-workouts.module';
 
 @Module({
   imports: [
@@ -33,6 +34,7 @@ import { HealthGuidanceModule } from 'src/health-guidance/health-guidance.module
     BodyMeasurementsModule,
     HealthModule,
     HealthGuidanceModule,
+    StrengthWorkoutsModule,
   ],
   controllers: [CoachController],
   providers: [CoachService, ProposalValidationService, AthleteProfileService],

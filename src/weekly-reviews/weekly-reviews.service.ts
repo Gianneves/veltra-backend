@@ -29,6 +29,8 @@ import { Goal } from 'src/goals/entities/goal.entity';
 import { planAgeAdjustment } from 'src/health/age-policy';
 import { HealthAlertsService } from 'src/health/health-alerts.service';
 import { RedisService } from 'src/redis/redis.service';
+import type { StrengthWorkout } from 'src/strength-workouts/entities/strength-workout.entity';
+import { StrengthWorkoutsService } from 'src/strength-workouts/strength-workouts.service';
 import {
   findActiveGoal,
   planBelongsToActiveGoal,
@@ -49,6 +51,7 @@ import {
   buildWeeklyReviewMetrics,
   buildWeeklyReviewProposalKey,
   buildWeeklyReviewProposalTargets,
+  localDateOnly,
   resolveWeeklyReviewAchievements,
   resolveWeeklyReviewAnchor,
   resolveWeeklyReviewWindow,
@@ -119,6 +122,7 @@ interface WeeklyReviewInput {
   achievements: WeeklyReviewAchievement[];
   nextWeeks: WeeklyReviewHashWeek[];
   recentActivitySummary: RecentActivitySummary;
+  strengthWorkouts: StrengthWorkout[];
   bodyMeasurements: BodyMeasurementsSnapshot | null;
 }
 
@@ -129,6 +133,7 @@ interface WeeklyReviewRead {
   window: WeeklyReviewWindow;
   now: Date;
   activities: Activity[];
+  strengthWorkouts: StrengthWorkout[];
   created: boolean;
 }
 
@@ -149,6 +154,7 @@ export class WeeklyReviewsService {
     private readonly healthAlertsService: HealthAlertsService,
     private readonly redis: RedisService,
     private readonly proposalValidationService: ProposalValidationService,
+    private readonly strengthWorkoutsService: StrengthWorkoutsService,
     private readonly bodyMeasurementsService: BodyMeasurementsService,
   ) {}
 
@@ -203,6 +209,7 @@ export class WeeklyReviewsService {
       window.weekStart,
       window.weekEnd,
     );
+    const strengthWorkouts = await this.strengthWorkoutsFor(userId, window);
 
     await this.ensureGeneration({
       review,
@@ -211,10 +218,19 @@ export class WeeklyReviewsService {
       window,
       now,
       activities,
+      strengthWorkouts,
       created,
     });
 
-    return this.buildView(review, plan, window, anchor, activities, now);
+    return this.buildView(
+      review,
+      plan,
+      window,
+      anchor,
+      activities,
+      now,
+      strengthWorkouts,
+    );
   }
 
   async getLatest(
@@ -280,11 +296,10 @@ export class WeeklyReviewsService {
       };
     }
 
-    const activities = await this.activitiesFor(
-      userId,
-      window.weekStart,
-      window.weekEnd,
-    );
+    const [activities, strengthWorkouts] = await Promise.all([
+      this.activitiesFor(userId, window.weekStart, window.weekEnd),
+      this.strengthWorkoutsFor(userId, window),
+    ]);
     const finalize = now >= window.weekEnd;
 
     let review = await this.findReview(plan.id, userId);
@@ -322,7 +337,15 @@ export class WeeklyReviewsService {
       });
     }
 
-    return this.buildView(review, plan, window, anchor, activities, now);
+    return this.buildView(
+      review,
+      plan,
+      window,
+      anchor,
+      activities,
+      now,
+      strengthWorkouts,
+    );
   }
 
   async decideProposal(
@@ -423,11 +446,10 @@ export class WeeklyReviewsService {
       });
     }
 
-    const activities = await this.activitiesFor(
-      userId,
-      window.weekStart,
-      window.weekEnd,
-    );
+    const [activities, strengthWorkouts] = await Promise.all([
+      this.activitiesFor(userId, window.weekStart, window.weekEnd),
+      this.strengthWorkoutsFor(userId, window),
+    ]);
 
     return this.buildView(
       review,
@@ -436,6 +458,7 @@ export class WeeklyReviewsService {
       resolveWeeklyReviewAnchor(plan.sessions),
       activities,
       now,
+      strengthWorkouts,
     );
   }
 
@@ -588,7 +611,16 @@ export class WeeklyReviewsService {
   }
 
   private async ensureGeneration(input: WeeklyReviewRead): Promise<void> {
-    const { review, plan, userId, window, now, activities, created } = input;
+    const {
+      review,
+      plan,
+      userId,
+      window,
+      now,
+      activities,
+      strengthWorkouts,
+      created,
+    } = input;
     const finalize = now >= window.weekEnd;
 
     if (created) {
@@ -631,7 +663,12 @@ export class WeeklyReviewsService {
 
     if (review.status !== 'partial') return;
 
-    const currentInput = await this.collectInput(userId, window, now);
+    const currentInput = await this.collectInput(
+      userId,
+      window,
+      now,
+      strengthWorkouts,
+    );
     const hash = this.currentInputHash(plan, window, activities, currentInput);
 
     if (finalize || review.inputHash !== hash) {
@@ -677,8 +714,20 @@ export class WeeklyReviewsService {
     userId: string,
     window: WeeklyReviewWindow,
     now: Date = new Date(),
+    strengthWorkouts?: StrengthWorkout[],
   ): Promise<WeeklyReviewInput> {
     const goal = await findActiveGoal(this.goalRepository, userId);
+    const strengthWorkoutsPromise = strengthWorkouts
+      ? Promise.resolve(strengthWorkouts)
+      : this.strengthWorkoutsFor(userId, window);
+    const [profile, achievementResult, nextWeeks, recentActivities, workouts] =
+      await Promise.all([
+        this.athleteProfileService.build(userId, goal ?? undefined),
+        this.achievementsService.getAchievements(userId),
+        this.nextWeeksFor(userId, window.weekStart, goal),
+        this.recentActivitiesFor(userId, now),
+        strengthWorkoutsPromise,
+      ]);
     const [
       profile,
       achievementResult,
@@ -704,8 +753,22 @@ export class WeeklyReviewsService {
       achievements: resolveWeeklyReviewAchievements(achievementResult, window),
       nextWeeks,
       recentActivitySummary,
+      strengthWorkouts: workouts,
       bodyMeasurements,
     };
+  }
+
+  private strengthWorkoutsFor(
+    userId: string,
+    window: WeeklyReviewWindow,
+  ): Promise<StrengthWorkout[]> {
+    const weekEndInclusive = new Date(window.weekEnd.getTime());
+    weekEndInclusive.setDate(weekEndInclusive.getDate() - 1);
+    return this.strengthWorkoutsService.findInDateRange(
+      userId,
+      localDateOnly(window.weekStart),
+      localDateOnly(weekEndInclusive),
+    );
   }
 
   private recentActivitiesFor(userId: string, now: Date): Promise<Activity[]> {
@@ -768,6 +831,7 @@ export class WeeklyReviewsService {
       recentActivitySummary: input.recentActivitySummary,
       bodyMeasurements: input.bodyMeasurements,
       nextWeeks: input.nextWeeks,
+      strengthWorkouts: input.strengthWorkouts,
     });
   }
 
@@ -778,6 +842,7 @@ export class WeeklyReviewsService {
     anchor: WeeklyReviewAnchor,
     activities: Activity[],
     now: Date,
+    strengthWorkouts: StrengthWorkout[],
   ): WeeklyReviewView {
     const metrics = buildWeeklyReviewMetrics({
       sessions: plan.sessions ?? [],
@@ -785,6 +850,7 @@ export class WeeklyReviewsService {
       weekStart: window.weekStart,
       weekEnd: window.weekEnd,
       now,
+      strengthWorkouts,
     });
 
     return {
@@ -830,12 +896,14 @@ export class WeeklyReviewsService {
         this.collectInput(userId, window, now),
         this.healthAlertsService.getAlerts(userId).catch(() => []),
       ]);
+      const strengthWorkouts = inputData.strengthWorkouts;
       const metrics = buildWeeklyReviewMetrics({
         sessions: plan.sessions ?? [],
         activities,
         weekStart: window.weekStart,
         weekEnd: window.weekEnd,
         now,
+        strengthWorkouts,
       });
       const achievements = inputData.achievements;
       const age = inputData.profile.age ?? null;
@@ -862,6 +930,7 @@ export class WeeklyReviewsService {
         recentActivitySummary: inputData.recentActivitySummary,
         bodyMeasurements: inputData.bodyMeasurements,
         proposalTargets,
+        strengthWorkouts,
       });
 
       const result = await this.aiService.generateWeeklyReview(context);
