@@ -9,6 +9,8 @@ import {
   resolveThreeKmEquivalent,
 } from 'src/training-plans/recent-evidence';
 import {
+  GOAL_ASSESSMENT_FALLBACK_SUMMARY,
+  GOAL_ASSESSMENT_FALLBACK_SUMMARY_UNDER_12,
   applyAssessmentChoices,
   evaluateGoalAssessment,
   validateAssessmentChoices,
@@ -62,6 +64,25 @@ function draft(
 }
 
 describe('goal-assessment', () => {
+  it('mantém o fallback padrão com a redação de teste de 3 km', () => {
+    expect(GOAL_ASSESSMENT_FALLBACK_SUMMARY).toBe(
+      'Não consegui analisar sua Meta agora. Apliquei as verificações de segurança; o teste de 3 km será criado e o Plano será gerado depois que você concluir e enviar essa corrida.',
+    );
+    expect(GOAL_ASSESSMENT_FALLBACK_SUMMARY).not.toContain('base conservadora');
+  });
+
+  it('usa a variante do fallback abaixo de 12 anos sem prometer teste de 3 km', () => {
+    expect(GOAL_ASSESSMENT_FALLBACK_SUMMARY_UNDER_12).toBe(
+      'Não consegui analisar sua Meta agora. Apliquei as verificações de segurança e você pode salvar sua Meta normalmente. Como sua idade não permite o teste de 3 km, o Plano conservador será gerado direto.',
+    );
+    expect(GOAL_ASSESSMENT_FALLBACK_SUMMARY_UNDER_12).not.toContain(
+      'será criado',
+    );
+    expect(GOAL_ASSESSMENT_FALLBACK_SUMMARY_UNDER_12).not.toContain(
+      'depois que',
+    );
+  });
+
   it('não emite BENCHMARK_INCONSISTENT nem declaredBenchmark e mantém tempo-alvo, maior corrida e dias', () => {
     const equivalent = resolveThreeKmEquivalent(calculateVdot(5, 1500))!;
     const effort = {
