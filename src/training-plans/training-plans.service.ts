@@ -73,12 +73,12 @@ import type { QualityRunType, TrainingPattern } from './training-pattern';
 import { RaceTargetAssessment, formatRaceTime } from './race-target';
 import {
   assessBenchmarkConsistency,
+  fallbackPacesForLevel,
   resolvePlanPaces,
   resolveThreeKmEquivalent,
   selectReferencePerformance,
 } from './recent-evidence';
 import {
-  BENCHMARK_FULL_COMPOSITION,
   benchmarkCompositionForAge,
   buildVolumePlanModel,
   capSessionDistanceMeters,
@@ -121,6 +121,14 @@ export interface generateFromGoalResult {
 interface PaceSet extends PlanReviewPaces {
   recovery: number;
   rep: number;
+}
+
+interface ConservativeBaseOptions {
+  conservativeBase?: boolean;
+}
+
+function isMinorAge(age?: number): boolean {
+  return age !== undefined && age < 12;
 }
 
 interface GeneratedPlanWeeks {
@@ -541,7 +549,15 @@ export class TrainingPlansService {
     manager: EntityManager,
   ): Promise<TrainingPlan> {
     const schedule = this.benchmarkSchedule(benchmarkDate);
-    const composition = { ...BENCHMARK_FULL_COMPOSITION };
+    const age = await this.athleteProfileService.getAge(goal.userId);
+    const composition = benchmarkCompositionForAge(age);
+    if (!composition) {
+      throw new BadRequestException({
+        code: 'AGE_POLICY',
+        message:
+          'A Sessão de benchmark não é permitida pela política de idade.',
+      });
+    }
     const distanceMeters = Math.round(composition.totalKm * 1000);
     const planRepository = manager.getRepository(TrainingPlan);
     const sessionRepository = manager.getRepository(TrainingSession);
@@ -955,9 +971,9 @@ export class TrainingPlansService {
     if (!goal) return { regenerated: false, reason: 'no_active_goal' };
 
     const age = await this.athleteProfileService.getAge(userId);
-    if (age !== undefined && age < 12) {
-      const { plans } = await this.regenerateFromGoal(goal);
-      return { regenerated: true, weeks: plans.length };
+    if (isMinorAge(age)) {
+      await this.generateConservativePlanForMinor(goal, new Date());
+      return { regenerated: true };
     }
 
     const validated = assertValidBenchmarkDate(benchmarkDate, goal.targetDate);
@@ -1019,11 +1035,148 @@ export class TrainingPlansService {
     return { plans: generated.plans };
   }
 
+  async generateConservativePlanForMinor(
+    goal: Goal,
+    now: Date = new Date(),
+  ): Promise<Goal> {
+    const lock = await this.acquireCycleLock(goal.id);
+    if (lock === 'busy') {
+      const current = await this.goalRepository.findOne({
+        where: { id: goal.id, userId: goal.userId },
+      });
+      return current ?? goal;
+    }
+
+    const createdPlans: TrainingPlan[] = [];
+    try {
+      const startDate = await this.resolvePostBenchmarkStartDate(goal, now);
+      const profile = await this.athleteProfileService.build(
+        goal.userId,
+        goal,
+        now,
+        { recentOnly: true },
+      );
+      const previousPlans = await this.planRepository.find({
+        where: {
+          userId: goal.userId,
+          goalId: goal.id,
+          kind: 'plan',
+          supersededAt: IsNull(),
+        },
+      });
+
+      const generated = await this.buildAndSavePlanWeeks(goal, profile, {
+        startDate,
+        includeWeekOneBenchmark: false,
+        conservativeBase: true,
+        onPlanSaved: (plan) => createdPlans.push(plan),
+      });
+
+      await this.finalizeConservativePlan(goal, previousPlans, now);
+      goal.status = 'active';
+      goal.benchmarkBeforePlan = true;
+      this.schedulePostGenerationEffects(
+        goal,
+        profile,
+        generated,
+        this.getWeekStart(startDate),
+      );
+      return goal;
+    } catch (err) {
+      console.error('Erro ao gerar Plano conservador:', err);
+      await this.failConservativePlanGeneration(goal, createdPlans);
+      goal.status = 'plan_failed';
+      goal.benchmarkBeforePlan = true;
+      return goal;
+    } finally {
+      if (lock === 'acquired') await this.releaseCycleLock(goal.id);
+    }
+  }
+
+  private async finalizeConservativePlan(
+    goal: Goal,
+    previousPlans: TrainingPlan[],
+    now: Date,
+  ): Promise<void> {
+    await this.dataSource.transaction(async (manager) => {
+      const previousIds = previousPlans
+        .map((plan) => plan.id)
+        .filter((id): id is string => !!id);
+      if (previousIds.length > 0) {
+        await manager.getRepository(TrainingPlan).update(
+          {
+            id: In(previousIds),
+            userId: goal.userId,
+            goalId: goal.id,
+          },
+          { supersededAt: now },
+        );
+      }
+
+      await this.removeBenchmarkPlans(manager, goal.userId, goal.id, false);
+
+      await manager
+        .getRepository(Goal)
+        .update(
+          { userId: goal.userId, status: 'active', id: Not(goal.id) },
+          { status: 'superseded' },
+        );
+
+      await manager
+        .getRepository(Goal)
+        .update(
+          { id: goal.id, userId: goal.userId },
+          { status: 'active', benchmarkBeforePlan: true },
+        );
+    });
+  }
+
+  private async failConservativePlanGeneration(
+    goal: Goal,
+    createdPlans: TrainingPlan[],
+  ): Promise<void> {
+    await this.dataSource.transaction(async (manager) => {
+      const createdIds = createdPlans
+        .map((plan) => plan.id)
+        .filter((id): id is string => !!id);
+      if (createdIds.length > 0) {
+        await manager
+          .getRepository(TrainingSession)
+          .delete({ planId: In(createdIds) });
+        await manager
+          .getRepository(TrainingPlan)
+          .delete({ id: In(createdIds) });
+      }
+
+      await manager
+        .getRepository(Goal)
+        .update(
+          { id: goal.id, userId: goal.userId },
+          { status: 'plan_failed', benchmarkBeforePlan: true },
+        );
+    });
+  }
+
   async generatePlanAfterBenchmark(
     goalId: string,
     userId: string,
     now: Date = new Date(),
   ): Promise<Goal | null> {
+    const age = await this.athleteProfileService.getAge(userId);
+    if (isMinorAge(age)) {
+      const current = await this.goalRepository.findOne({
+        where: { id: goalId, userId },
+      });
+      if (!current) return null;
+      if (
+        current.status !== 'pending_benchmark' &&
+        current.status !== 'plan_failed'
+      ) {
+        return current;
+      }
+      return this.generateConservativePlanForMinor(current, now);
+    }
+
     const lock = await this.acquireCycleLock(goalId);
     if (lock === 'busy') {
       return this.goalRepository.findOne({ where: { id: goalId, userId } });
@@ -1208,7 +1361,7 @@ export class TrainingPlansService {
   private async buildAndSavePlanWeeks(
     goal: Goal,
     profile: AthleteProfile,
-    options: {
+    options: ConservativeBaseOptions & {
       startDate: Date;
       includeWeekOneBenchmark: boolean;
       onPlanSaved?: (plan: TrainingPlan) => void;
@@ -1228,7 +1381,9 @@ export class TrainingPlansService {
       1,
     );
 
-    const { paces, assessment } = this.buildPaces(goal, profile, totalWeeks);
+    const { paces, assessment } = this.buildPaces(goal, profile, totalWeeks, {
+      conservativeBase: options.conservativeBase,
+    });
     const targetNote = assessment
       ? this.describeRaceTarget(assessment, totalWeeks)
       : undefined;
@@ -1268,7 +1423,9 @@ export class TrainingPlansService {
       (profile.level === 'intermediate' || profile.level === 'advanced');
     let patternNote: string | undefined;
     const ageNote = planAgeAdjustment(profile.age)?.reason;
-    const calibrationNote = this.describePlanBasis(profile);
+    const calibrationNote = this.describePlanBasis(profile, {
+      conservativeBase: options.conservativeBase,
+    });
 
     const plans: TrainingPlan[] = [];
     const summaries: PlanReviewWeek[] = [];
@@ -2000,7 +2157,14 @@ export class TrainingPlansService {
     return base;
   }
 
-  private describePlanBasis(profile: AthleteProfile): string | undefined {
+  private describePlanBasis(
+    profile: AthleteProfile,
+    options?: ConservativeBaseOptions,
+  ): string | undefined {
+    if (options?.conservativeBase) {
+      return 'Como sua idade não permite a Sessão de benchmark, seu Plano foi gerado com a base conservadora da sua faixa de idade.';
+    }
+
     const recent = profile.recentForm;
     const verifiedPace = profile.verifiedBenchmark?.pace;
     const verifiedNote = verifiedPace
@@ -2294,7 +2458,20 @@ export class TrainingPlansService {
     goal: Goal,
     profile: AthleteProfile,
     totalWeeks: number,
+    options?: ConservativeBaseOptions,
   ): { paces: PaceSet; assessment?: RaceTargetAssessment } {
+    if (options?.conservativeBase) {
+      const fallback = fallbackPacesForLevel(profile.level, {
+        targetDistanceMeters: goal.targetDistance,
+        targetTime: goal.targetTime,
+        totalWeeks,
+      });
+      return {
+        paces: fallback.paces,
+        assessment: fallback.assessment,
+      };
+    }
+
     const runEfforts = (profile.recentBestEfforts ?? []).filter(
       (effort) => effort.source !== 'benchmark',
     );
@@ -2761,8 +2938,12 @@ export class TrainingPlansService {
       );
     }
 
-    const missingEvidence = buildCalibrationMissingEvidence(week1.sessions);
-    if (!hasCalibrationEvidence(week1.sessions)) {
+    const evidenceOptions = this.calibrationEvidenceOptions(goal);
+    const missingEvidence = buildCalibrationMissingEvidence(
+      week1.sessions,
+      evidenceOptions,
+    );
+    if (!hasCalibrationEvidence(week1.sessions, evidenceOptions)) {
       return {
         state: 'not_enough_evidence',
         weekStart,
@@ -2855,8 +3036,12 @@ export class TrainingPlansService {
       );
     }
 
-    const missingEvidence = buildCalibrationMissingEvidence(week1.sessions);
-    if (!row && !hasCalibrationEvidence(week1.sessions)) {
+    const evidenceOptions = this.calibrationEvidenceOptions(goal);
+    const missingEvidence = buildCalibrationMissingEvidence(
+      week1.sessions,
+      evidenceOptions,
+    );
+    if (!row && !hasCalibrationEvidence(week1.sessions, evidenceOptions)) {
       return {
         state: 'not_enough_evidence',
         weekStart,
@@ -3159,6 +3344,10 @@ export class TrainingPlansService {
     const plans = orderedActiveGoalPlans(found, goal);
 
     return { goal, plans, week1: plans[0] ?? null };
+  }
+
+  private calibrationEvidenceOptions(goal: Goal) {
+    return { benchmarkBeforePlan: !!goal.benchmarkBeforePlan };
   }
 
   private findCalibrationRow(
@@ -3790,7 +3979,12 @@ function orderedActiveGoalPlans(
   goal: Goal,
 ): TrainingPlan[] {
   return plans
-    .filter((plan) => planBelongsToActiveGoal(plan, goal))
+    .filter(
+      (plan) =>
+        planBelongsToActiveGoal(plan, goal) &&
+        plan.kind !== 'benchmark' &&
+        plan.supersededAt == null,
+    )
     .sort(
       (a, b) =>
         parseCalibrationLocalDate(a.weekStart).getTime() -

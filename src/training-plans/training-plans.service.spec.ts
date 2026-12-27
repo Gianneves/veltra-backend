@@ -4190,6 +4190,158 @@ describe('TrainingPlansService — Calibração do plano (F07-T05)', () => {
     expect(harness.rows).toHaveLength(0);
   });
 
+  it('devolve not_enough_evidence com benchmarkCompleted verdadeiro para Meta benchmarkBeforePlan verdadeira com menos de duas sessões concluídas', async () => {
+    const week1Sessions = [
+      calSession('w1-seg', 'plan-cal-week1', 'Seg', 0, 'easy', 5000, 380, {
+        completed: true,
+      }),
+      calSession('w1-ter', 'plan-cal-week1', 'Ter', 1, 'easy', 5000, 380),
+      calSession('w1-qua', 'plan-cal-week1', 'Qua', 2, 'rest', 0, 0),
+    ];
+    const harness = calibrationHarness({
+      goal: makeCalibrationGoal({ benchmarkBeforePlan: true }),
+      plans: makeCalibrationPlans({ week1Sessions }),
+    });
+
+    const view = await harness.service.getCalibration('user-1', NOW_OPEN);
+    const retried = await harness.service.retryCalibration('user-1', NOW_OPEN);
+
+    expect(view).toEqual({
+      state: 'not_enough_evidence',
+      weekStart: '2026-09-07',
+      missingEvidence: {
+        benchmarkCompleted: true,
+        completedSessions: 1,
+        requiredSessions: 2,
+      },
+      applicable: false,
+      calibration: null,
+    });
+    expect(retried).toEqual(view);
+    expect(harness.calibrationRepository.create).not.toHaveBeenCalled();
+    expect(harness.calibrationRepository.save).not.toHaveBeenCalled();
+  });
+
+  it('não conta a Sessão de benchmark pré-Plano na Calibração do Plano novo', async () => {
+    const prePlanBenchmark = {
+      id: 'plan-pre-benchmark',
+      userId: 'user-1',
+      goalId: 'goal-cal-1',
+      weekStart: '2026-08-31T00:00:00.000Z',
+      kind: 'benchmark',
+      supersededAt: new Date(2026, 8, 6, 12, 0, 0),
+      plannedWeeklyKm: 4500,
+      frozenAt: null,
+      sessions: [
+        calSession(
+          'pre-bench',
+          'plan-pre-benchmark',
+          'Qua',
+          2,
+          'benchmark',
+          4500,
+          0,
+          {
+            completed: true,
+          },
+        ),
+      ],
+    } as TrainingPlan;
+    const week1Sessions = [
+      calSession('w1-seg', 'plan-cal-week1', 'Seg', 0, 'easy', 5000, 380, {
+        completed: true,
+      }),
+      calSession('w1-ter', 'plan-cal-week1', 'Ter', 1, 'easy', 5000, 380),
+      calSession('w1-qua', 'plan-cal-week1', 'Qua', 2, 'rest', 0, 0),
+    ];
+    const plans = [
+      prePlanBenchmark,
+      ...makeCalibrationPlans({ week1Sessions }),
+    ];
+    const harness = calibrationHarness({
+      goal: makeCalibrationGoal({ benchmarkBeforePlan: true }),
+      plans,
+    });
+
+    const view = await harness.service.getCalibration('user-1', NOW_OPEN);
+
+    expect(view.state).toBe('not_enough_evidence');
+    expect(view.weekStart).toBe('2026-09-07');
+    expect(view.missingEvidence).toEqual({
+      benchmarkCompleted: true,
+      completedSessions: 1,
+      requiredSessions: 2,
+    });
+    expect(harness.calibrationRepository.create).not.toHaveBeenCalled();
+  });
+
+  it('gera Calibração com duas sessões não-descanso concluídas na semana 1 do Plano novo', async () => {
+    const week1Sessions = [
+      calSession('w1-seg', 'plan-cal-week1', 'Seg', 0, 'easy', 5000, 380, {
+        completed: true,
+      }),
+      calSession('w1-ter', 'plan-cal-week1', 'Ter', 1, 'interval', 5000, 330, {
+        completed: true,
+      }),
+      calSession('w1-qua', 'plan-cal-week1', 'Qua', 2, 'rest', 0, 0),
+    ];
+    const harness = calibrationHarness({
+      goal: makeCalibrationGoal({ benchmarkBeforePlan: true }),
+      plans: makeCalibrationPlans({ week1Sessions }),
+      profile: makeCalibrationProfile({ level: 'beginner' }),
+    });
+
+    const view = await harness.service.getCalibration('user-1', NOW_OPEN);
+
+    expect(view.state).toBe('partial');
+    expect(view.missingEvidence).toBeNull();
+    expect(view.calibration).not.toBeNull();
+    expect(harness.rows).toHaveLength(1);
+  });
+
+  it('preserva a Calibração legada para Meta benchmarkBeforePlan falsa', async () => {
+    const benchmarkOnly = [
+      calSession('w1-seg', 'plan-cal-week1', 'Seg', 0, 'benchmark', 6500, 330, {
+        completed: true,
+      }),
+      calSession('w1-ter', 'plan-cal-week1', 'Ter', 1, 'easy', 5000, 380),
+      calSession('w1-qua', 'plan-cal-week1', 'Qua', 2, 'rest', 0, 0),
+    ];
+    const legacyHarness = calibrationHarness({
+      goal: makeCalibrationGoal({ benchmarkBeforePlan: false }),
+      plans: makeCalibrationPlans({ week1Sessions: benchmarkOnly }),
+    });
+    const legacyView = await legacyHarness.service.getCalibration(
+      'user-1',
+      NOW_OPEN,
+    );
+    expect(legacyView.state).toBe('partial');
+    expect(legacyHarness.rows).toHaveLength(1);
+
+    const oneSession = [
+      calSession('w1-seg', 'plan-cal-week1', 'Seg', 0, 'easy', 5000, 380, {
+        completed: true,
+      }),
+      calSession('w1-ter', 'plan-cal-week1', 'Ter', 1, 'easy', 5000, 380),
+      calSession('w1-qua', 'plan-cal-week1', 'Qua', 2, 'rest', 0, 0),
+    ];
+    const insufficient = calibrationHarness({
+      goal: makeCalibrationGoal({ benchmarkBeforePlan: false }),
+      plans: makeCalibrationPlans({ week1Sessions: oneSession }),
+    });
+    const insufficientView = await insufficient.service.getCalibration(
+      'user-1',
+      NOW_OPEN,
+    );
+    expect(insufficientView.state).toBe('not_enough_evidence');
+    expect(insufficientView.missingEvidence).toEqual({
+      benchmarkCompleted: false,
+      completedSessions: 1,
+      requiredSessions: 2,
+    });
+    expect(insufficient.calibrationRepository.create).not.toHaveBeenCalled();
+  });
+
   it('cria Calibração com Benchmark concluído ou duas sessões concluídas independente do nível', async () => {
     const benchmarkOnly = [
       calSession('w1-seg', 'plan-cal-week1', 'Seg', 0, 'benchmark', 6500, 330, {
@@ -6832,5 +6984,413 @@ describe('remarcação, regeneração e retry do ciclo de benchmark (F08-T03)', 
     expect(result.status).toBe('pending_benchmark');
     expect(noRedis.planRepository.create).toHaveBeenCalledTimes(1);
     expect(noRedis.redis.del).not.toHaveBeenCalled();
+  });
+});
+
+describe('exceção de idade abaixo de 12 anos e composição 12–13 (F08-T04)', () => {
+  const NOW = new Date(2026, 8, 16, 10, 0, 0);
+
+  function minorProfile(overrides: Partial<AthleteProfile> = {}) {
+    return makeProfile({
+      age: 11,
+      level: 'intermediate',
+      hasData: true,
+      recentWeeklyKm: 30,
+      peakWeeklyKm: 32,
+      longestRunKm: 8,
+      recentBestEfforts: [
+        {
+          distanceKm: 3,
+          timeSeconds: 810,
+          paceSecondsPerKm: 270,
+          source: 'laps',
+          achievedAt: '2026-09-08T12:00:00.000Z',
+        },
+      ],
+      verifiedBenchmark: {
+        time: 780,
+        pace: 260,
+        level: 'advanced',
+        verifiedAt: '2026-09-08T12:00:00.000Z',
+      },
+      ...overrides,
+    });
+  }
+
+  function setupConservative(options?: {
+    goal?: Partial<Goal>;
+    profile?: Partial<AthleteProfile>;
+    previousPlans?: TrainingPlan[];
+  }) {
+    const goal = makeGoal({
+      id: 'goal-minor',
+      userId: 'user-1',
+      status: 'active',
+      benchmarkDate: null,
+      benchmarkBeforePlan: true,
+      targetDistance: 10000,
+      targetDate: '2026-12-06T15:00:00.000Z',
+      ...options?.goal,
+    });
+    const profile = minorProfile(options?.profile);
+    const mocks = createMocks(profile);
+    mocks.athleteProfileService.getAge.mockResolvedValue(profile.age ?? 11);
+    mocks.goalRepository.findOne.mockResolvedValue(goal);
+    mocks.planRepository.find.mockImplementation(
+      (query?: { where?: Partial<TrainingPlan> }) => {
+        if (query?.where?.kind === 'plan') {
+          return Promise.resolve(options?.previousPlans ?? []);
+        }
+        return Promise.resolve([]);
+      },
+    );
+    return { ...mocks, goal, profile };
+  }
+
+  function savedSessions(
+    sessionRepository: ReturnType<typeof createMocks>['sessionRepository'],
+  ): TrainingSession[] {
+    return (
+      sessionRepository.save.mock.calls as Array<
+        [TrainingSession | TrainingSession[]]
+      >
+    ).flatMap((call) => (Array.isArray(call[0]) ? call[0] : [call[0]]));
+  }
+
+  it('gera Plano conservador abaixo de 12 anos sem Melhores tempos recentes nem Benchmark verificado e respeita a política de idade', async () => {
+    const previousPlan = {
+      id: 'plan-old',
+      userId: 'user-1',
+      goalId: 'goal-minor',
+      weekStart: new Date(2026, 8, 7).toISOString(),
+      kind: 'plan',
+      supersededAt: null,
+      sessions: [],
+    } as TrainingPlan;
+    const {
+      service,
+      goal,
+      planRepository,
+      sessionRepository,
+      goalRepository,
+      athleteProfileService,
+    } = setupConservative({ previousPlans: [previousPlan] });
+
+    const result = await service.generateConservativePlanForMinor(goal, NOW);
+
+    expect(result.status).toBe('active');
+    expect(result.benchmarkBeforePlan).toBe(true);
+    expect(athleteProfileService.build).toHaveBeenCalledWith(
+      'user-1',
+      goal,
+      NOW,
+      { recentOnly: true },
+    );
+    expect(planRepository.create).toHaveBeenCalled();
+    const createdPlans = planRepository.create.mock.calls.map(
+      (call) =>
+        call[0] as Partial<TrainingPlan> & { sessions?: TrainingSession[] },
+    );
+    expect(createdPlans.every((plan) => plan.kind === 'plan')).toBe(true);
+    const allSavedSessions = savedSessions(sessionRepository);
+    expect(allSavedSessions.some((item) => item.type === 'benchmark')).toBe(
+      false,
+    );
+
+    const fallback = fallbackPacesForLevel('intermediate', {
+      targetDistanceMeters: goal.targetDistance,
+      targetTime: goal.targetTime,
+      totalWeeks: 12,
+    }).paces;
+    expect(
+      allSavedSessions.find((item) => item.type === 'easy')?.plannedPace,
+    ).toBe(fallback.easy);
+
+    const savedPlans = planRepository.save.mock.calls.map((call) => call[0]);
+    for (const plan of savedPlans) {
+      for (const session of (plan.sessions ?? []).filter(
+        (item) => item.type !== 'rest' && item.type !== 'race',
+      )) {
+        expect(session.plannedDistance).toBeLessThanOrEqual(6000);
+      }
+      expect(countQualitySessions(plan.sessions ?? [])).toBeLessThanOrEqual(1);
+      expect(weekVolume(plan)).toBeLessThanOrEqual(20000 + 1);
+    }
+
+    const notes = allCoachNotes(planRepository);
+    expect(notes).toContain('base conservadora da sua faixa de idade');
+    expect(notes).not.toContain('Benchmark de 3 km verificado');
+    expect(notes).not.toContain('Plano calibrado pelas suas últimas');
+    const supersededPlan = (
+      planRepository.update.mock.calls as Array<[unknown, unknown]>
+    ).find(
+      (call) =>
+        typeof call[1] === 'object' &&
+        call[1] !== null &&
+        (call[1] as { supersededAt?: Date }).supersededAt instanceof Date,
+    );
+    expect(supersededPlan?.[1]).toEqual({ supersededAt: NOW });
+    expect(goalRepository.update).toHaveBeenCalledWith(
+      { userId: 'user-1', status: 'active', id: Not('goal-minor') },
+      { status: 'superseded' },
+    );
+    expect(goalRepository.update).toHaveBeenCalledWith(
+      { id: 'goal-minor', userId: 'user-1' },
+      { status: 'active', benchmarkBeforePlan: true },
+    );
+  });
+
+  it('falha da geração conservadora abaixo de 12 remove planos parciais e deixa plan_failed', async () => {
+    const {
+      service,
+      goal,
+      planRepository,
+      sessionRepository,
+      goalRepository,
+      redis,
+    } = setupConservative();
+    const consoleError = jest
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
+    try {
+      sessionRepository.save.mockRejectedValueOnce(new Error('falha'));
+
+      const result = await service.generateConservativePlanForMinor(goal, NOW);
+
+      expect(result.status).toBe('plan_failed');
+      expect(planRepository.delete).toHaveBeenCalledWith({
+        id: expect.objectContaining({ value: ['plan-1'] }),
+      });
+      expect(goalRepository.update).toHaveBeenCalledWith(
+        { id: 'goal-minor', userId: 'user-1' },
+        { status: 'plan_failed', benchmarkBeforePlan: true },
+      );
+      expect(
+        (planRepository.update.mock.calls as Array<[unknown, unknown]>).some(
+          (call) =>
+            typeof call[1] === 'object' &&
+            call[1] !== null &&
+            (call[1] as { supersededAt?: Date }).supersededAt instanceof Date,
+        ),
+      ).toBe(false);
+      expect(redis.del).toHaveBeenCalledWith('plan-cycle:attempt:goal-minor');
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it('retry de plan_failed abaixo de 12 refaz o Plano conservador direto', async () => {
+    const { service, goal, sessionRepository, athleteProfileService, redis } =
+      setupConservative({
+        goal: { status: 'plan_failed' },
+      });
+
+    const result = await service.generatePlanAfterBenchmark(
+      goal.id,
+      'user-1',
+      NOW,
+    );
+
+    expect(result?.status).toBe('active');
+    expect(result?.benchmarkBeforePlan).toBe(true);
+    expect(athleteProfileService.getAge).toHaveBeenCalledWith('user-1');
+    expect(athleteProfileService.build).toHaveBeenCalledWith(
+      'user-1',
+      goal,
+      NOW,
+      { recentOnly: true },
+    );
+    expect(
+      savedSessions(sessionRepository).some(
+        (item) => item.type === 'benchmark',
+      ),
+    ).toBe(false);
+    expect(redis.del).toHaveBeenCalledWith('plan-cycle:attempt:goal-minor');
+  });
+
+  it('ignora benchmarkDate inválido na regeneração abaixo de 12 anos sem criar espera', async () => {
+    const {
+      service,
+      planRepository,
+      sessionRepository,
+      athleteProfileService,
+    } = setupConservative();
+
+    const result = await service.regenerateForUser('user-1', 'data-invalida');
+
+    expect(result).toEqual({ regenerated: true });
+    expect(athleteProfileService.getAge).toHaveBeenCalledWith('user-1');
+    expect(athleteProfileService.build).toHaveBeenCalledWith(
+      'user-1',
+      expect.objectContaining({ id: 'goal-minor' }),
+      expect.any(Date),
+      { recentOnly: true },
+    );
+    expect(planRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({ goalId: 'goal-minor', kind: 'plan' }),
+    );
+    expect(
+      (planRepository.create.mock.calls as Array<[Partial<TrainingPlan>]>).some(
+        (call) => call[0]?.kind === 'benchmark',
+      ),
+    ).toBe(false);
+    expect(
+      savedSessions(sessionRepository).some(
+        (item) => item.type === 'benchmark',
+      ),
+    ).toBe(false);
+  });
+
+  it('cria plano pendente de 4,5 km para 12–13 anos mantendo plannedPace 0 e notas por esforço', async () => {
+    for (const age of [12, 13]) {
+      const mocks = createMocks(makeProfile());
+      mocks.athleteProfileService.getAge.mockResolvedValue(age);
+      const goal = makeGoal({ id: `goal-${age}`, userId: 'user-1' });
+
+      const plan = await mocks.service.startBenchmarkCycle(goal, '2027-01-13');
+
+      expect(mocks.athleteProfileService.getAge).toHaveBeenCalledWith('user-1');
+      expect(mocks.planRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: 'user-1',
+          goalId: `goal-${age}`,
+          weekStart: new Date(2027, 0, 11).toISOString(),
+          kind: 'benchmark',
+          plannedWeeklyKm: 4500,
+          supersededAt: null,
+        }),
+      );
+      expect(mocks.sessionRepository.create).toHaveBeenCalledTimes(1);
+      expect(mocks.sessionRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          day: 'Qua',
+          dayOrder: 2,
+          type: 'benchmark',
+          plannedDistance: 4500,
+          plannedPace: 0,
+          completed: false,
+        }),
+      );
+      const createdSession = mocks.sessionRepository.create.mock
+        .calls[0][0] as { notes: string };
+      expect(createdSession.notes).toContain('1 km de aquecimento leve');
+      expect(createdSession.notes).toContain('3 km fortes');
+      expect(createdSession.notes).toContain('0,5 km de desaquecimento leve');
+      expect(createdSession.notes).toContain(
+        'ritmo forte, mas sustentável, sem pace prescrito',
+      );
+      expect(createdSession.notes).not.toMatch(/\d+:\d{2}/);
+      expect(createdSession.notes.toLowerCase()).not.toContain('bpm');
+      expect(plan?.sessions).toHaveLength(1);
+    }
+  });
+
+  it('não cria plano pendente nem sessão abaixo de 12 anos', async () => {
+    const mocks = createMocks(makeProfile());
+    mocks.athleteProfileService.getAge.mockResolvedValue(11);
+
+    const error: unknown = await mocks.service
+      .startBenchmarkCycle(
+        makeGoal({ id: 'goal-11', userId: 'user-1' }),
+        '2027-01-13',
+      )
+      .catch((caught: unknown) => caught);
+
+    expect((error as { getStatus: () => number }).getStatus()).toBe(400);
+    expect(
+      (error as { getResponse: () => { code?: string } }).getResponse().code,
+    ).toBe('AGE_POLICY');
+    expect(mocks.planRepository.create).not.toHaveBeenCalled();
+    expect(mocks.sessionRepository.create).not.toHaveBeenCalled();
+  });
+
+  it('preserva a composição adulta de 6,5 km no plano pendente', async () => {
+    const mocks = createMocks(makeProfile());
+    mocks.athleteProfileService.getAge.mockResolvedValue(30);
+
+    const plan = await mocks.service.startBenchmarkCycle(
+      makeGoal({ id: 'goal-adult', userId: 'user-1' }),
+      '2027-01-13',
+    );
+
+    expect(mocks.planRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'benchmark',
+        plannedWeeklyKm: 6500,
+      }),
+    );
+    expect(mocks.sessionRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'benchmark',
+        plannedDistance: 6500,
+        plannedPace: 0,
+      }),
+    );
+    expect(plan?.sessions?.[0]?.plannedDistance).toBe(6500);
+  });
+
+  it('respeita a política de idade no ciclo de 12–13 anos', async () => {
+    const goal = makeGoal({
+      id: 'goal-teen',
+      userId: 'user-1',
+      status: 'pending_benchmark',
+      benchmarkBeforePlan: true,
+      benchmarkDate: '2026-09-15',
+      threeKmTime: 900,
+      threeKmVerifiedAt: new Date('2026-09-15T12:00:00.000Z'),
+      targetDistance: 10000,
+      targetDate: '2026-12-06T15:00:00.000Z',
+    });
+    const profile = makeProfile({
+      age: 13,
+      level: 'intermediate',
+      hasData: false,
+      recentWeeklyKm: 0,
+      peakWeeklyKm: 0,
+      longestRunKm: 0,
+      recentBestEfforts: [],
+      recentLongest90dKm: 0,
+      referenceLongestKm: 0,
+      recentForm: {
+        windowStart: '2026-08-17T03:00:00.000Z',
+        windowEnd: '2026-09-07T03:00:00.000Z',
+        weeks: 3,
+        hasData: false,
+        runs: 0,
+        weeklyKm: 0,
+        peakWeeklyKm: 0,
+        runsPerWeek: 0,
+        longestKm: 0,
+      },
+    });
+    const mocks = createMocks(profile);
+    mocks.athleteProfileService.getAge.mockResolvedValue(13);
+    mocks.goalRepository.findOne.mockResolvedValue(goal);
+
+    const result = await mocks.service.generatePlanAfterBenchmark(
+      goal.id,
+      'user-1',
+      NOW,
+    );
+
+    expect(result?.status).toBe('active');
+    const plansSaved = mocks.planRepository.save.mock.calls.map(
+      (call) => call[0],
+    );
+    expect(plansSaved.length).toBeGreaterThan(0);
+    for (const plan of plansSaved) {
+      for (const session of (plan.sessions ?? []).filter(
+        (item) => item.type !== 'rest' && item.type !== 'race',
+      )) {
+        expect(session.plannedDistance).toBeLessThanOrEqual(6000);
+      }
+      expect(countQualitySessions(plan.sessions ?? [])).toBeLessThanOrEqual(1);
+      expect(weekVolume(plan)).toBeLessThanOrEqual(20000 + 1);
+    }
+    expect(
+      savedSessions(mocks.sessionRepository).some(
+        (item) => item.type === 'benchmark',
+      ),
+    ).toBe(false);
   });
 });
