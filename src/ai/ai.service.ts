@@ -6,9 +6,9 @@ import {
   type AiProviderName,
   type AiProviderRequest,
 } from './ai-provider';
-import { OpenAiProvider } from './openai-provider';
-import { CRITICAL_EVIDENCE_RULES } from './evidence-rules';
 import type { HealthRisk } from 'src/health-guidance/health-risk';
+import { CRITICAL_EVIDENCE_RULES } from './evidence-rules';
+import { EmbeddingProvider } from './embedding-provider';
 import {
   MAX_TOKENS_BY_TASK,
   hasHealthSignal,
@@ -268,11 +268,11 @@ export function parseActivityInsight(
 export class AiService {
   constructor(
     private readonly provider: AiProvider,
-    private readonly openAi: OpenAiProvider,
+    private readonly embeddingProvider: EmbeddingProvider,
   ) {}
 
   createEmbedding(text: string) {
-    return this.openAi.createEmbedding(text);
+    return this.embeddingProvider.embed(text);
   }
 
   isConfigured(): boolean {
