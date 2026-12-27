@@ -1015,7 +1015,9 @@ describe('ActivityMatcherService', () => {
       expect(goalRepository.save).toHaveBeenCalledWith(goal);
       expect(session.completed).toBe(true);
       expect(session.activityId).toBe('activity-1');
-      expect(session.notes).toContain(BENCHMARK_RETRY_NOTE);
+      expect(session.notes).toBe(
+        `Sessão de benchmark: 2 km de aquecimento leve + 3 km fortes no pace de intervalo + 1,5 km de desaquecimento leve. ${BENCHMARK_RETRY_NOTE}`,
+      );
       expect(trainingPlans.generatePlanAfterBenchmark).not.toHaveBeenCalled();
     });
 
@@ -1069,6 +1071,9 @@ describe('ActivityMatcherService', () => {
         'session-benchmark',
         'activity-wrong',
       );
+      expect(session.notes).toBe(
+        `Sessão de benchmark: 2 km de aquecimento leve + 3 km fortes no pace de intervalo + 1,5 km de desaquecimento leve. ${BENCHMARK_RETRY_NOTE}`,
+      );
       await service.linkActivityToSession(
         'user-1',
         'plan-1',
@@ -1080,6 +1085,9 @@ describe('ActivityMatcherService', () => {
       expect(session.planId).toBe('plan-1');
       expect(session.activityId).toBe('activity-fixed');
       expect(session.completed).toBe(true);
+      expect(session.notes).toBe(
+        'Sessão de benchmark: 2 km de aquecimento leve + 3 km fortes no pace de intervalo + 1,5 km de desaquecimento leve.',
+      );
       expect(goal.id).toBe('goal-1');
       expect(goal.threeKmTime).toBe(900);
       expect(goal.benchmarkRetryAt).toBeNull();
@@ -1300,7 +1308,9 @@ describe('ActivityMatcherService', () => {
       expect(goal.benchmarkRetryAt).toBeInstanceOf(Date);
       expect(session.completed).toBe(true);
       expect(session.activityId).toBe('activity-1');
-      expect(session.notes).toContain(BENCHMARK_RETRY_NOTE);
+      expect(session.notes).toBe(
+        `Sessão de benchmark: 2 km de aquecimento leve + 3 km fortes no pace de intervalo + 1,5 km de desaquecimento leve. ${BENCHMARK_RETRY_NOTE}`,
+      );
       expect(goalRepository.save).toHaveBeenCalledWith(goal);
     });
 
@@ -1339,6 +1349,7 @@ describe('ActivityMatcherService', () => {
       expect(goal.threeKmVerifiedAt).toBeInstanceOf(Date);
       expect(goal.benchmarkRetryAt).toBeNull();
       expect(session.notes).toBe('Sessão de benchmark.');
+      expect(session.notes).not.toContain(BENCHMARK_RETRY_NOTE);
     });
 
     it('sucesso em nova sessão limpa a orientação da sessão anterior do plano', async () => {
@@ -1386,7 +1397,10 @@ describe('ActivityMatcherService', () => {
       expect(goal.benchmarkRetryAt).toBeNull();
       expect(session.completed).toBe(true);
       expect(failed.notes).toBe('Sessão de benchmark.');
-      expect(otherPlan.notes).toContain(BENCHMARK_RETRY_NOTE);
+      expect(failed.notes).not.toContain(BENCHMARK_RETRY_NOTE);
+      expect(otherPlan.notes).toBe(
+        `Sessão de benchmark. ${BENCHMARK_RETRY_NOTE}`,
+      );
       expect(sessionRepository.save).toHaveBeenCalledWith(failed);
     });
   });
