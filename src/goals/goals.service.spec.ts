@@ -369,6 +369,56 @@ describe('GoalsService.delete', () => {
     }
   });
 
+  it('exclui Meta nova em espera removendo só a Meta nova e o plano pendente e devolve a Meta anterior', async () => {
+    const initial: DbState = {
+      goals: [
+        {
+          ...goal('goal-old', 'user-1'),
+          status: 'active',
+          createdAt: new Date('2026-10-01T12:00:00.000Z'),
+        } as Goal,
+        {
+          ...goal('goal-new', 'user-1'),
+          status: 'pending_benchmark',
+          createdAt: new Date('2026-10-10T12:00:00.000Z'),
+        } as Goal,
+      ],
+      plans: [
+        {
+          ...plan('plan-old', 'user-1', 'goal-old', '2026-10-05T00:00:00.000Z'),
+          kind: 'plan',
+          supersededAt: null,
+        } as TrainingPlan,
+        {
+          ...plan(
+            'plan-pending',
+            'user-1',
+            'goal-new',
+            '2026-10-12T00:00:00.000Z',
+          ),
+          kind: 'benchmark',
+          supersededAt: null,
+        } as TrainingPlan,
+      ],
+      sessions: [
+        session('session-old', 'plan-old'),
+        session('session-pending', 'plan-pending'),
+      ],
+      reviews: [],
+      calibrations: [],
+    };
+    const { db, service } = createService(initial);
+
+    const result = await service.delete('goal-new', 'user-1');
+
+    expect(result).toEqual({ deleted: true, id: 'goal-new' });
+    expect(db.state.goals.map((item) => item.id)).toEqual(['goal-old']);
+    expect(db.state.goals[0]?.status).toBe('active');
+    expect(db.state.plans.map((item) => item.id)).toEqual(['plan-old']);
+    expect(db.state.plans[0]?.supersededAt).toBeNull();
+    expect(db.state.sessions.map((item) => item.id)).toEqual(['session-old']);
+  });
+
   it('excluir a Meta remove plano e Calibração em cascata sem recriação', async () => {
     const initial: DbState = {
       goals: [goal('goal-1', 'user-1'), goal('goal-2', 'user-2')],
@@ -456,6 +506,18 @@ function goalSetup(profile: AthleteProfile, existingGoal?: Goal) {
   const trainingPlansService = {
     regenerateFromGoal: jest.fn(() => Promise.resolve({ plans: [] })),
     startBenchmarkCycle: jest.fn(() => Promise.resolve(null)),
+    generatePlanAfterBenchmark: jest.fn(() => Promise.resolve(null)),
+    reschedulePendingBenchmark: jest.fn((goal: Goal, benchmarkDate: string) => {
+      goal.benchmarkDate = benchmarkDate;
+      return Promise.resolve(null);
+    }),
+    startBenchmarkRegeneration: jest.fn((goal: Goal, benchmarkDate: string) => {
+      goal.status = 'pending_benchmark';
+      goal.benchmarkDate = benchmarkDate;
+      goal.benchmarkBeforePlan = true;
+      return Promise.resolve(goal);
+    }),
+    retryBenchmarkCycle: jest.fn(() => Promise.resolve(null)),
     hasCompletedSessions: jest.fn(() => Promise.resolve(false)),
     deletePlansForGoal: jest.fn(),
   };
@@ -887,6 +949,242 @@ describe('GoalsService.create e update com Avaliação', () => {
     }
   });
 
+  it('edita Meta pending_benchmark mantendo a mesma sessão pendente e remarca o novo dia', async () => {
+    jest.useFakeTimers().setSystemTime(new Date(2027, 0, 10, 12, 0, 0));
+    try {
+      const existing = {
+        id: 'goal-1',
+        userId: 'user-1',
+        title: 'Meta',
+        targetDistance: 10000,
+        targetDate: '2027-02-20T12:00:00.000Z',
+        discipline: 'Rua',
+        currentProgress: 0,
+        status: 'pending_benchmark',
+        benchmarkDate: '2027-01-10',
+        benchmarkBeforePlan: true,
+        threeKmTime: 0,
+        milestones: [],
+      } as Goal;
+      const { service, trainingPlansService } = goalSetup(
+        makeProfile(),
+        existing,
+      );
+
+      const updated = await service.update('goal-1', 'user-1', {
+        benchmarkDate: '2027-01-15',
+        title: 'Meta remarcada',
+      });
+
+      expect(updated?.id).toBe('goal-1');
+      expect(updated?.status).toBe('pending_benchmark');
+      expect(updated?.benchmarkDate).toBe('2027-01-15');
+      expect(updated?.title).toBe('Meta remarcada');
+      expect(
+        trainingPlansService.reschedulePendingBenchmark,
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: 'goal-1',
+          benchmarkDate: '2027-01-15',
+          title: 'Meta remarcada',
+        }),
+        '2027-01-15',
+      );
+      expect(
+        trainingPlansService.startBenchmarkRegeneration,
+      ).not.toHaveBeenCalled();
+      expect(trainingPlansService.regenerateFromGoal).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('mantém a sessão pendente quando a edição não muda benchmarkDate', async () => {
+    const existing = {
+      id: 'goal-1',
+      userId: 'user-1',
+      title: 'Meta',
+      targetDistance: 10000,
+      targetDate: '2027-02-20T12:00:00.000Z',
+      discipline: 'Rua',
+      currentProgress: 0,
+      status: 'pending_benchmark',
+      benchmarkDate: '2026-01-01',
+      benchmarkBeforePlan: true,
+      threeKmTime: 0,
+      milestones: [],
+    } as Goal;
+
+    for (const payload of [
+      { title: 'Sem dia' },
+      { title: 'Mesmo dia', benchmarkDate: '2026-01-01' },
+    ]) {
+      const { service, goalRepository, trainingPlansService } = goalSetup(
+        makeProfile(),
+        { ...existing, milestones: [] } as Goal,
+      );
+
+      const updated = await service.update('goal-1', 'user-1', payload);
+
+      expect(updated?.status).toBe('pending_benchmark');
+      expect(updated?.benchmarkDate).toBe('2026-01-01');
+      expect(updated?.title).toBe(payload.title);
+      expect(goalRepository.save).toHaveBeenCalledTimes(1);
+      expect(
+        trainingPlansService.reschedulePendingBenchmark,
+      ).not.toHaveBeenCalled();
+      expect(
+        trainingPlansService.startBenchmarkRegeneration,
+      ).not.toHaveBeenCalled();
+      expect(trainingPlansService.regenerateFromGoal).not.toHaveBeenCalled();
+    }
+  });
+
+  it('recusa benchmarkDate inválido na edição de Meta pendente sem alterar a Meta', async () => {
+    jest.useFakeTimers().setSystemTime(new Date(2027, 0, 10, 12, 0, 0));
+    try {
+      for (const benchmarkDate of [
+        '2027-01-09',
+        '2027/01/15',
+        '2027-02-30',
+        '2027-02-20',
+        '2027-02-21',
+        '',
+      ]) {
+        const existing = {
+          id: 'goal-1',
+          userId: 'user-1',
+          title: 'Meta',
+          targetDistance: 10000,
+          targetDate: '2027-02-20T12:00:00.000Z',
+          discipline: 'Rua',
+          currentProgress: 0,
+          status: 'pending_benchmark',
+          benchmarkDate: '2027-01-10',
+          benchmarkBeforePlan: true,
+          threeKmTime: 0,
+          milestones: [],
+        } as Goal;
+        const { service, goalRepository, trainingPlansService } = goalSetup(
+          makeProfile(),
+          existing,
+        );
+
+        const error: unknown = await service
+          .update('goal-1', 'user-1', { benchmarkDate, title: 'Não salvar' })
+          .catch((caught: unknown) => caught);
+
+        expect((error as { getStatus: () => number }).getStatus()).toBe(400);
+        expect(
+          (error as { getResponse: () => { code: string } }).getResponse().code,
+        ).toBe('INVALID_BENCHMARK_DATE');
+        expect(goalRepository.save).not.toHaveBeenCalled();
+        expect(
+          trainingPlansService.reschedulePendingBenchmark,
+        ).not.toHaveBeenCalled();
+        expect(existing.title).toBe('Meta');
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('edita Meta active iniciando novo ciclo pendente e marca os planos da mesma Meta como superseded', async () => {
+    jest.useFakeTimers().setSystemTime(new Date(2027, 0, 10, 12, 0, 0));
+    try {
+      const existing = {
+        id: 'goal-1',
+        userId: 'user-1',
+        title: 'Meta',
+        targetDistance: 10000,
+        targetDate: '2027-02-20T12:00:00.000Z',
+        discipline: 'Rua',
+        currentProgress: 0,
+        status: 'active',
+        benchmarkDate: null,
+        benchmarkBeforePlan: false,
+        threeKmTime: 1200,
+        milestones: [],
+      } as Goal;
+      const { service, goalRepository, trainingPlansService } = goalSetup(
+        makeProfile(),
+        existing,
+      );
+
+      const updated = await service.update('goal-1', 'user-1', {
+        benchmarkDate: '2027-01-15',
+        title: 'Novo ciclo',
+      });
+
+      expect(updated?.status).toBe('pending_benchmark');
+      expect(updated?.benchmarkDate).toBe('2027-01-15');
+      expect(updated?.benchmarkBeforePlan).toBe(true);
+      expect(goalRepository.save).toHaveBeenCalledTimes(1);
+      expect(
+        trainingPlansService.startBenchmarkRegeneration,
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: 'goal-1',
+          benchmarkDate: '2027-01-15',
+          title: 'Novo ciclo',
+        }),
+        '2027-01-15',
+      );
+      expect(trainingPlansService.regenerateFromGoal).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('exige benchmarkDate válido ao editar Meta active sem iniciar ciclo', async () => {
+    jest.useFakeTimers().setSystemTime(new Date(2027, 0, 10, 12, 0, 0));
+    try {
+      for (const benchmarkDate of [
+        undefined,
+        '2027/01/15',
+        '2027-02-30',
+        '2027-01-09',
+        '2027-02-20',
+        '2027-02-21',
+      ]) {
+        const existing = {
+          id: 'goal-1',
+          userId: 'user-1',
+          title: 'Meta',
+          targetDistance: 10000,
+          targetDate: '2027-02-20T12:00:00.000Z',
+          discipline: 'Rua',
+          currentProgress: 0,
+          status: 'active',
+          benchmarkDate: '2027-01-10',
+          benchmarkBeforePlan: true,
+          threeKmTime: 0,
+          milestones: [],
+        } as Goal;
+        const { service, goalRepository, trainingPlansService } = goalSetup(
+          makeProfile(),
+          existing,
+        );
+
+        const error: unknown = await service
+          .update('goal-1', 'user-1', { benchmarkDate, title: 'Não salvar' })
+          .catch((caught: unknown) => caught);
+
+        expect((error as { getStatus: () => number }).getStatus()).toBe(400);
+        expect(
+          (error as { getResponse: () => { code: string } }).getResponse().code,
+        ).toBe('INVALID_BENCHMARK_DATE');
+        expect(goalRepository.save).not.toHaveBeenCalled();
+        expect(
+          trainingPlansService.startBenchmarkRegeneration,
+        ).not.toHaveBeenCalled();
+        expect(trainingPlansService.regenerateFromGoal).not.toHaveBeenCalled();
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('avalia e aplica daysPerWeek mesmo sem reenviar runDays no update', async () => {
     const existing = {
       id: 'goal-1',
@@ -896,7 +1194,8 @@ describe('GoalsService.create e update com Avaliação', () => {
       targetDate: '2026-12-20T12:00:00.000Z',
       discipline: 'Rua',
       currentProgress: 0,
-      status: 'active',
+      status: 'pending_benchmark',
+      benchmarkDate: '2026-12-18',
       runDays: ['Seg', 'Ter', 'Qui', 'Sex'],
       longRunDay: 'Sex',
       daysPerWeek: 4,
@@ -913,7 +1212,10 @@ describe('GoalsService.create e update com Avaliação', () => {
     expect(kept?.runDays).toEqual(['Seg', 'Ter', 'Qui', 'Sex']);
     expect(
       keptSetup.trainingPlansService.regenerateFromGoal,
-    ).toHaveBeenCalledTimes(1);
+    ).not.toHaveBeenCalled();
+    expect(
+      keptSetup.trainingPlansService.reschedulePendingBenchmark,
+    ).not.toHaveBeenCalled();
 
     const conservativeSetup = goalSetup(makeProfile(), existing);
     const conservative = await conservativeSetup.service.update(
@@ -925,7 +1227,7 @@ describe('GoalsService.create e update com Avaliação', () => {
     expect(conservative?.runDays).toEqual(['Seg', 'Ter', 'Qui', 'Sex']);
     expect(
       conservativeSetup.trainingPlansService.regenerateFromGoal,
-    ).toHaveBeenCalledTimes(1);
+    ).not.toHaveBeenCalled();
   });
 
   it('calcula semanas até a meta a partir da próxima segunda quando há sessão concluída', async () => {
@@ -963,43 +1265,214 @@ describe('GoalsService.create e update com Avaliação', () => {
     }
   });
 
-  it('update aplica escolhas conservadoras antes de salvar e regenerar', async () => {
-    const existing = {
-      id: 'goal-1',
+  it('update aplica escolhas conservadoras antes de salvar e iniciar novo ciclo', async () => {
+    jest.useFakeTimers().setSystemTime(new Date(2027, 0, 10, 12, 0, 0));
+    try {
+      const existing = {
+        id: 'goal-1',
+        userId: 'user-1',
+        title: 'Meta',
+        targetDistance: 10000,
+        targetDate: '2027-12-20T12:00:00.000Z',
+        discipline: 'Rua',
+        currentProgress: 0,
+        status: 'active',
+        runDays: ['Seg', 'Ter', 'Qui', 'Sex'],
+        longRunDay: 'Sex',
+        daysPerWeek: 4,
+        threeKmTime: 1200,
+        milestones: [],
+      } as Goal;
+      const profile = makeProfile({
+        level: 'novice',
+        recentForm: makeRecentForm({
+          hasData: true,
+          runs: 9,
+          runsPerWeek: 2.4,
+        }),
+      });
+      const { service, goalRepository, trainingPlansService } = goalSetup(
+        profile,
+        existing,
+      );
+
+      const updated = await service.update('goal-1', 'user-1', {
+        runDays: ['Seg', 'Ter', 'Qui', 'Sex'],
+        longRunDay: 'Sex',
+        benchmarkDate: '2027-01-15',
+      });
+
+      expect(updated?.runDays).toEqual(['Seg', 'Ter', 'Sex']);
+      expect(updated?.daysPerWeek).toBe(3);
+      expect(updated?.status).toBe('pending_benchmark');
+      expect(updated?.benchmarkDate).toBe('2027-01-15');
+      expect(goalRepository.save).toHaveBeenCalledTimes(1);
+      expect(
+        trainingPlansService.startBenchmarkRegeneration,
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'goal-1', benchmarkDate: '2027-01-15' }),
+        '2027-01-15',
+      );
+      expect(trainingPlansService.regenerateFromGoal).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('GoalsService.retry', () => {
+  const validId = '11111111-1111-4111-8111-111111111111';
+
+  function retryGoal(overrides: Partial<Goal> = {}): Goal {
+    return {
+      id: validId,
       userId: 'user-1',
       title: 'Meta',
       targetDistance: 10000,
-      targetDate: '2026-12-20T12:00:00.000Z',
+      targetDate: '2027-12-20T12:00:00.000Z',
       discipline: 'Rua',
       currentProgress: 0,
-      status: 'active',
-      runDays: ['Seg', 'Ter', 'Qui', 'Sex'],
-      longRunDay: 'Sex',
-      daysPerWeek: 4,
-      threeKmTime: 1200,
+      status: 'plan_failed',
+      threeKmTime: 900,
+      threeKmVerifiedAt: new Date('2026-09-15T12:00:00.000Z'),
       milestones: [],
+      ...overrides,
     } as Goal;
-    const profile = makeProfile({
-      level: 'novice',
-      recentForm: makeRecentForm({
-        hasData: true,
-        runs: 9,
-        runsPerWeek: 2.4,
-      }),
+  }
+
+  it('retry em plan_failed refaz o Plano e devolve a Meta', async () => {
+    const goal = retryGoal();
+    const { service, trainingPlansService } = goalSetup(makeProfile(), goal);
+    trainingPlansService.generatePlanAfterBenchmark.mockImplementation(() => {
+      goal.status = 'active';
+      return Promise.resolve(goal);
     });
-    const { service, goalRepository, trainingPlansService } = goalSetup(
-      profile,
-      existing,
+
+    const result = await service.retry(validId, 'user-1');
+
+    expect(
+      trainingPlansService.generatePlanAfterBenchmark,
+    ).toHaveBeenCalledWith(validId, 'user-1');
+    expect(result?.id).toBe(validId);
+    expect(result?.status).toBe('active');
+  });
+
+  it('mantém plan_failed e devolve a Meta quando a nova geração falha', async () => {
+    const goal = retryGoal();
+    const { service, trainingPlansService } = goalSetup(makeProfile(), goal);
+    trainingPlansService.generatePlanAfterBenchmark.mockResolvedValue(goal);
+
+    const result = await service.retry(validId, 'user-1');
+
+    expect(
+      trainingPlansService.generatePlanAfterBenchmark,
+    ).toHaveBeenCalledWith(validId, 'user-1');
+    expect(result?.status).toBe('plan_failed');
+  });
+
+  it('retry em benchmark_failed recria o plano pendente e devolve a Meta em pending_benchmark', async () => {
+    const goal = retryGoal({
+      status: 'benchmark_failed',
+      benchmarkDate: '2027-01-10',
+    });
+    const { service, trainingPlansService } = goalSetup(makeProfile(), goal);
+    trainingPlansService.retryBenchmarkCycle.mockImplementation(() => {
+      goal.status = 'pending_benchmark';
+      return Promise.resolve(goal);
+    });
+
+    const result = await service.retry(validId, 'user-1');
+
+    expect(trainingPlansService.retryBenchmarkCycle).toHaveBeenCalledWith(
+      validId,
+      'user-1',
     );
+    expect(
+      trainingPlansService.generatePlanAfterBenchmark,
+    ).not.toHaveBeenCalled();
+    expect(result?.id).toBe(validId);
+    expect(result?.status).toBe('pending_benchmark');
+  });
 
-    const updated = await service.update('goal-1', 'user-1', {
-      runDays: ['Seg', 'Ter', 'Qui', 'Sex'],
-      longRunDay: 'Sex',
+  it('mantém benchmark_failed e devolve a Meta quando a nova tentativa de Sessão de benchmark falha', async () => {
+    const goal = retryGoal({
+      status: 'benchmark_failed',
+      benchmarkDate: '2027-01-10',
     });
+    const { service, trainingPlansService } = goalSetup(makeProfile(), goal);
+    trainingPlansService.retryBenchmarkCycle.mockResolvedValue(goal);
 
-    expect(updated?.runDays).toEqual(['Seg', 'Ter', 'Sex']);
-    expect(updated?.daysPerWeek).toBe(3);
-    expect(goalRepository.save).toHaveBeenCalledTimes(1);
-    expect(trainingPlansService.regenerateFromGoal).toHaveBeenCalledTimes(1);
+    const result = await service.retry(validId, 'user-1');
+
+    expect(trainingPlansService.retryBenchmarkCycle).toHaveBeenCalledWith(
+      validId,
+      'user-1',
+    );
+    expect(result?.status).toBe('benchmark_failed');
+  });
+
+  it('devolve 404 GOAL_NOT_FOUND para Meta inexistente, malformada ou de outro atleta', async () => {
+    const missing = goalSetup(makeProfile());
+    const malformed = goalSetup(makeProfile(), retryGoal());
+
+    for (const [service, id] of [
+      [missing.service, validId],
+      [missing.service, 'nao-e-uuid'],
+      [malformed.service, 'nao-e-uuid'],
+    ] as const) {
+      const error = await service
+        .retry(id, 'user-1')
+        .catch((caught: unknown) => caught);
+      expect((error as { getStatus: () => number }).getStatus()).toBe(404);
+      expect(
+        (error as { getResponse: () => { code?: string } }).getResponse().code,
+      ).toBe('GOAL_NOT_FOUND');
+    }
+    expect(
+      missing.trainingPlansService.generatePlanAfterBenchmark,
+    ).not.toHaveBeenCalled();
+
+    const otherAthlete = goalSetup(makeProfile());
+    otherAthlete.goalRepository.findOne.mockResolvedValue(null);
+    const error = await otherAthlete.service
+      .retry(validId, 'user-2')
+      .catch((caught: unknown) => caught);
+    expect((error as { getStatus: () => number }).getStatus()).toBe(404);
+    expect(
+      (error as { getResponse: () => { code?: string } }).getResponse().code,
+    ).toBe('GOAL_NOT_FOUND');
+    expect(
+      otherAthlete.trainingPlansService.generatePlanAfterBenchmark,
+    ).not.toHaveBeenCalled();
+    expect(
+      otherAthlete.trainingPlansService.retryBenchmarkCycle,
+    ).not.toHaveBeenCalled();
+  });
+
+  it('recusa retry em estado sem retry com 400 GOAL_NOT_RETRYABLE', async () => {
+    for (const status of [
+      'pending_benchmark',
+      'active',
+      'completed',
+      'superseded',
+    ] as const) {
+      const { service, trainingPlansService } = goalSetup(
+        makeProfile(),
+        retryGoal({ status }),
+      );
+
+      const error = await service
+        .retry(validId, 'user-1')
+        .catch((caught: unknown) => caught);
+
+      expect((error as { getStatus: () => number }).getStatus()).toBe(400);
+      expect(
+        (error as { getResponse: () => { code?: string } }).getResponse().code,
+      ).toBe('GOAL_NOT_RETRYABLE');
+      expect(
+        trainingPlansService.generatePlanAfterBenchmark,
+      ).not.toHaveBeenCalled();
+      expect(trainingPlansService.retryBenchmarkCycle).not.toHaveBeenCalled();
+    }
   });
 });
