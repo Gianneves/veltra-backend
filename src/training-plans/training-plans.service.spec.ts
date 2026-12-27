@@ -298,6 +298,7 @@ function createMocks(profile: AthleteProfile) {
     find: jest.fn(() => Promise.resolve([])),
     update: jest.fn(),
     delete: jest.fn(),
+    save: jest.fn((goal: Goal) => Promise.resolve(goal)),
   };
 
   const activityRepository = {
@@ -6401,6 +6402,13 @@ describe('remarcação, regeneração e retry do ciclo de benchmark (F08-T03)', 
     );
     expect(mocks.planRepository.create).not.toHaveBeenCalled();
     expect(mocks.sessionRepository.create).not.toHaveBeenCalled();
+    expect(goal.benchmarkDate).toBe('2027-01-20');
+    expect(mocks.goalRepository.save).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'goal-1',
+        benchmarkDate: '2027-01-20',
+      }),
+    );
   });
 
   it('inicia ciclo de regeneração marcando planos plan da mesma Meta com supersededAt preservando histórico', async () => {
@@ -6460,12 +6468,16 @@ describe('remarcação, regeneração e retry do ciclo de benchmark (F08-T03)', 
     expect(supersededCall?.[1]).toEqual({ supersededAt: NOW });
     expect(supersededCall?.[0]).toEqual({
       id: expect.objectContaining({ value: ['plan-same'] }),
+      userId: 'user-1',
+      goalId: 'goal-1',
     });
     expect(sessionRepository.delete).toHaveBeenCalledWith({
       planId: expect.objectContaining({ value: ['plan-stale'] }),
     });
     expect(planRepository.delete).toHaveBeenCalledWith({
       id: expect.objectContaining({ value: ['plan-stale'] }),
+      userId: 'user-1',
+      goalId: 'goal-1',
     });
     expect(planRepository.create).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -6683,6 +6695,8 @@ describe('remarcação, regeneração e retry do ciclo de benchmark (F08-T03)', 
       id: expect.objectContaining({
         value: ['plan-stale-1', 'plan-stale-2'],
       }),
+      userId: 'user-1',
+      goalId: 'goal-1',
     });
     expect(mocks.planRepository.create).toHaveBeenCalledTimes(1);
     expect(mocks.planRepository.create).toHaveBeenCalledWith(

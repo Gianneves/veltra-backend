@@ -346,7 +346,6 @@ export class TrainingPlansService {
     try {
       await this.dataSource.transaction(async (manager) => {
         const planRepository = manager.getRepository(TrainingPlan);
-        const sessionRepository = manager.getRepository(TrainingSession);
 
         const previousPlans = await planRepository.find({
           where: {
@@ -361,27 +360,12 @@ export class TrainingPlansService {
           .filter((id): id is string => !!id);
         if (previousIds.length > 0) {
           await planRepository.update(
-            { id: In(previousIds) },
+            { id: In(previousIds), userId: goal.userId, goalId: goal.id },
             { supersededAt: now },
           );
         }
 
-        const stalePlans = await planRepository.find({
-          where: {
-            userId: goal.userId,
-            goalId: goal.id,
-            kind: 'benchmark',
-            supersededAt: IsNull(),
-          },
-        });
-        const staleIds = stalePlans
-          .map((plan) => plan.id)
-          .filter((id): id is string => !!id);
-        if (staleIds.length > 0) {
-          await sessionRepository.delete({ planId: In(staleIds) });
-          await planRepository.delete({ id: In(staleIds) });
-        }
-
+        await this.removeBenchmarkPlans(manager, goal.userId, goal.id, true);
         await this.createPendingBenchmarkPlan(goal, benchmarkDate, manager);
         await manager.getRepository(Goal).update(
           { id: goal.id, userId: goal.userId },
@@ -437,23 +421,7 @@ export class TrainingPlansService {
           throw new Error('benchmarkDate ausente');
         }
         await this.dataSource.transaction(async (manager) => {
-          const planRepository = manager.getRepository(TrainingPlan);
-          const sessionRepository = manager.getRepository(TrainingSession);
-          const stalePlans = await planRepository.find({
-            where: {
-              userId: goal.userId,
-              goalId: goal.id,
-              kind: 'benchmark',
-            },
-          });
-          const staleIds = stalePlans
-            .map((plan) => plan.id)
-            .filter((id): id is string => !!id);
-          if (staleIds.length > 0) {
-            await sessionRepository.delete({ planId: In(staleIds) });
-            await planRepository.delete({ id: In(staleIds) });
-          }
-
+          await this.removeBenchmarkPlans(manager, goal.userId, goal.id, false);
           await this.createPendingBenchmarkPlan(goal, benchmarkDate, manager);
           await manager
             .getRepository(Goal)
@@ -481,22 +449,74 @@ export class TrainingPlansService {
   async reschedulePendingBenchmark(
     goal: Goal,
     benchmarkDate: string,
+    manager?: EntityManager,
   ): Promise<TrainingPlan | null> {
-    const plan = await this.findPendingBenchmarkPlan(goal.userId, goal.id);
-    if (!plan) return null;
-
-    const schedule = this.benchmarkSchedule(benchmarkDate);
-    plan.weekStart = schedule.weekStart.toISOString();
-    const session =
-      (plan.sessions ?? []).find((item) => item.type === 'benchmark') ??
-      (plan.sessions ?? [])[0];
-    if (session) {
-      session.day = schedule.day;
-      session.dayOrder = schedule.dayOrder;
+    if (!manager) {
+      return this.dataSource.transaction((transactionManager) =>
+        this.reschedulePendingBenchmark(
+          goal,
+          benchmarkDate,
+          transactionManager,
+        ),
+      );
     }
-    await this.planRepository.save(plan);
-    if (session) await this.sessionRepository.save(session);
+
+    const planRepository = manager.getRepository(TrainingPlan);
+    const sessionRepository = manager.getRepository(TrainingSession);
+    const plan = await planRepository.findOne({
+      where: {
+        userId: goal.userId,
+        goalId: goal.id,
+        kind: 'benchmark',
+        supersededAt: IsNull(),
+      },
+      relations: ['sessions'],
+      order: SESSIONS_ORDER,
+    });
+    if (plan) {
+      const schedule = this.benchmarkSchedule(benchmarkDate);
+      plan.weekStart = schedule.weekStart.toISOString();
+      const session =
+        (plan.sessions ?? []).find((item) => item.type === 'benchmark') ??
+        (plan.sessions ?? [])[0];
+      if (session) {
+        session.day = schedule.day;
+        session.dayOrder = schedule.dayOrder;
+      }
+      await planRepository.save(plan);
+      if (session) await sessionRepository.save(session);
+    }
+    goal.benchmarkDate = benchmarkDate;
+    await manager.getRepository(Goal).save(goal);
     return plan;
+  }
+
+  private async removeBenchmarkPlans(
+    manager: EntityManager,
+    userId: string,
+    goalId: string,
+    pendingOnly: boolean,
+  ): Promise<void> {
+    const planRepository = manager.getRepository(TrainingPlan);
+    const sessionRepository = manager.getRepository(TrainingSession);
+    const stalePlans = await planRepository.find({
+      where: {
+        userId,
+        goalId,
+        kind: 'benchmark',
+        ...(pendingOnly ? { supersededAt: IsNull() } : {}),
+      },
+    });
+    const staleIds = stalePlans
+      .map((plan) => plan.id)
+      .filter((id): id is string => !!id);
+    if (staleIds.length === 0) return;
+    await sessionRepository.delete({ planId: In(staleIds) });
+    await planRepository.delete({
+      id: In(staleIds),
+      userId,
+      goalId,
+    });
   }
 
   private findPendingBenchmarkPlan(
@@ -518,17 +538,13 @@ export class TrainingPlansService {
   private async createPendingBenchmarkPlan(
     goal: Goal,
     benchmarkDate: string,
-    manager?: EntityManager,
+    manager: EntityManager,
   ): Promise<TrainingPlan> {
     const schedule = this.benchmarkSchedule(benchmarkDate);
     const composition = { ...BENCHMARK_FULL_COMPOSITION };
     const distanceMeters = Math.round(composition.totalKm * 1000);
-    const planRepository = manager
-      ? manager.getRepository(TrainingPlan)
-      : this.planRepository;
-    const sessionRepository = manager
-      ? manager.getRepository(TrainingSession)
-      : this.sessionRepository;
+    const planRepository = manager.getRepository(TrainingPlan);
+    const sessionRepository = manager.getRepository(TrainingSession);
 
     const plan = planRepository.create({
       userId: goal.userId,
@@ -661,6 +677,7 @@ export class TrainingPlansService {
       } | null = null;
       if (
         plan.kind === 'benchmark' &&
+        session.type === 'benchmark' &&
         sessionData.day &&
         sessionData.day !== session.day &&
         DAY_ORDER[sessionData.day] !== undefined

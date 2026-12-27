@@ -966,7 +966,7 @@ describe('GoalsService.create e update com Avaliação', () => {
         threeKmTime: 0,
         milestones: [],
       } as Goal;
-      const { service, goalRepository, trainingPlansService } = goalSetup(
+      const { service, trainingPlansService } = goalSetup(
         makeProfile(),
         existing,
       );
@@ -980,11 +980,14 @@ describe('GoalsService.create e update com Avaliação', () => {
       expect(updated?.status).toBe('pending_benchmark');
       expect(updated?.benchmarkDate).toBe('2027-01-15');
       expect(updated?.title).toBe('Meta remarcada');
-      expect(goalRepository.save).toHaveBeenCalledTimes(1);
       expect(
         trainingPlansService.reschedulePendingBenchmark,
       ).toHaveBeenCalledWith(
-        expect.objectContaining({ id: 'goal-1', benchmarkDate: '2027-01-15' }),
+        expect.objectContaining({
+          id: 'goal-1',
+          benchmarkDate: '2027-01-15',
+          title: 'Meta remarcada',
+        }),
         '2027-01-15',
       );
       expect(

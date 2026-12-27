@@ -220,33 +220,14 @@ export class GoalsService {
       previousStatus === 'plan_failed';
     let nextBenchmarkDate: string | null = null;
     let shouldPersistBenchmarkDate = false;
-
-    if (pendingStatus) {
-      if (
+    const shouldValidateBenchmarkDate =
+      (pendingStatus &&
         updateGoalDto.benchmarkDate !== undefined &&
-        updateGoalDto.benchmarkDate !== goal.benchmarkDate
-      ) {
-        const validated = await this.validateBenchmarkDateForUser(
-          userId,
-          updateGoalDto.benchmarkDate,
-          draft.targetDate,
-        );
-        if (validated) {
-          nextBenchmarkDate = validated;
-          shouldPersistBenchmarkDate = true;
-        }
-      }
-    } else if (newCycleStatus) {
-      const validated = await this.validateBenchmarkDateForUser(
-        userId,
-        updateGoalDto.benchmarkDate,
-        draft.targetDate,
-      );
-      if (validated) {
-        nextBenchmarkDate = validated;
-        shouldPersistBenchmarkDate = true;
-      }
-    } else if (updateGoalDto.benchmarkDate !== undefined) {
+        updateGoalDto.benchmarkDate !== goal.benchmarkDate) ||
+      (!pendingStatus &&
+        (newCycleStatus || updateGoalDto.benchmarkDate !== undefined));
+
+    if (shouldValidateBenchmarkDate) {
       const validated = await this.validateBenchmarkDateForUser(
         userId,
         updateGoalDto.benchmarkDate,
@@ -303,30 +284,24 @@ export class GoalsService {
     }
 
     if (pendingStatus) {
-      const savedGoal = await this.goalRepository.save(goal);
       if (shouldPersistBenchmarkDate && nextBenchmarkDate) {
         await this.trainingPlansService.reschedulePendingBenchmark(
-          savedGoal,
+          goal,
           nextBenchmarkDate,
         );
+        return goal;
       }
-      return savedGoal;
+      return this.goalRepository.save(goal);
     }
 
     if (newCycleStatus && nextBenchmarkDate) {
       const savedGoal = await this.goalRepository.save(goal);
-      try {
-        const updated =
-          await this.trainingPlansService.startBenchmarkRegeneration(
-            savedGoal,
-            nextBenchmarkDate,
-          );
-        return updated ?? savedGoal;
-      } catch (err) {
-        console.error('Erro ao gerar Sessão de benchmark:', err);
-        savedGoal.status = 'benchmark_failed';
-        return this.goalRepository.save(savedGoal);
-      }
+      const updated =
+        await this.trainingPlansService.startBenchmarkRegeneration(
+          savedGoal,
+          nextBenchmarkDate,
+        );
+      return updated ?? savedGoal;
     }
 
     const savedGoal = await this.goalRepository.save(goal);
