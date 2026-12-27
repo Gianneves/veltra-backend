@@ -10,7 +10,10 @@ import type {
   RecentForm,
 } from 'src/training-plans/athlete-profile.service';
 import { emptyTrainingPattern } from 'src/training-plans/training-pattern';
-import { GOAL_ASSESSMENT_FALLBACK_SUMMARY } from './goal-assessment';
+import {
+  GOAL_ASSESSMENT_FALLBACK_SUMMARY,
+  GOAL_ASSESSMENT_FALLBACK_SUMMARY_UNDER_12,
+} from './goal-assessment';
 
 interface DbState {
   goals: Goal[];
@@ -563,6 +566,16 @@ const baseGoalDto = {
   daysPerWeek: 4,
 };
 
+function expectInvalidBenchmarkDate(error: unknown) {
+  expect((error as { getStatus: () => number }).getStatus()).toBe(400);
+  const response = (
+    error as { getResponse: () => { code: string; message: string } }
+  ).getResponse();
+  expect(response.code).toBe('INVALID_BENCHMARK_DATE');
+  expect(response.message).toContain('teste de 3 km');
+  expect(response.message).not.toContain('Sessão de benchmark');
+}
+
 describe('GoalsService.assess', () => {
   it('avalia sem gravar a Meta e devolve evidências e inconsistências', async () => {
     const { service, goalRepository, aiService, athleteProfileService } =
@@ -618,6 +631,7 @@ describe('GoalsService.assess', () => {
 
   it('cai no resumo fixo quando o coach está indisponível mantendo as verificações', async () => {
     const profile = makeProfile({
+      age: 30,
       level: 'novice',
       recentForm: makeRecentForm({ hasData: true, runsPerWeek: 2.4 }),
     });
@@ -631,10 +645,95 @@ describe('GoalsService.assess', () => {
     });
 
     expect(result.coachAvailable).toBe(false);
-    expect(result.summary).toBe(GOAL_ASSESSMENT_FALLBACK_SUMMARY);
+    expect(result.summary).toBe(
+      'Não consegui analisar sua Meta agora. Apliquei as verificações de segurança; o teste de 3 km será criado e o Plano será gerado depois que você concluir e enviar essa corrida.',
+    );
+    expect(result.summary).not.toContain('base conservadora');
     expect(
       result.inconsistencies.some((item) => item.code === 'TRAINING_DAYS'),
     ).toBe(true);
+  });
+
+  it('devolve a variante do fallback abaixo de 12 anos mantendo as verificações', async () => {
+    const profile = makeProfile({
+      age: 11,
+      level: 'novice',
+      recentForm: makeRecentForm({ hasData: true, runsPerWeek: 2.4 }),
+    });
+    const { service, aiService, athleteProfileService } = goalSetup(profile);
+    aiService.generateGoalAssessment.mockResolvedValueOnce(null);
+
+    const result = await service.assess('user-1', {
+      ...baseGoalDto,
+      runDays: ['Seg', 'Ter', 'Qui', 'Sex'],
+      longRunDay: 'Sex',
+    });
+
+    expect(athleteProfileService.build).toHaveBeenCalledTimes(1);
+    expect(result.coachAvailable).toBe(false);
+    expect(result.summary).toBe(GOAL_ASSESSMENT_FALLBACK_SUMMARY_UNDER_12);
+    expect(
+      result.inconsistencies.some((item) => item.code === 'TRAINING_DAYS'),
+    ).toBe(true);
+  });
+
+  it('usa o fallback padrão quando a idade não está disponível', async () => {
+    const profile = makeProfile({
+      level: 'novice',
+      recentForm: makeRecentForm({ hasData: true, runsPerWeek: 2.4 }),
+    });
+    const { service, aiService } = goalSetup(profile);
+    aiService.generateGoalAssessment.mockResolvedValueOnce(null);
+
+    const result = await service.assess('user-1', baseGoalDto);
+
+    expect(result.coachAvailable).toBe(false);
+    expect(result.summary).toBe(GOAL_ASSESSMENT_FALLBACK_SUMMARY);
+  });
+
+  it('não altera as verificações nem as escolhas da Avaliação', async () => {
+    const profile = makeProfile({
+      age: 30,
+      level: 'novice',
+      recentForm: makeRecentForm({ hasData: true, runsPerWeek: 2.4 }),
+    });
+    const availableSetup = goalSetup(profile);
+    const available = await availableSetup.service.assess(
+      'user-1',
+      baseGoalDto,
+    );
+
+    const unavailableSetup = goalSetup(profile);
+    unavailableSetup.aiService.generateGoalAssessment.mockResolvedValueOnce(
+      null,
+    );
+    const unavailable = await unavailableSetup.service.assess(
+      'user-1',
+      baseGoalDto,
+    );
+
+    expect(available.inconsistencies.map((item) => item.code)).toContain(
+      'TRAINING_DAYS',
+    );
+    expect(unavailable.inconsistencies).toEqual(available.inconsistencies);
+    expect(unavailable.evidence).toEqual(available.evidence);
+
+    const keptSetup = goalSetup(profile);
+    const kept = await keptSetup.service.create(
+      {
+        ...baseGoalDto,
+        assessmentChoices: [{ code: 'TRAINING_DAYS', choice: 'keep' }],
+      },
+      'user-1',
+    );
+    expect(kept.daysPerWeek).toBe(4);
+
+    const conservativeSetup = goalSetup(profile);
+    const conservative = await conservativeSetup.service.create(
+      baseGoalDto,
+      'user-1',
+    );
+    expect(conservative.daysPerWeek).toBe(3);
   });
 });
 
@@ -776,10 +875,7 @@ describe('GoalsService.create e update com Avaliação', () => {
           )
           .catch((caught: unknown) => caught);
 
-        expect((error as { getStatus: () => number }).getStatus()).toBe(400);
-        expect(
-          (error as { getResponse: () => { code: string } }).getResponse().code,
-        ).toBe('INVALID_BENCHMARK_DATE');
+        expectInvalidBenchmarkDate(error);
         expect(goalRepository.create).not.toHaveBeenCalled();
         expect(goalRepository.save).not.toHaveBeenCalled();
         expect(trainingPlansService.startBenchmarkCycle).not.toHaveBeenCalled();
@@ -830,10 +926,7 @@ describe('GoalsService.create e update com Avaliação', () => {
             benchmarkDate,
           })
           .catch((caught: unknown) => caught);
-        expect((error as { getStatus: () => number }).getStatus()).toBe(400);
-        expect(
-          (error as { getResponse: () => { code: string } }).getResponse().code,
-        ).toBe('INVALID_BENCHMARK_DATE');
+        expectInvalidBenchmarkDate(error);
       }
     } finally {
       jest.useRealTimers();
@@ -1079,10 +1172,7 @@ describe('GoalsService.create e update com Avaliação', () => {
       const error: unknown = await invalidSetup.service
         .update('goal-1', 'user-1', { benchmarkDate: '2027-01-09' })
         .catch((caught: unknown) => caught);
-      expect((error as { getStatus: () => number }).getStatus()).toBe(400);
-      expect(
-        (error as { getResponse: () => { code: string } }).getResponse().code,
-      ).toBe('INVALID_BENCHMARK_DATE');
+      expectInvalidBenchmarkDate(error);
       expect(invalidSetup.goalRepository.save).not.toHaveBeenCalled();
       expect(
         invalidSetup.trainingPlansService.regenerateFromGoal,
@@ -1217,10 +1307,7 @@ describe('GoalsService.create e update com Avaliação', () => {
           .update('goal-1', 'user-1', { benchmarkDate, title: 'Não salvar' })
           .catch((caught: unknown) => caught);
 
-        expect((error as { getStatus: () => number }).getStatus()).toBe(400);
-        expect(
-          (error as { getResponse: () => { code: string } }).getResponse().code,
-        ).toBe('INVALID_BENCHMARK_DATE');
+        expectInvalidBenchmarkDate(error);
         expect(goalRepository.save).not.toHaveBeenCalled();
         expect(
           trainingPlansService.reschedulePendingBenchmark,
@@ -1313,10 +1400,7 @@ describe('GoalsService.create e update com Avaliação', () => {
           .update('goal-1', 'user-1', { benchmarkDate, title: 'Não salvar' })
           .catch((caught: unknown) => caught);
 
-        expect((error as { getStatus: () => number }).getStatus()).toBe(400);
-        expect(
-          (error as { getResponse: () => { code: string } }).getResponse().code,
-        ).toBe('INVALID_BENCHMARK_DATE');
+        expectInvalidBenchmarkDate(error);
         expect(goalRepository.save).not.toHaveBeenCalled();
         expect(
           trainingPlansService.startBenchmarkRegeneration,

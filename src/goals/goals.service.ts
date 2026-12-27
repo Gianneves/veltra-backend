@@ -15,6 +15,7 @@ import { AthleteProfileService } from 'src/training-plans/athlete-profile.servic
 import { AiService } from 'src/ai/ai.service';
 import {
   GOAL_ASSESSMENT_FALLBACK_SUMMARY,
+  GOAL_ASSESSMENT_FALLBACK_SUMMARY_UNDER_12,
   applyAssessmentChoices,
   evaluateGoalAssessment,
   validateAssessmentChoices,
@@ -93,13 +94,15 @@ export class GoalsService {
       draft.targetDate,
     );
     const withMarker = this.withVerifiedMarker(existing, draft);
-    const { assessment } = await this.evaluateDraft(
+    const { profile, assessment } = await this.evaluateDraft(
       userId,
       existing,
       withMarker,
     );
 
-    let summary = GOAL_ASSESSMENT_FALLBACK_SUMMARY;
+    let summary = this.isMinorAge(profile.age)
+      ? GOAL_ASSESSMENT_FALLBACK_SUMMARY_UNDER_12
+      : GOAL_ASSESSMENT_FALLBACK_SUMMARY;
     let coachAvailable = false;
     try {
       const result = await this.aiService.generateGoalAssessment(

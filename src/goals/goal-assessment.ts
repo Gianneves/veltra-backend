@@ -7,7 +7,10 @@ import {
 } from 'src/training-plans/recent-evidence';
 
 export const GOAL_ASSESSMENT_FALLBACK_SUMMARY =
-  'Não consegui analisar sua Meta agora. Apliquei as verificações de segurança e vou gerar o plano com uma base conservadora. Você pode tentar novamente mais tarde.';
+  'Não consegui analisar sua Meta agora. Apliquei as verificações de segurança; o teste de 3 km será criado e o Plano será gerado depois que você concluir e enviar essa corrida.';
+
+export const GOAL_ASSESSMENT_FALLBACK_SUMMARY_UNDER_12 =
+  'Não consegui analisar sua Meta agora. Apliquei as verificações de segurança e você pode salvar sua Meta normalmente. Como sua idade não permite o teste de 3 km, o Plano conservador será gerado direto.';
 
 export const ASSESSMENT_CODES = [
   'RACE_TARGET_AGGRESSIVE',

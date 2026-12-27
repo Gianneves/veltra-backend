@@ -1,7 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 
 export const INVALID_BENCHMARK_DATE_MESSAGE =
-  'Informe o dia da Sessão de benchmark: ele precisa ser hoje ou uma data futura, anterior à data alvo.';
+  'Informe o dia do teste de 3 km: ele precisa ser hoje ou uma data futura, anterior à data alvo.';
 
 export function invalidBenchmarkDate(): BadRequestException {
   return new BadRequestException({
