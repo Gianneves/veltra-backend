@@ -225,6 +225,32 @@ describe('VolumeAdjustmentService', () => {
     expect(planRepository.update).not.toHaveBeenCalled();
   });
 
+  it('ignora plano pendente benchmark no ajuste de volume', async () => {
+    const { service, planRepository, sessionRepository } = createService();
+    const benchmark = makeSession({
+      dayOrder: 2,
+      type: 'benchmark',
+      plannedDistance: 6500,
+      plannedPace: 0,
+      completed: true,
+      actualDistance: 12000,
+    });
+    planRepository.findOne.mockResolvedValue(
+      makePlan([benchmark], { kind: 'benchmark' }),
+    );
+
+    await service.adjustForOvershoot({
+      planId: 'plan-1',
+      day: benchmark.day,
+      type: 'benchmark',
+      plannedDistance: 6500,
+      actualDistance: 12000,
+    });
+
+    expect(sessionRepository.save).not.toHaveBeenCalled();
+    expect(planRepository.update).not.toHaveBeenCalled();
+  });
+
   it('não age em planos de outras semanas', async () => {
     const { service, planRepository, sessionRepository } = createService();
     const lastWeek = new Date(currentWeekStart());

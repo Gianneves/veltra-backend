@@ -4,6 +4,11 @@ import { Activity } from 'src/activities/entities/activity.entity';
 import { AiProviderStateService } from 'src/ai/ai-provider-state.service';
 import { AiService } from 'src/ai/ai.service';
 import { CRITICAL_EVIDENCE_RULES } from 'src/ai/evidence-rules';
+import { BodyMeasurementsService } from 'src/body-measurements/body-measurements.service';
+import {
+  BODY_MEASUREMENTS_RULES,
+  type BodyMeasurementsSnapshot,
+} from 'src/body-measurements/body-measurements-context';
 import { Goal } from 'src/goals/entities/goal.entity';
 import { HealthAlertsService } from 'src/health/health-alerts.service';
 import { HealthGuidanceService } from 'src/health-guidance/health-guidance.service';
@@ -110,6 +115,7 @@ describe('CoachService', () => {
   let athleteProfileService: { build: jest.Mock; getAge: jest.Mock };
   let aiService: { generateCoachReplyStream: jest.Mock };
   let healthAlertsService: { getAlerts: jest.Mock };
+  let bodyMeasurementsService: { getSnapshot: jest.Mock };
   let healthGuidanceService: {
     attachReport: jest.Mock;
     classifyReport: jest.Mock;
@@ -182,6 +188,9 @@ describe('CoachService', () => {
       getAge: jest.fn().mockResolvedValue(undefined),
     };
     healthAlertsService = { getAlerts: jest.fn().mockResolvedValue([]) };
+    bodyMeasurementsService = {
+      getSnapshot: jest.fn().mockResolvedValue(null),
+    };
     healthGuidanceService = {
       attachReport: jest.fn().mockResolvedValue(null),
       classifyReport: jest.fn(
@@ -430,6 +439,75 @@ describe('CoachService', () => {
       /nunca[\s\S]{0,60}(cria|crie|criar|altera|altere|alterar|propõe|proponha|propor)[\s\S]{0,40}Treino de força/i,
     );
     expect(prompt).toMatch(/Propostas[\s\S]{0,100}Sessões de corrida/i);
+  it('inclui o bloco de Medidas corporais e a regra no contexto do chat e no streaming sem chamada nova de IA', async () => {
+    const snapshot: BodyMeasurementsSnapshot = {
+      current: {
+        weightKg: { value: 72.5, date: '2026-12-01' },
+        heightCm: null,
+        waistCm: { value: 80, date: '2026-12-01' },
+        hipCm: null,
+        armCm: null,
+        thighCm: null,
+      },
+      history: [
+        {
+          date: '2026-12-01',
+          weightKg: 72.5,
+          heightCm: null,
+          waistCm: 80,
+          hipCm: null,
+          armCm: null,
+          thighCm: null,
+        },
+      ],
+    };
+    bodyMeasurementsService.getSnapshot.mockResolvedValue(snapshot);
+
+    const chat = await service.sendMessage(
+      'user-1',
+      'Como estão minhas medidas?',
+      'conv-1',
+    );
+    const chatPrompt = systemPromptFrom(aiService.generateCoachReplyStream);
+    await service.streamMessage(
+      'user-1',
+      'E o histórico?',
+      'conv-1',
+      jest.fn(),
+    );
+    const streamPrompt = (
+      aiService.generateCoachReplyStream.mock.calls[1] as [string]
+    )[0];
+
+    const marker = 'Medidas corporais (JSON):\n';
+    const blockFrom = (prompt: string) => {
+      const index = prompt.indexOf(marker);
+      expect(index).toBeGreaterThanOrEqual(0);
+      return JSON.parse(
+        prompt.slice(index + marker.length).split('\n')[0],
+      ) as BodyMeasurementsSnapshot;
+    };
+    expect(blockFrom(chatPrompt)).toEqual(snapshot);
+    expect(blockFrom(streamPrompt)).toEqual(snapshot);
+    expect(chatPrompt).toContain(BODY_MEASUREMENTS_RULES);
+    expect(streamPrompt).toContain(BODY_MEASUREMENTS_RULES);
+    expect(aiService.generateCoachReplyStream).toHaveBeenCalledTimes(2);
+    expect(Object.keys(chat).sort()).toEqual([
+      'conversationId',
+      'message',
+      'proposal',
+      'proposals',
+      'rejections',
+    ]);
+  });
+
+  it('omite o bloco de Medidas corporais quando o snapshot é nulo', async () => {
+    bodyMeasurementsService.getSnapshot.mockResolvedValue(null);
+
+    await service.sendMessage('user-1', 'Como estou?', 'conv-1');
+
+    const prompt = systemPromptFrom(aiService.generateCoachReplyStream);
+    expect(prompt).not.toContain('Medidas corporais (JSON):');
   });
 
   it('mantém a proposta do chat sujeita à validação existente', async () => {
@@ -615,7 +693,7 @@ describe('CoachService', () => {
       proposal: null,
       proposals: [],
       malformed: false,
-      provider: 'openai',
+      provider: 'opencode-go',
     });
 
     const result = await service.streamMessage(
@@ -638,7 +716,7 @@ describe('CoachService', () => {
       proposal: null,
       proposals: [],
       malformed: false,
-      provider: 'openai',
+      provider: 'opencode-go',
     });
 
     const result = await service.streamMessage(

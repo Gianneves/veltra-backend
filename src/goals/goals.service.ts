@@ -1,7 +1,11 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import { Goal } from './entities/goal.entity';
+import { Goal, type GoalStatus } from './entities/goal.entity';
 import { Milestone } from './entities/milestone.entity';
 import { CreateGoalDto } from './dto/create-goal.dto';
 import { UpdateGoalDto } from './dto/update-goal.dto';
@@ -11,13 +15,17 @@ import { AthleteProfileService } from 'src/training-plans/athlete-profile.servic
 import { AiService } from 'src/ai/ai.service';
 import {
   GOAL_ASSESSMENT_FALLBACK_SUMMARY,
+  GOAL_ASSESSMENT_FALLBACK_SUMMARY_UNDER_12,
   applyAssessmentChoices,
   evaluateGoalAssessment,
   validateAssessmentChoices,
   type GoalAssessmentDraft,
 } from './goal-assessment';
+import { assertValidBenchmarkDate } from 'src/utils/benchmark-date';
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 interface GoalDraft extends GoalAssessmentDraft {
   title: string;
@@ -25,7 +33,9 @@ interface GoalDraft extends GoalAssessmentDraft {
   targetDate: string;
   discipline: string;
   currentProgress: number;
-  status: string;
+  status: GoalStatus;
+  benchmarkDate?: string | null;
+  benchmarkBeforePlan?: boolean;
   threeKmTime: number;
   targetTime: number | null;
   longestRunDistance?: number;
@@ -78,14 +88,21 @@ export class GoalsService {
     }
 
     const draft = this.draftFromGoal(existing, dto);
+    await this.validateBenchmarkDateForUser(
+      userId,
+      dto.benchmarkDate ?? existing?.benchmarkDate ?? undefined,
+      draft.targetDate,
+    );
     const withMarker = this.withVerifiedMarker(existing, draft);
-    const { assessment } = await this.evaluateDraft(
+    const { profile, assessment } = await this.evaluateDraft(
       userId,
       existing,
       withMarker,
     );
 
-    let summary = GOAL_ASSESSMENT_FALLBACK_SUMMARY;
+    let summary = this.isMinorAge(profile.age)
+      ? GOAL_ASSESSMENT_FALLBACK_SUMMARY_UNDER_12
+      : GOAL_ASSESSMENT_FALLBACK_SUMMARY;
     let coachAvailable = false;
     try {
       const result = await this.aiService.generateGoalAssessment(
@@ -110,6 +127,15 @@ export class GoalsService {
   async create(createGoalDto: CreateGoalDto, userId: string) {
     const choices = validateAssessmentChoices(createGoalDto.assessmentChoices);
     const draft = this.draftFromGoal(null, createGoalDto);
+    const age = await this.athleteProfileService.getAge(userId);
+    const isMinor = this.isMinorAge(age);
+    const benchmarkDate = isMinor
+      ? null
+      : await this.validateBenchmarkDateForUser(
+          userId,
+          createGoalDto.benchmarkDate,
+          draft.targetDate,
+        );
     const { assessment } = await this.evaluateDraft(userId, null, draft);
     const adjusted = applyAssessmentChoices(
       draft,
@@ -125,7 +151,9 @@ export class GoalsService {
       startDate,
       discipline: adjusted.discipline ?? adjusted.title,
       currentProgress: adjusted.currentProgress,
-      status: 'active',
+      status: benchmarkDate ? 'pending_benchmark' : 'active',
+      benchmarkDate: benchmarkDate ?? null,
+      benchmarkBeforePlan: true,
       userId,
       runDays: adjusted.runDays,
       longRunDay: adjusted.longRunDay,
@@ -160,6 +188,24 @@ export class GoalsService {
 
     savedGoal.milestones = await this.milestoneRepository.save(milestones);
 
+    if (isMinor) {
+      return this.generateConservativePlanForSavedGoal(savedGoal);
+    }
+
+    if (benchmarkDate) {
+      try {
+        await this.trainingPlansService.startBenchmarkCycle(
+          savedGoal,
+          benchmarkDate,
+        );
+      } catch (err) {
+        console.error('Erro ao gerar Sessão de benchmark:', err);
+        savedGoal.status = 'benchmark_failed';
+        return this.goalRepository.save(savedGoal);
+      }
+      return savedGoal;
+    }
+
     try {
       await this.trainingPlansService.regenerateFromGoal(savedGoal, {
         startDate: this.cycleStartDate(savedGoal),
@@ -177,7 +223,46 @@ export class GoalsService {
     if (!goal) return null;
 
     const draft = this.draftFromGoal(goal, updateGoalDto);
-    const withMarker = this.withVerifiedMarker(goal, draft);
+    const age = await this.athleteProfileService.getAge(userId);
+    const isMinor = this.isMinorAge(age);
+    const previousStatus = goal.status;
+    const pendingStatus = previousStatus === 'pending_benchmark';
+    const newCycleStatus =
+      previousStatus === 'active' ||
+      previousStatus === 'benchmark_failed' ||
+      previousStatus === 'plan_failed';
+    let nextBenchmarkDate: string | null = null;
+    let shouldPersistBenchmarkDate = false;
+    const shouldValidateBenchmarkDate =
+      !isMinor &&
+      ((pendingStatus &&
+        updateGoalDto.benchmarkDate !== undefined &&
+        updateGoalDto.benchmarkDate !== goal.benchmarkDate) ||
+        (!pendingStatus &&
+          (newCycleStatus || updateGoalDto.benchmarkDate !== undefined)));
+
+    if (shouldValidateBenchmarkDate) {
+      const validated = await this.validateBenchmarkDateForUser(
+        userId,
+        updateGoalDto.benchmarkDate,
+        draft.targetDate,
+      );
+      if (validated) {
+        nextBenchmarkDate = validated;
+        shouldPersistBenchmarkDate = true;
+      }
+    }
+
+    const draftForAssessment = {
+      ...draft,
+      ...(shouldPersistBenchmarkDate && nextBenchmarkDate
+        ? { benchmarkDate: nextBenchmarkDate }
+        : {}),
+      ...((newCycleStatus && nextBenchmarkDate) || isMinor
+        ? { benchmarkBeforePlan: true }
+        : {}),
+    };
+    const withMarker = this.withVerifiedMarker(goal, draftForAssessment);
     const { assessment } = await this.evaluateDraft(userId, goal, withMarker);
     const adjusted = applyAssessmentChoices(
       withMarker,
@@ -207,6 +292,37 @@ export class GoalsService {
       updateGoalDto.runDays !== undefined
         ? (adjusted.runDays?.length ?? adjusted.daysPerWeek)
         : adjusted.daysPerWeek;
+    if (shouldPersistBenchmarkDate && nextBenchmarkDate) {
+      goal.benchmarkDate = nextBenchmarkDate;
+      if (newCycleStatus) goal.benchmarkBeforePlan = true;
+    }
+
+    if (isMinor) {
+      goal.benchmarkBeforePlan = true;
+      const savedGoal = await this.goalRepository.save(goal);
+      return this.generateConservativePlanForSavedGoal(savedGoal);
+    }
+
+    if (pendingStatus) {
+      if (shouldPersistBenchmarkDate && nextBenchmarkDate) {
+        await this.trainingPlansService.reschedulePendingBenchmark(
+          goal,
+          nextBenchmarkDate,
+        );
+        return goal;
+      }
+      return this.goalRepository.save(goal);
+    }
+
+    if (newCycleStatus && nextBenchmarkDate) {
+      const savedGoal = await this.goalRepository.save(goal);
+      const updated =
+        await this.trainingPlansService.startBenchmarkRegeneration(
+          savedGoal,
+          nextBenchmarkDate,
+        );
+      return updated ?? savedGoal;
+    }
 
     const savedGoal = await this.goalRepository.save(goal);
 
@@ -241,6 +357,45 @@ export class GoalsService {
       await this.trainingPlansService.deletePlansForGoal(userId, id, manager);
 
       return { deleted: true, id };
+    });
+  }
+
+  async retry(id: string, userId: string): Promise<Goal> {
+    if (!UUID_PATTERN.test(id)) {
+      throw this.goalNotFound();
+    }
+
+    const goal = await this.findOne(id, userId);
+    if (!goal) {
+      throw this.goalNotFound();
+    }
+    if (goal.status !== 'plan_failed' && goal.status !== 'benchmark_failed') {
+      throw this.goalNotRetryable();
+    }
+
+    const generated =
+      goal.status === 'benchmark_failed'
+        ? await this.trainingPlansService.retryBenchmarkCycle(id, userId)
+        : await this.trainingPlansService.generatePlanAfterBenchmark(
+            id,
+            userId,
+          );
+    const refreshed = await this.findOne(id, userId);
+    return refreshed ?? generated ?? goal;
+  }
+
+  private goalNotFound(): NotFoundException {
+    return new NotFoundException({
+      code: 'GOAL_NOT_FOUND',
+      message: 'Meta não encontrada.',
+    });
+  }
+
+  private goalNotRetryable(): BadRequestException {
+    return new BadRequestException({
+      code: 'GOAL_NOT_RETRYABLE',
+      message:
+        'Esta Meta não está em um estado que permite tentar novamente agora.',
     });
   }
 
@@ -300,6 +455,8 @@ export class GoalsService {
       discipline: draft.discipline,
       currentProgress: draft.currentProgress,
       status: draft.status,
+      benchmarkDate: draft.benchmarkDate ?? null,
+      benchmarkBeforePlan: draft.benchmarkBeforePlan ?? false,
       runDays: draft.runDays,
       longRunDay: draft.longRunDay,
       daysPerWeek: draft.daysPerWeek,
@@ -335,7 +492,12 @@ export class GoalsService {
           : (goal?.startDate ?? null),
       discipline: pick('discipline', goal?.discipline ?? ''),
       currentProgress: pick('currentProgress', goal?.currentProgress ?? 0),
-      status: pick('status', goal?.status ?? 'active'),
+      status: goal?.status ?? 'active',
+      benchmarkDate:
+        source.benchmarkDate !== undefined
+          ? source.benchmarkDate
+          : (goal?.benchmarkDate ?? null),
+      benchmarkBeforePlan: goal?.benchmarkBeforePlan ?? false,
       threeKmTime: pick('threeKmTime', goal?.threeKmTime ?? 0),
       threeKmVerifiedAt: null,
       targetTime:
@@ -389,6 +551,37 @@ export class GoalsService {
       Math.ceil((target.getTime() - start.getTime()) / WEEK_MS),
       1,
     );
+  }
+
+  private isMinorAge(age?: number): boolean {
+    return age !== undefined && age < 12;
+  }
+
+  private async generateConservativePlanForSavedGoal(
+    savedGoal: Goal,
+  ): Promise<Goal> {
+    try {
+      const generated =
+        await this.trainingPlansService.generateConservativePlanForMinor(
+          savedGoal,
+        );
+      return generated ?? savedGoal;
+    } catch (err) {
+      console.error('Erro ao gerar plano conservador:', err);
+      savedGoal.status = 'plan_failed';
+      return this.goalRepository.save(savedGoal);
+    }
+  }
+
+  private async validateBenchmarkDateForUser(
+    userId: string,
+    raw: string | undefined | null,
+    targetDate: string,
+  ): Promise<string | null> {
+    const age = await this.athleteProfileService.getAge(userId);
+    if (this.isMinorAge(age)) return null;
+
+    return assertValidBenchmarkDate(raw, targetDate);
   }
 
   private normalizeOptionalDate(value?: string | null): string | null {

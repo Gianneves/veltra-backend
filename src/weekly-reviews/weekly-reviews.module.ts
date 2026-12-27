@@ -4,6 +4,7 @@ import { Activity } from 'src/activities/entities/activity.entity';
 import { AchievementsModule } from 'src/achievements/achievements.module';
 import { AiModule } from 'src/ai/ai.module';
 import { SessionModule } from 'src/auth/session.module';
+import { BodyMeasurementsModule } from 'src/body-measurements/body-measurements.module';
 import { CoachModule } from 'src/coach/coach.module';
 import { Goal } from 'src/goals/entities/goal.entity';
 import { HealthModule } from 'src/health/health.module';
@@ -30,6 +31,7 @@ import { WeeklyReviewsService } from './weekly-reviews.service';
     HealthModule,
     AchievementsModule,
     SessionModule,
+    BodyMeasurementsModule,
     CoachModule,
     StrengthWorkoutsModule,
   ],

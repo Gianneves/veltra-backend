@@ -124,6 +124,9 @@ function createService(options?: {
   const volumeAdjustment = {
     adjustForOvershoot: jest.fn(() => Promise.resolve()),
   };
+  const trainingPlans = {
+    generatePlanAfterBenchmark: jest.fn(() => Promise.resolve(null)),
+  };
 
   const service = new ActivityMatcherService(
     planRepository as any,
@@ -132,6 +135,7 @@ function createService(options?: {
     goalRepository as any,
     aiService as any,
     volumeAdjustment as any,
+    trainingPlans as any,
   );
 
   return {
@@ -142,6 +146,7 @@ function createService(options?: {
     goalRepository,
     aiService,
     volumeAdjustment,
+    trainingPlans,
   };
 }
 
@@ -756,6 +761,126 @@ describe('ActivityMatcherService', () => {
       } as TrainingPlan;
     }
 
+    it('aceita vínculo manual de corrida posterior em outro dia/semana na sessão pendente', async () => {
+      const session = benchmarkSession({ activityId: null, completed: false });
+      const plan = {
+        ...benchmarkPlan(session),
+        kind: 'benchmark',
+        createdAt: new Date('2026-09-15T10:00:00.000Z'),
+      } as TrainingPlan;
+      const activity = makeActivity({
+        user: { id: 'user-1' } as never,
+        start_date: new Date('2026-09-28T07:00:00.000Z'),
+        start_date_local: new Date(2026, 8, 28, 7, 0),
+        distance: 3000,
+        moving_time: 900,
+        laps: [],
+      });
+      const { service } = createService({ linkPlan: plan, activity });
+
+      const result = await service.linkActivityToSession(
+        'user-1',
+        'plan-1',
+        'session-benchmark',
+        'activity-1',
+      );
+
+      expect(result).toBe(session);
+      expect(session.completed).toBe(true);
+      expect(session.activityId).toBe('activity-1');
+      expect(session.matchMethod).toBe('manual');
+    });
+
+    it('recusa Atividade anterior à criação do plano pendente com ACTIVITY_BEFORE_BENCHMARK sem desvincular nem alterar a sessão', async () => {
+      const existingLinked = makeSession({
+        id: 'session-other',
+        planId: 'plan-previous',
+        activityId: 'activity-1',
+        matchMethod: 'auto',
+        completed: true,
+      });
+      const session = benchmarkSession({
+        activityId: null,
+        completed: false,
+        notes: 'Notas originais.',
+      });
+      const plan = {
+        ...benchmarkPlan(session),
+        kind: 'benchmark',
+        createdAt: new Date('2026-09-15T10:00:00.000Z'),
+      } as TrainingPlan;
+      const activity = makeActivity({
+        user: { id: 'user-1' } as never,
+        start_date: new Date('2026-09-14T07:00:00.000Z'),
+        start_date_local: new Date(2026, 8, 14, 7, 0),
+      });
+      const { service, sessionRepository } = createService({
+        linkPlan: plan,
+        sessions: [existingLinked],
+        activity,
+      });
+
+      const error = await service
+        .linkActivityToSession(
+          'user-1',
+          'plan-1',
+          'session-benchmark',
+          'activity-1',
+        )
+        .catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(BadRequestException);
+      expect((error as BadRequestException).getResponse()).toMatchObject({
+        code: 'ACTIVITY_BEFORE_BENCHMARK',
+      });
+      expect(sessionRepository.save).not.toHaveBeenCalled();
+      expect(existingLinked.activityId).toBe('activity-1');
+      expect(existingLinked.completed).toBe(true);
+      expect(session.activityId).toBeNull();
+      expect(session.completed).toBe(false);
+      expect(session.notes).toBe('Notas originais.');
+    });
+
+    it('ignora Atividade anterior à criação do plano pendente no pareamento automático/IA/backfill', async () => {
+      const session = benchmarkSession();
+      const plan = {
+        ...benchmarkPlan(session),
+        kind: 'benchmark',
+        createdAt: new Date('2026-09-15T10:00:00.000Z'),
+      } as TrainingPlan;
+      const activity = makeActivity({
+        user: { id: 'user-1' } as never,
+        name: 'Benchmark 3km',
+        start_date: new Date('2026-09-14T07:00:00.000Z'),
+        start_date_local: new Date(2026, 8, 14, 7, 0),
+        distance: 6500,
+        moving_time: 2400,
+        laps: [
+          { distance: 2000, moving_time: 600, elapsed_time: 600 },
+          { distance: 3000, moving_time: 900, elapsed_time: 900 },
+          { distance: 1500, moving_time: 825, elapsed_time: 825 },
+        ],
+      });
+      const { service, sessionRepository, aiService, trainingPlans } =
+        createService({
+          plans: [plan],
+          linkPlan: plan,
+          activity,
+          goal: { id: 'goal-1', userId: 'user-1' } as Goal,
+        });
+
+      const result = await service.matchActivity('user-1', activity);
+
+      expect(result).toMatchObject({
+        matched: false,
+        reason: 'nenhum candidato',
+      });
+      expect(session.completed).toBe(false);
+      expect(sessionRepository.save).not.toHaveBeenCalled();
+      expect(aiService.classifyActivityMatch).not.toHaveBeenCalled();
+      expect(trainingPlans.generatePlanAfterBenchmark).not.toHaveBeenCalled();
+    });
+
     it('extrai o trecho de 3 km ao vincular benchmark e grava o Benchmark verificado', async () => {
       const session = benchmarkSession();
       const plan = benchmarkPlan(session);
@@ -796,6 +921,265 @@ describe('ActivityMatcherService', () => {
       expect(goal.benchmarkRetryAt).toBeNull();
       expect(goalRepository.save).toHaveBeenCalledWith(goal);
       expect(sessionRepository.save).toHaveBeenCalledWith(session);
+    });
+
+    it('dispara a geração do Plano ao extrair o trecho de 3 km no plano pendente', async () => {
+      const session = benchmarkSession();
+      const plan = {
+        ...benchmarkPlan(session),
+        kind: 'benchmark',
+        createdAt: new Date('2026-09-14T10:00:00.000Z'),
+      } as TrainingPlan;
+      const goal = {
+        id: 'goal-1',
+        userId: 'user-1',
+        status: 'pending_benchmark',
+        threeKmTime: 0,
+        threeKmVerifiedAt: null,
+        benchmarkRetryAt: new Date('2026-09-15T10:00:00.000Z'),
+      } as Goal;
+      const activity = makeActivity({
+        user: { id: 'user-1' } as never,
+        start_date: new Date('2026-09-15T07:00:00.000Z'),
+        distance: 6500,
+        moving_time: 2400,
+        laps: [
+          { distance: 2000, moving_time: 600, elapsed_time: 600 },
+          { distance: 3000, moving_time: 900, elapsed_time: 900 },
+          { distance: 1500, moving_time: 825, elapsed_time: 825 },
+        ],
+      });
+      const { service, goalRepository, trainingPlans } = createService({
+        linkPlan: plan,
+        goal,
+        activity,
+      });
+
+      await service.linkActivityToSession(
+        'user-1',
+        'plan-1',
+        'session-benchmark',
+        'activity-1',
+      );
+
+      expect(goal.threeKmTime).toBe(900);
+      expect(goal.threeKmVerifiedAt).toBeInstanceOf(Date);
+      expect(goal.benchmarkRetryAt).toBeNull();
+      expect(goalRepository.save).toHaveBeenCalledWith(goal);
+      expect(trainingPlans.generatePlanAfterBenchmark).toHaveBeenCalledWith(
+        'goal-1',
+        'user-1',
+      );
+    });
+
+    it('sem trecho mantém o vínculo e o Benchmark anterior, grava benchmarkRetryAt e a nota sem gerar o Plano', async () => {
+      const session = benchmarkSession();
+      const plan = {
+        ...benchmarkPlan(session),
+        kind: 'benchmark',
+        createdAt: new Date('2026-09-14T10:00:00.000Z'),
+      } as TrainingPlan;
+      const goal = {
+        id: 'goal-1',
+        userId: 'user-1',
+        status: 'pending_benchmark',
+        threeKmTime: 1200,
+        threeKmVerifiedAt: new Date('2026-09-01T10:00:00.000Z'),
+        benchmarkRetryAt: null,
+      } as Goal;
+      const activity = makeActivity({
+        user: { id: 'user-1' } as never,
+        start_date: new Date('2026-09-15T07:00:00.000Z'),
+        distance: 8000,
+        moving_time: 3200,
+        laps: [],
+      });
+      const { service, goalRepository, trainingPlans } = createService({
+        linkPlan: plan,
+        goal,
+        activity,
+      });
+
+      await service.linkActivityToSession(
+        'user-1',
+        'plan-1',
+        'session-benchmark',
+        'activity-1',
+      );
+
+      expect(goal.threeKmTime).toBe(1200);
+      expect(goal.threeKmVerifiedAt).toEqual(
+        new Date('2026-09-01T10:00:00.000Z'),
+      );
+      expect(goal.benchmarkRetryAt).toBeInstanceOf(Date);
+      expect(goalRepository.save).toHaveBeenCalledWith(goal);
+      expect(session.completed).toBe(true);
+      expect(session.activityId).toBe('activity-1');
+      expect(session.notes).toContain(BENCHMARK_RETRY_NOTE);
+      expect(trainingPlans.generatePlanAfterBenchmark).not.toHaveBeenCalled();
+    });
+
+    it('nova Atividade corrigida pareia a mesma sessão sem criar outra Meta', async () => {
+      const session = benchmarkSession();
+      const plan = {
+        ...benchmarkPlan(session),
+        kind: 'benchmark',
+        createdAt: new Date('2026-09-14T10:00:00.000Z'),
+      } as TrainingPlan;
+      const goal = {
+        id: 'goal-1',
+        userId: 'user-1',
+        status: 'pending_benchmark',
+        threeKmTime: 1200,
+        threeKmVerifiedAt: null,
+        benchmarkRetryAt: null,
+      } as Goal;
+      const wrong = makeActivity({
+        id: 'activity-wrong',
+        user: { id: 'user-1' } as never,
+        start_date: new Date('2026-09-15T07:00:00.000Z'),
+        distance: 8000,
+        moving_time: 3200,
+        laps: [],
+      });
+      const corrected = makeActivity({
+        id: 'activity-fixed',
+        user: { id: 'user-1' } as never,
+        start_date: new Date('2026-09-16T07:00:00.000Z'),
+        distance: 6500,
+        moving_time: 2400,
+        laps: [
+          { distance: 2000, moving_time: 600, elapsed_time: 600 },
+          { distance: 3000, moving_time: 900, elapsed_time: 900 },
+          { distance: 1500, moving_time: 825, elapsed_time: 825 },
+        ],
+      });
+      const { service, activityRepository, trainingPlans } = createService({
+        linkPlan: plan,
+        goal,
+        activity: wrong,
+      });
+      activityRepository.findOne
+        .mockResolvedValueOnce(wrong)
+        .mockResolvedValueOnce(corrected);
+
+      await service.linkActivityToSession(
+        'user-1',
+        'plan-1',
+        'session-benchmark',
+        'activity-wrong',
+      );
+      await service.linkActivityToSession(
+        'user-1',
+        'plan-1',
+        'session-benchmark',
+        'activity-fixed',
+      );
+
+      expect(session.id).toBe('session-benchmark');
+      expect(session.planId).toBe('plan-1');
+      expect(session.activityId).toBe('activity-fixed');
+      expect(session.completed).toBe(true);
+      expect(goal.id).toBe('goal-1');
+      expect(goal.threeKmTime).toBe(900);
+      expect(goal.benchmarkRetryAt).toBeNull();
+      expect(trainingPlans.generatePlanAfterBenchmark).toHaveBeenCalledTimes(1);
+      expect(trainingPlans.generatePlanAfterBenchmark).toHaveBeenCalledWith(
+        'goal-1',
+        'user-1',
+      );
+    });
+
+    it('com a trava ocupada o pareamento manual devolve a sessão concluída sem erro', async () => {
+      const session = benchmarkSession();
+      const plan = {
+        ...benchmarkPlan(session),
+        kind: 'benchmark',
+        createdAt: new Date('2026-09-14T10:00:00.000Z'),
+      } as TrainingPlan;
+      const goal = {
+        id: 'goal-1',
+        userId: 'user-1',
+        status: 'pending_benchmark',
+        threeKmTime: 1200,
+        threeKmVerifiedAt: null,
+        benchmarkRetryAt: null,
+      } as Goal;
+      const activity = makeActivity({
+        user: { id: 'user-1' } as never,
+        start_date: new Date('2026-09-15T07:00:00.000Z'),
+        distance: 3000,
+        moving_time: 900,
+        laps: [],
+      });
+      const { service, trainingPlans } = createService({
+        linkPlan: plan,
+        goal,
+        activity,
+      });
+      trainingPlans.generatePlanAfterBenchmark.mockResolvedValue({
+        ...goal,
+        status: 'pending_benchmark',
+      } as Goal);
+
+      const result = await service.linkActivityToSession(
+        'user-1',
+        'plan-1',
+        'session-benchmark',
+        'activity-1',
+      );
+
+      expect(result).toBe(session);
+      expect(session.completed).toBe(true);
+      expect(session.activityId).toBe('activity-1');
+      expect(goal.threeKmTime).toBe(900);
+      expect(trainingPlans.generatePlanAfterBenchmark).toHaveBeenCalledWith(
+        'goal-1',
+        'user-1',
+      );
+    });
+
+    it('não dispara geração para sessão benchmark de plano legado', async () => {
+      const session = benchmarkSession();
+      const plan = {
+        ...benchmarkPlan(session),
+        kind: 'plan',
+        createdAt: new Date('2026-09-14T10:00:00.000Z'),
+      } as TrainingPlan;
+      const goal = {
+        id: 'goal-1',
+        userId: 'user-1',
+        status: 'active',
+        threeKmTime: 1200,
+        threeKmVerifiedAt: null,
+        benchmarkRetryAt: null,
+      } as Goal;
+      const activity = makeActivity({
+        user: { id: 'user-1' } as never,
+        start_date: new Date('2026-09-15T07:00:00.000Z'),
+        distance: 6500,
+        moving_time: 2400,
+        laps: [
+          { distance: 2000, moving_time: 600, elapsed_time: 600 },
+          { distance: 3000, moving_time: 900, elapsed_time: 900 },
+          { distance: 1500, moving_time: 825, elapsed_time: 825 },
+        ],
+      });
+      const { service, trainingPlans } = createService({
+        linkPlan: plan,
+        goal,
+        activity,
+      });
+
+      await service.linkActivityToSession(
+        'user-1',
+        'plan-1',
+        'session-benchmark',
+        'activity-1',
+      );
+
+      expect(goal.threeKmTime).toBe(900);
+      expect(trainingPlans.generatePlanAfterBenchmark).not.toHaveBeenCalled();
     });
 
     it('vincula benchmark pelo caminho automático e atualiza o Benchmark verificado', async () => {

@@ -6,9 +6,9 @@ import {
   type AiProviderName,
   type AiProviderRequest,
 } from './ai-provider';
-import { OpenAiProvider } from './openai-provider';
-import { CRITICAL_EVIDENCE_RULES } from './evidence-rules';
 import type { HealthRisk } from 'src/health-guidance/health-risk';
+import { CRITICAL_EVIDENCE_RULES } from './evidence-rules';
+import { EmbeddingProvider } from './embedding-provider';
 import {
   MAX_TOKENS_BY_TASK,
   hasHealthSignal,
@@ -268,11 +268,11 @@ export function parseActivityInsight(
 export class AiService {
   constructor(
     private readonly provider: AiProvider,
-    private readonly openAi: OpenAiProvider,
+    private readonly embeddingProvider: EmbeddingProvider,
   ) {}
 
   createEmbedding(text: string) {
-    return this.openAi.createEmbedding(text);
+    return this.embeddingProvider.embed(text);
   }
 
   isConfigured(): boolean {
@@ -460,8 +460,9 @@ ${CRITICAL_EVIDENCE_RULES}`,
         content: `Você é o Veltra Coach, treinador de corrida experiente. Analise a semana de treino do atleta e escreva o balanço semanal.
 Responda SOMENTE com JSON válido, sem markdown, no formato:
 {"overview":"...","wentWell":["..."],"toImprove":["..."],"goalLink":"...","proposals":[{"session":1,"changes":{"type":"easy","plannedDistance":5000,"plannedPace":380,"day":"Ter","notes":"..."},"reason":"..."}]}
-Regras: português do Brasil; "overview" com 2-3 frases resumindo a semana; "wentWell" com 2 a 4 itens curtos do que foi bem; "toImprove" com 1 a 3 itens práticos do que melhorar; "goalLink" com 1-2 frases ligando a semana à meta ativa, ou dizendo que não há meta ativa para comparar. Reconheça o que foi cumprido ou superado e seja honesto sobre o que faltou. Se "semCorrida" for true, diga que não houve corrida registrada na semana. Se "semSessaoDeCorrida" for true, diga que não havia o que comparar no plano. Cite a conquista da semana quando "conquistas" trouxer alguma. Respeite "limitePorIdade" e nunca proponha acima dele. Nunca faça diagnóstico médico; se houver "alertasDeSaude", seja cauteloso e recomende acompanhamento profissional quando indicado. Use apenas os dados do contexto e não invente números. As métricas "sessoesPlanejadas" e "sessoesConcluidas" incluem os Treinos de força da semana, além das Sessões de corrida; "treinosDeForca" traz esses Treinos de força (data, nome, concluido e exercícios com nome, séries, repetições e carga em kg) e serve apenas como contexto para comentário em texto: comente-os quando fizer sentido, mas nunca crie, altere ou proponha Treino de força.
-Propostas: use "proximasSemanas" do contexto e proponha no máximo 5 mudanças, uma por sessão [N] futura; nunca numere a semana avaliada, semanas passadas ou dias passados. O descanso aparece numerado para ativação; para transformar um treino em descanso, use a sessão do treino. Cada item tem "session" (número [N]), "changes" (só "type", "plannedDistance" em metros, "plannedPace" em segundos por km, "day" ou "notes") e "reason" curto em português. Se não houver mudança útil e segura, use "proposals": []. As Propostas continuam valendo somente para Sessões de corrida do plano.
+Regras: português do Brasil; "overview" com 2-3 frases resumindo a semana; "wentWell" com 2 a 4 itens curtos do que foi bem; "toImprove" com 1 a 3 itens práticos do que melhorar; "goalLink" com 1-2 frases ligando a semana à meta ativa, ou dizendo que não há meta ativa para comparar. Reconheça o que foi cumprido ou superado e seja honesto sobre o que faltou. Se "semCorrida" for true, diga que não houve corrida registrada na semana. Se "semSessaoDeCorrida" for true, diga que não havia o que comparar no plano. Cite a conquista da semana quando "conquistas" trouxer alguma. Respeite "limitePorIdade" e nunca proponha acima dele. Nunca faça diagnóstico médico; se houver "alertasDeSaude", seja cauteloso e recomende acompanhamento profissional quando indicado. Use apenas os dados do contexto e não invente números.
+Propostas: use "proximasSemanas" do contexto e proponha no máximo 5 mudanças, uma por sessão [N] futura; nunca numere a semana avaliada, semanas passadas ou dias passados. O descanso aparece numerado para ativação; para transformar um treino em descanso, use a sessão do treino. Cada item tem "session" (número [N]), "changes" (só "type", "plannedDistance" em metros, "plannedPace" em segundos por km, "day" ou "notes") e "reason" curto em português. Se não houver mudança útil e segura, use "proposals": [].
+${BODY_MEASUREMENTS_RULES}
 ${CRITICAL_EVIDENCE_RULES}`,
       },
       { role: 'user', content: context },

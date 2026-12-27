@@ -13,6 +13,7 @@ import { TrainingSession } from 'src/training-plans/entities/training-session.en
 import { User } from 'src/users/entities/user.entity';
 import { AiModule } from 'src/ai/ai.module';
 import { AuthModule } from 'src/auth/auth.module';
+import { BodyMeasurementsModule } from 'src/body-measurements/body-measurements.module';
 import { HealthModule } from 'src/health/health.module';
 import { HealthGuidanceModule } from 'src/health-guidance/health-guidance.module';
 import { StrengthWorkoutsModule } from 'src/strength-workouts/strength-workouts.module';
@@ -30,6 +31,7 @@ import { StrengthWorkoutsModule } from 'src/strength-workouts/strength-workouts.
     ]),
     AiModule,
     AuthModule,
+    BodyMeasurementsModule,
     HealthModule,
     HealthGuidanceModule,
     StrengthWorkoutsModule,

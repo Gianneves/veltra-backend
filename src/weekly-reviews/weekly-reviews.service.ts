@@ -19,6 +19,8 @@ import {
   MAX_COACH_PROPOSALS,
   type WeeklyReviewResult,
 } from 'src/ai/ai.service';
+import type { BodyMeasurementsSnapshot } from 'src/body-measurements/body-measurements-context';
+import { BodyMeasurementsService } from 'src/body-measurements/body-measurements.service';
 import {
   MALFORMED_PROPOSAL_MESSAGE,
   ProposalValidationService,
@@ -121,6 +123,7 @@ interface WeeklyReviewInput {
   nextWeeks: WeeklyReviewHashWeek[];
   recentActivitySummary: RecentActivitySummary;
   strengthWorkouts: StrengthWorkout[];
+  bodyMeasurements: BodyMeasurementsSnapshot | null;
 }
 
 interface WeeklyReviewRead {
@@ -152,6 +155,7 @@ export class WeeklyReviewsService {
     private readonly redis: RedisService,
     private readonly proposalValidationService: ProposalValidationService,
     private readonly strengthWorkoutsService: StrengthWorkoutsService,
+    private readonly bodyMeasurementsService: BodyMeasurementsService,
   ) {}
 
   async getForWeek(
@@ -724,6 +728,19 @@ export class WeeklyReviewsService {
         this.recentActivitiesFor(userId, now),
         strengthWorkoutsPromise,
       ]);
+    const [
+      profile,
+      achievementResult,
+      nextWeeks,
+      recentActivities,
+      bodyMeasurements,
+    ] = await Promise.all([
+      this.athleteProfileService.build(userId, goal ?? undefined),
+      this.achievementsService.getAchievements(userId),
+      this.nextWeeksFor(userId, window.weekStart, goal),
+      this.recentActivitiesFor(userId, now),
+      this.bodyMeasurementsService.getSnapshot(userId),
+    ]);
     const recentActivitySummary = buildRecentActivitySummary({
       activities: recentActivities,
       profile,
@@ -737,6 +754,7 @@ export class WeeklyReviewsService {
       nextWeeks,
       recentActivitySummary,
       strengthWorkouts: workouts,
+      bodyMeasurements,
     };
   }
 
@@ -811,6 +829,7 @@ export class WeeklyReviewsService {
       profile: input.profile,
       achievements: input.achievements,
       recentActivitySummary: input.recentActivitySummary,
+      bodyMeasurements: input.bodyMeasurements,
       nextWeeks: input.nextWeeks,
       strengthWorkouts: input.strengthWorkouts,
     });
@@ -909,6 +928,7 @@ export class WeeklyReviewsService {
         healthAlerts,
         achievements,
         recentActivitySummary: inputData.recentActivitySummary,
+        bodyMeasurements: inputData.bodyMeasurements,
         proposalTargets,
         strengthWorkouts,
       });
