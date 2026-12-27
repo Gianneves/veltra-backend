@@ -631,7 +631,7 @@ describe('GoalsService.assess', () => {
 
   it('cai no resumo fixo quando o coach está indisponível mantendo as verificações', async () => {
     const profile = makeProfile({
-      age: 30,
+      age: 12,
       level: 'novice',
       recentForm: makeRecentForm({ hasData: true, runsPerWeek: 2.4 }),
     });
@@ -645,9 +645,7 @@ describe('GoalsService.assess', () => {
     });
 
     expect(result.coachAvailable).toBe(false);
-    expect(result.summary).toBe(
-      'Não consegui analisar sua Meta agora. Apliquei as verificações de segurança; o teste de 3 km será criado e o Plano será gerado depois que você concluir e enviar essa corrida.',
-    );
+    expect(result.summary).toBe(GOAL_ASSESSMENT_FALLBACK_SUMMARY);
     expect(result.summary).not.toContain('base conservadora');
     expect(
       result.inconsistencies.some((item) => item.code === 'TRAINING_DAYS'),
