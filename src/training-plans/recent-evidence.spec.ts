@@ -303,7 +303,7 @@ describe('recent-evidence', () => {
     expect(extractBenchmarkThreeKm(invalidPace)).toBeNull();
   });
 
-  it('usa a redação de referência na nota de repetição', () => {
+  it('orienta repetir o teste de 3 km com a redação de referência na nota de repetição', () => {
     expect(BENCHMARK_RETRY_NOTE).toBe(
       'Não encontrei o trecho de 3 km na sua corrida. Registre a volta de 3 km e repita o teste de 3 km para eu gerar seu Plano.',
     );
