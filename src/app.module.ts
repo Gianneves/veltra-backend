@@ -20,7 +20,7 @@ import { StravaWebhookModule } from './strava-webhook/strava-webhook.module';
 import { HealthModule } from './health/health.module';
 import { HealthGuidanceModule } from './health-guidance/health-guidance.module';
 import { WeeklyReviewsModule } from './weekly-reviews/weekly-reviews.module';
-import { StrengthWorkoutsModule } from './strength-workouts/strength-workouts.module';
+import { BodyMeasurementsModule } from './body-measurements/body-measurements.module';
 
 @Module({
   imports: [
@@ -62,7 +62,7 @@ import { StrengthWorkoutsModule } from './strength-workouts/strength-workouts.mo
     HealthModule,
     WeeklyReviewsModule,
     CoachUpdatesModule,
-    StrengthWorkoutsModule,
+    BodyMeasurementsModule,
   ],
   controllers: [],
   providers: [

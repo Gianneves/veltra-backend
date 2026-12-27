@@ -2,18 +2,17 @@ import { BadRequestException } from '@nestjs/common';
 import type { AthleteProfile } from 'src/training-plans/athlete-profile.service';
 import { formatRaceTime } from 'src/training-plans/race-target';
 import {
-  assessBenchmarkConsistency,
   resolvePlanPaces,
-  resolveThreeKmEquivalent,
-  selectReferencePerformance,
   type RecentBestEffort,
 } from 'src/training-plans/recent-evidence';
 
 export const GOAL_ASSESSMENT_FALLBACK_SUMMARY =
-  'Não consegui analisar sua Meta agora. Apliquei as verificações de segurança e vou gerar o plano com uma base conservadora. Você pode tentar novamente mais tarde.';
+  'Não consegui analisar sua Meta agora. Apliquei as verificações de segurança; o teste de 3 km será criado e o Plano será gerado depois que você concluir e enviar essa corrida.';
+
+export const GOAL_ASSESSMENT_FALLBACK_SUMMARY_UNDER_12 =
+  'Não consegui analisar sua Meta agora. Apliquei as verificações de segurança e você pode salvar sua Meta normalmente. Como sua idade não permite o teste de 3 km, o Plano conservador será gerado direto.';
 
 export const ASSESSMENT_CODES = [
-  'BENCHMARK_INCONSISTENT',
   'RACE_TARGET_AGGRESSIVE',
   'RACE_TARGET_IMPROBABLE',
   'LONGEST_RUN_DECLARED',
@@ -199,37 +198,8 @@ export function evaluateGoalAssessment(input: {
   const runEfforts = recentBestEfforts.filter(
     (effort) => effort.source !== 'benchmark',
   );
-  const runReference = selectReferencePerformance(runEfforts);
-  const equivalent3Km = runReference
-    ? resolveThreeKmEquivalent(runReference.vdot)
-    : undefined;
 
   const inconsistencies: GoalInconsistency[] = [];
-
-  if (
-    !verifiedBenchmark &&
-    draft.threeKmTime &&
-    draft.threeKmTime > 0 &&
-    equivalent3Km !== undefined
-  ) {
-    const consistency = assessBenchmarkConsistency(
-      draft.threeKmTime,
-      equivalent3Km,
-    );
-    if (consistency.inconsistent) {
-      const conservativeTime = Math.round(equivalent3Km);
-      const benchmarkSessionSuffix =
-        profile.level === 'beginner' || profile.level === 'novice'
-          ? ' Se mantiver, a Sessão de benchmark da primeira semana vai confirmar sua capacidade real.'
-          : ' Se mantiver, o plano segue com o desempenho demonstrado nos seus Melhores tempos recentes.';
-      inconsistencies.push({
-        code: 'BENCHMARK_INCONSISTENT',
-        message: `Seu Benchmark de 3 km (${formatRaceTime(draft.threeKmTime)}) está mais rápido do que seus Melhores tempos recentes indicam (~${formatRaceTime(conservativeTime)}). Posso usar ${formatRaceTime(conservativeTime)} ou manter o seu tempo.${benchmarkSessionSuffix}`,
-        declared: { threeKmTime: draft.threeKmTime },
-        conservative: { threeKmTime: conservativeTime },
-      });
-    }
-  }
 
   let resolvedPaces = null as ReturnType<typeof resolvePlanPaces> | null;
   if (draft.targetTime && draft.targetTime > 0) {
@@ -360,10 +330,7 @@ export function evaluateGoalAssessment(input: {
   const evidence: GoalAssessmentEvidence = {
     recentBestEfforts,
     recentForm: profile.recentForm ?? null,
-    declaredBenchmark:
-      !verifiedBenchmark && draft.threeKmTime && draft.threeKmTime > 0
-        ? { timeSeconds: draft.threeKmTime }
-        : null,
+    declaredBenchmark: null,
     verifiedBenchmark,
     declaredLongestRun: declaredLongestDistance
       ? {
@@ -438,7 +405,7 @@ export function buildGoalAssessmentContext(input: {
       inicioCiclo: draft.startDate ?? null,
       distanciaProva: draft.discipline ?? null,
       tempoAlvoSegundos: draft.targetTime ?? null,
-      benchmark3KmSegundos: draft.threeKmTime ?? null,
+      benchmark3KmSegundos: null,
       benchmarkVerificadoEm: draft.threeKmVerifiedAt
         ? new Date(draft.threeKmVerifiedAt).toISOString()
         : null,

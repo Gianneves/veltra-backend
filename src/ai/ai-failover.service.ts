@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import {
   AiProvider,
   AiProviderUnavailableError,
+  PRIMARY_AI_PROVIDER,
   type AiProviderName,
   type AiProviderRequest,
   type AiProviderResult,
@@ -10,62 +11,82 @@ import { AiProviderStateService } from './ai-provider-state.service';
 import { DeepSeekProvider } from './deepseek-provider';
 import type { AiTier, ModelDecision } from './model-router';
 import { OpenAiProvider } from './openai-provider';
+import { OpenCodeGoProvider } from './opencode-go-provider';
 
-const PRIMARY: AiProviderName = 'openai';
 const SECONDARY: AiProviderName = 'deepseek';
-const SWITCH_STATUS = [401, 402, 403, 429];
 
-interface ProviderRoute {
-  marker: { until: number } | null;
-  secondary: boolean;
+interface ProviderEntry {
+  name: AiProviderName;
+  provider: AiProvider;
 }
 
 @Injectable()
 export class AiFailoverService extends AiProvider {
   constructor(
-    private readonly primary: OpenAiProvider,
-    private readonly secondary: DeepSeekProvider,
+    private readonly openCodeGo: OpenCodeGoProvider,
+    private readonly deepSeek: DeepSeekProvider,
+    private readonly openAi: OpenAiProvider,
     private readonly state: AiProviderStateService,
   ) {
     super();
   }
 
   decide(request: AiProviderRequest): ModelDecision {
-    return this.primary.decide(request);
+    const entry =
+      this.chain().find((item) => item.provider.isConfigured()) ??
+      this.chain()[0];
+    return entry.provider.decide(request);
   }
 
   canEscalate(provider: AiProviderName): boolean {
-    const target: AiProvider =
-      provider === PRIMARY ? this.primary : this.secondary;
-    return target.canEscalate(provider);
+    const entry = this.chain().find((item) => item.name === provider);
+    return entry ? entry.provider.canEscalate(provider) : false;
   }
 
   isConfigured(): boolean {
-    return this.primary.isConfigured() || this.secondary.isConfigured();
+    return this.chain().some((entry) => entry.provider.isConfigured());
   }
 
   async complete(
     request: AiProviderRequest,
     tier: AiTier,
   ): Promise<AiProviderResult> {
-    const route = await this.route();
-    if (route.secondary) {
-      return this.runSecondary(() => this.secondary.complete(request, tier));
+    const { candidates, marker } = await this.candidates();
+    if (candidates.length === 0) {
+      throw new AiProviderUnavailableError(PRIMARY_AI_PROVIDER, 'transport');
     }
 
-    try {
-      const result = await this.primary.complete(request, tier);
-      if (!result.text.trim() && this.secondary.isConfigured()) {
-        throw new AiProviderUnavailableError(PRIMARY, 'empty');
+    for (let index = 0; index < candidates.length; index++) {
+      const entry = candidates[index];
+      const isPrimary = entry.name === PRIMARY_AI_PROVIDER;
+      const hasNext = index < candidates.length - 1;
+
+      try {
+        const result = await entry.provider.complete(request, tier);
+        if (!result.text.trim() && hasNext) {
+          throw new AiProviderUnavailableError(entry.name, 'empty');
+        }
+        if (isPrimary && marker) await this.state.clearPrimaryDown();
+        return result;
+      } catch (err) {
+        const switchable = this.switchesOn(err);
+
+        if (isPrimary) {
+          if (hasNext && switchable) {
+            await this.state.markPrimaryDown();
+            continue;
+          }
+          throw err;
+        }
+
+        if (hasNext && switchable) continue;
+
+        await this.state.clearPrimaryDown();
+        throw err;
       }
-      if (route.marker) await this.state.clearPrimaryDown();
-      return result;
-    } catch (err) {
-      if (!this.secondary.isConfigured() || !this.switchesOn(err)) throw err;
-
-      await this.state.markPrimaryDown();
-      return this.runSecondary(() => this.secondary.complete(request, tier));
     }
+
+    throw new AiProviderUnavailableError(PRIMARY_AI_PROVIDER, 'transport');
   }
 
   async stream(
@@ -73,59 +94,77 @@ export class AiFailoverService extends AiProvider {
     tier: AiTier,
     onToken: (token: string) => void,
   ): Promise<AiProviderResult> {
-    const route = await this.route();
-    if (route.secondary) {
-      return this.runSecondary(() =>
-        this.secondary.stream(request, tier, onToken),
-      );
+    const { candidates, marker } = await this.candidates();
+    if (candidates.length === 0) {
+      throw new AiProviderUnavailableError(PRIMARY_AI_PROVIDER, 'transport');
     }
 
-    let emitted = false;
-    try {
-      const result = await this.primary.stream(request, tier, (token) => {
-        emitted = true;
-        onToken(token);
-      });
-      if (route.marker) await this.state.clearPrimaryDown();
-      return result;
-    } catch (err) {
-      if (!this.secondary.isConfigured() || !this.switchesOn(err)) throw err;
+    for (let index = 0; index < candidates.length; index++) {
+      const entry = candidates[index];
+      const isPrimary = entry.name === PRIMARY_AI_PROVIDER;
+      const hasNext = index < candidates.length - 1;
+      let emitted = false;
 
-      await this.state.markPrimaryDown();
-      if (emitted) throw err;
+      try {
+        const result = await entry.provider.stream(request, tier, (token) => {
+          emitted = true;
+          onToken(token);
+        });
+        if (isPrimary && marker) await this.state.clearPrimaryDown();
+        return result;
+      } catch (err) {
+        const switchable = this.switchesOn(err);
 
-      return this.runSecondary(() =>
-        this.secondary.stream(request, tier, onToken),
-      );
+        if (isPrimary) {
+          if (hasNext && switchable) {
+            await this.state.markPrimaryDown();
+            if (emitted) throw err;
+            continue;
+          }
+          throw err;
+        }
+
+        if (hasNext && switchable && !emitted) continue;
+
+        await this.state.clearPrimaryDown();
+        throw err;
+      }
     }
+
+    throw new AiProviderUnavailableError(PRIMARY_AI_PROVIDER, 'transport');
   }
 
-  private async route(): Promise<ProviderRoute> {
-    if (!this.primary.isConfigured()) {
-      return { marker: null, secondary: true };
-    }
-    if (!this.secondary.isConfigured()) {
-      return { marker: null, secondary: false };
-    }
+  private chain(): ProviderEntry[] {
+    return [
+      { name: PRIMARY_AI_PROVIDER, provider: this.openCodeGo },
+      { name: SECONDARY, provider: this.deepSeek },
+      { name: 'openai', provider: this.openAi },
+    ];
+  }
 
+  private async candidates(): Promise<{
+    candidates: ProviderEntry[];
+    marker: { until: number } | null;
+  }> {
+    const configured = this.chain().filter((entry) =>
+      entry.provider.isConfigured(),
+    );
+    const primaryConfigured = configured.some(
+      (entry) => entry.name === PRIMARY_AI_PROVIDER,
+    );
+    const hasFallback = configured.some(
+      (entry) => entry.name !== PRIMARY_AI_PROVIDER,
+    );
     const marker = await this.state.primaryDown();
+    const markedDown = marker !== null && marker.until > Date.now();
+    const skipPrimary = primaryConfigured && hasFallback && markedDown;
+
     return {
+      candidates: configured.filter(
+        (entry) => !(skipPrimary && entry.name === PRIMARY_AI_PROVIDER),
+      ),
       marker,
-      secondary: marker !== null && marker.until > Date.now(),
     };
-  }
-
-  private async runSecondary<T>(call: () => Promise<T>): Promise<T> {
-    if (!this.secondary.isConfigured()) {
-      throw new AiProviderUnavailableError(SECONDARY, 'transport');
-    }
-
-    try {
-      return await call();
-    } catch (err) {
-      await this.state.clearPrimaryDown();
-      throw err;
-    }
   }
 
   private switchesOn(err: unknown): boolean {
@@ -135,7 +174,7 @@ export class AiFailoverService extends AiProvider {
     if (err.reason === 'empty') return true;
 
     if (err.reason === 'http' && err.status !== undefined) {
-      return SWITCH_STATUS.includes(err.status) || err.status >= 500;
+      return [401, 402, 403, 429].includes(err.status) || err.status >= 500;
     }
 
     return false;

@@ -1,4 +1,9 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  Inject,
+  Injectable,
+  forwardRef,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { Activity } from 'src/activities/entities/activity.entity';
@@ -6,6 +11,7 @@ import { Goal } from 'src/goals/entities/goal.entity';
 import { AiService } from 'src/ai/ai.service';
 import { TrainingPlan } from './entities/training-plan.entity';
 import { TrainingSession } from './entities/training-session.entity';
+import { TrainingPlansService } from './training-plans.service';
 import { VolumeAdjustmentService } from './volume-adjustment.service';
 import { clearSessionMatchState } from './training-session-state';
 import {
@@ -58,6 +64,8 @@ const MISMATCH_CAP = 0.35;
 
 const REST_SESSION_MESSAGE =
   'Sessão de descanso não recebe atividade. Escolha um treino da semana para vincular a corrida. Nada foi alterado.';
+const ACTIVITY_BEFORE_BENCHMARK_MESSAGE =
+  'Esta atividade é anterior à criação da Sessão de benchmark. Escolha uma corrida feita depois que a sessão foi gerada.';
 
 @Injectable()
 export class ActivityMatcherService {
@@ -72,6 +80,8 @@ export class ActivityMatcherService {
     private readonly goalRepository: Repository<Goal>,
     private readonly aiService: AiService,
     private readonly volumeAdjustment: VolumeAdjustmentService,
+    @Inject(forwardRef(() => TrainingPlansService))
+    private readonly trainingPlans: TrainingPlansService,
   ) {}
 
   buildFeatures(activity: Activity): ActivityFeatures {
@@ -175,6 +185,8 @@ export class ActivityMatcherService {
     );
 
     for (const plan of plans) {
+      if (this.isActivityBeforeBenchmarkPlan(activity, plan)) continue;
+
       for (const session of plan.sessions ?? []) {
         if (session.type === 'rest') continue;
         if (alreadyLinked.has(session.id)) continue;
@@ -312,10 +324,30 @@ export class ActivityMatcherService {
       });
     }
 
+    if (this.isActivityBeforeBenchmarkPlan(activity, plan)) {
+      throw new BadRequestException({
+        code: 'ACTIVITY_BEFORE_BENCHMARK',
+        message: ACTIVITY_BEFORE_BENCHMARK_MESSAGE,
+      });
+    }
+
     await this.unlinkSessionsForActivity(activity.id, userId);
     await this.linkSession(activity, session, 'manual', null, userId);
 
     return session;
+  }
+
+  private isActivityBeforeBenchmarkPlan(
+    activity: Activity,
+    plan: Pick<TrainingPlan, 'kind' | 'createdAt'>,
+  ): boolean {
+    if (plan.kind !== 'benchmark' || !plan.createdAt) return false;
+    if (!activity.start_date) return false;
+
+    return (
+      new Date(activity.start_date).getTime() <
+      new Date(plan.createdAt).getTime()
+    );
   }
 
   private async linkSession(
@@ -405,6 +437,10 @@ export class ActivityMatcherService {
           .replace(/\s+/g, ' ')
           .trim();
         await this.sessionRepository.save(item);
+      }
+
+      if (plan?.kind === 'benchmark') {
+        await this.trainingPlans.generatePlanAfterBenchmark(goal.id, userId);
       }
       return;
     }

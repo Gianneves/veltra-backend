@@ -14,6 +14,7 @@ import { TrainingPlansService } from './training-plans.service';
 import { UpdateTrainingSessionDto } from './dto/update-training-session.dto';
 import { BatchUpdateSessionsDto } from './dto/batch-update-sessions.dto';
 import { DecideCalibrationDto } from './dto/decide-calibration.dto';
+import { RegeneratePlanDto } from './dto/regenerate-plan.dto';
 import { AuthSessionService } from 'src/auth/auth-session.service';
 
 @Controller('training-plans')
@@ -48,9 +49,12 @@ export class TrainingPlansController {
   }
 
   @Post('regenerate')
-  async regenerate(@Req() req: Request) {
+  async regenerate(@Body() data: RegeneratePlanDto, @Req() req: Request) {
     const userId = await this.sessionService.resolveUserId(req);
-    return this.trainingPlansService.regenerateForUser(userId);
+    return this.trainingPlansService.regenerateForUser(
+      userId,
+      data?.benchmarkDate,
+    );
   }
 
   @Get('calibration')
