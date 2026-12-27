@@ -474,8 +474,8 @@ describe('CoachUpdatesService', () => {
 
   it('reutiliza a canonicalização do Balanço sem mudar o hash de insumo', () => {
     const input = {
-      weekStart: new Date(2026, 10, 30),
-      weekEnd: new Date(2026, 11, 7),
+      weekStart: new Date('2026-11-30T00:00:00.000Z'),
+      weekEnd: new Date('2026-12-07T00:00:00.000Z'),
       plan: {
         id: PLAN_ID,
         weekStart: WEEK_START,
@@ -483,7 +483,9 @@ describe('CoachUpdatesService', () => {
         coachNotes: 'Semana de base',
       },
       sessions: [baseSession()],
-      activities: [baseActivity()],
+      activities: [
+        baseActivity({ start_date: new Date('2026-12-01T10:00:00.000Z') }),
+      ],
       goal: null,
       profile: {
         level: 'intermediate',
@@ -495,7 +497,7 @@ describe('CoachUpdatesService', () => {
     } as unknown as WeeklyReviewHashInput;
 
     expect(buildWeeklyReviewInputHash(input)).toBe(
-      '88bbef494203f28697d27f98219ccd5fb28d0c9d21314217af0298eaabe42473',
+      'a3f3952a90c0bff5f794fe0caca3fff2d4b1eddff6da5298535db69288e01024',
     );
   });
 
