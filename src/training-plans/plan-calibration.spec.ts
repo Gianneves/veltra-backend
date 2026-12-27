@@ -199,6 +199,95 @@ describe('plan-calibration helper', () => {
     );
   });
 
+  it('exige duas sessões não-descanso concluídas na semana 1 para plano novo', () => {
+    const benchmarkOnly = [
+      session('bench', { type: 'benchmark', completed: true }),
+      session('rest', { type: 'rest', completed: true }),
+    ];
+    expect(
+      hasCalibrationEvidence(benchmarkOnly, { benchmarkBeforePlan: true }),
+    ).toBe(false);
+
+    const oneSession = [
+      session('s1', { type: 'easy', completed: true }),
+      session('rest', { type: 'rest', completed: true }),
+    ];
+    expect(
+      hasCalibrationEvidence(oneSession, { benchmarkBeforePlan: true }),
+    ).toBe(false);
+
+    const twoSessions = [
+      session('s1', { type: 'easy', completed: true }),
+      session('s2', { type: 'interval', completed: true }),
+      session('rest', { type: 'rest', completed: true }),
+    ];
+    expect(
+      hasCalibrationEvidence(twoSessions, { benchmarkBeforePlan: true }),
+    ).toBe(true);
+    expect(
+      buildCalibrationMissingEvidence(twoSessions, {
+        benchmarkBeforePlan: true,
+      }),
+    ).toEqual({
+      benchmarkCompleted: true,
+      completedSessions: 2,
+      requiredSessions: 2,
+    });
+  });
+
+  it('mantém a regra F07 para plano legado', () => {
+    const benchmarkOnly = [
+      session('bench', { type: 'benchmark', completed: true }),
+      session('rest', { type: 'rest', completed: true }),
+    ];
+    expect(
+      hasCalibrationEvidence(benchmarkOnly, { benchmarkBeforePlan: false }),
+    ).toBe(true);
+    expect(
+      buildCalibrationMissingEvidence(benchmarkOnly, {
+        benchmarkBeforePlan: false,
+      }),
+    ).toEqual({
+      benchmarkCompleted: true,
+      completedSessions: 1,
+      requiredSessions: 2,
+    });
+
+    const oneSession = [session('s1', { type: 'easy', completed: true })];
+    expect(
+      hasCalibrationEvidence(oneSession, { benchmarkBeforePlan: false }),
+    ).toBe(false);
+    expect(
+      buildCalibrationMissingEvidence(oneSession, {
+        benchmarkBeforePlan: false,
+      }),
+    ).toEqual({
+      benchmarkCompleted: false,
+      completedSessions: 1,
+      requiredSessions: 2,
+    });
+  });
+
+  it('devolve missingEvidence com benchmarkCompleted verdadeiro no plano novo', () => {
+    expect(
+      buildCalibrationMissingEvidence([], { benchmarkBeforePlan: true }),
+    ).toEqual({
+      benchmarkCompleted: true,
+      completedSessions: 0,
+      requiredSessions: 2,
+    });
+    expect(
+      buildCalibrationMissingEvidence(
+        [session('s1', { type: 'easy', completed: true })],
+        { benchmarkBeforePlan: true },
+      ),
+    ).toEqual({
+      benchmarkCompleted: true,
+      completedSessions: 1,
+      requiredSessions: 2,
+    });
+  });
+
   it('monta diff de paces, volume, longão e qualidade preservando dia e tipo', () => {
     const beforePaces: PlanCalibrationPaces = {
       easy: 380,

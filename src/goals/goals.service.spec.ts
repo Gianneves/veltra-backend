@@ -507,6 +507,11 @@ function goalSetup(profile: AthleteProfile, existingGoal?: Goal) {
     regenerateFromGoal: jest.fn(() => Promise.resolve({ plans: [] })),
     startBenchmarkCycle: jest.fn(() => Promise.resolve(null)),
     generatePlanAfterBenchmark: jest.fn(() => Promise.resolve(null)),
+    generateConservativePlanForMinor: jest.fn((goal: Goal) => {
+      goal.status = 'active';
+      goal.benchmarkBeforePlan = true;
+      return Promise.resolve(goal);
+    }),
     reschedulePendingBenchmark: jest.fn((goal: Goal, benchmarkDate: string) => {
       goal.benchmarkDate = benchmarkDate;
       return Promise.resolve(null);
@@ -869,6 +874,144 @@ describe('GoalsService.create e update com Avaliação', () => {
     );
     expect(trainingPlansService.regenerateFromGoal).not.toHaveBeenCalled();
     expect(trainingPlansService.deletePlansForGoal).not.toHaveBeenCalled();
+  });
+
+  it('cria Meta abaixo de 12 anos sem exigir benchmarkDate e gera Plano conservador direto com benchmarkBeforePlan verdadeiro', async () => {
+    const {
+      service,
+      goalRepository,
+      trainingPlansService,
+      athleteProfileService,
+    } = goalSetup(makeProfile());
+    athleteProfileService.getAge.mockResolvedValue(11);
+
+    const saved = await service.create(
+      {
+        ...baseGoalDto,
+        benchmarkDate: undefined,
+      },
+      'user-1',
+    );
+
+    expect(saved.status).toBe('active');
+    expect(saved.benchmarkBeforePlan).toBe(true);
+    expect(saved.benchmarkDate).toBeNull();
+    expect(goalRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: 'active',
+        benchmarkBeforePlan: true,
+        benchmarkDate: null,
+      }),
+    );
+    expect(
+      trainingPlansService.generateConservativePlanForMinor,
+    ).toHaveBeenCalledWith(expect.objectContaining({ id: 'goal-new' }));
+    expect(trainingPlansService.startBenchmarkCycle).not.toHaveBeenCalled();
+    expect(trainingPlansService.regenerateFromGoal).not.toHaveBeenCalled();
+  });
+
+  it('ignora benchmarkDate inválido na criação e na edição abaixo de 12 anos', async () => {
+    const createdSetup = goalSetup(makeProfile());
+    createdSetup.athleteProfileService.getAge.mockResolvedValue(11);
+
+    const created = await createdSetup.service.create(
+      {
+        ...baseGoalDto,
+        benchmarkDate: 'data-invalida',
+      },
+      'user-1',
+    );
+
+    expect(created.status).toBe('active');
+    expect(created.benchmarkBeforePlan).toBe(true);
+    expect(created.benchmarkDate).toBeNull();
+    expect(
+      createdSetup.trainingPlansService.generateConservativePlanForMinor,
+    ).toHaveBeenCalledTimes(1);
+    expect(
+      createdSetup.trainingPlansService.startBenchmarkCycle,
+    ).not.toHaveBeenCalled();
+
+    const existing = {
+      id: 'goal-1',
+      userId: 'user-1',
+      title: 'Meta',
+      targetDistance: 10000,
+      targetDate: '2027-02-20T12:00:00.000Z',
+      discipline: 'Rua',
+      currentProgress: 0,
+      status: 'active',
+      benchmarkDate: null,
+      benchmarkBeforePlan: false,
+      threeKmTime: 0,
+      milestones: [],
+    } as Goal;
+    const updatedSetup = goalSetup(makeProfile(), existing);
+    updatedSetup.athleteProfileService.getAge.mockResolvedValue(11);
+
+    const updated = await updatedSetup.service.update('goal-1', 'user-1', {
+      benchmarkDate: '2027-02-99',
+      title: 'Meta menor',
+    });
+
+    expect(updated?.title).toBe('Meta menor');
+    expect(updated?.status).toBe('active');
+    expect(updated?.benchmarkBeforePlan).toBe(true);
+    expect(updated?.benchmarkDate).toBeNull();
+    expect(updatedSetup.goalRepository.save).toHaveBeenCalledTimes(1);
+    expect(
+      updatedSetup.trainingPlansService.generateConservativePlanForMinor,
+    ).toHaveBeenCalledTimes(1);
+    expect(
+      updatedSetup.trainingPlansService.startBenchmarkRegeneration,
+    ).not.toHaveBeenCalled();
+    expect(
+      updatedSetup.trainingPlansService.regenerateFromGoal,
+    ).not.toHaveBeenCalled();
+  });
+
+  it('persiste plan_failed quando a geração conservadora abaixo de 12 anos falha e o retry regenera', async () => {
+    const validId = '11111111-1111-4111-8111-111111111111';
+    const setup = goalSetup(makeProfile());
+    setup.athleteProfileService.getAge.mockResolvedValue(11);
+    setup.trainingPlansService.generateConservativePlanForMinor.mockRejectedValueOnce(
+      new Error('falha conservadora'),
+    );
+    const consoleError = jest
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
+    try {
+      const saved = await setup.service.create(
+        {
+          ...baseGoalDto,
+          benchmarkDate: undefined,
+        },
+        'user-1',
+      );
+
+      expect(saved.status).toBe('plan_failed');
+      expect(setup.goalRepository.save).toHaveBeenLastCalledWith(
+        expect.objectContaining({ status: 'plan_failed' }),
+      );
+
+      saved.id = validId;
+      setup.goalRepository.findOne.mockResolvedValue(saved);
+      setup.trainingPlansService.generatePlanAfterBenchmark.mockImplementation(
+        () => {
+          saved.status = 'active';
+          return Promise.resolve(saved);
+        },
+      );
+
+      const retried = await setup.service.retry(validId, 'user-1');
+
+      expect(
+        setup.trainingPlansService.generatePlanAfterBenchmark,
+      ).toHaveBeenCalledWith(validId, 'user-1');
+      expect(retried?.status).toBe('active');
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 
   it('persiste benchmark_failed ao falhar o plano pendente sem perder a Meta', async () => {
