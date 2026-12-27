@@ -1,6 +1,7 @@
 import {
   Controller,
   Get,
+  HttpCode,
   Post,
   Put,
   Body,
@@ -54,6 +55,13 @@ export class GoalsController {
   ) {
     const userId = await this.sessionService.resolveUserId(req);
     return this.goalsService.update(id, userId, updateGoalDto);
+  }
+
+  @Post(':id/retry')
+  @HttpCode(200)
+  async retry(@Param('id') id: string, @Req() req: Request) {
+    const userId = await this.sessionService.resolveUserId(req);
+    return this.goalsService.retry(id, userId);
   }
 
   @Delete(':id')

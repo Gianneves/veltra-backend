@@ -1,7 +1,9 @@
 import {
   BadRequestException,
+  Inject,
   Injectable,
   NotFoundException,
+  forwardRef,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import {
@@ -12,6 +14,7 @@ import {
   In,
   IsNull,
   MoreThanOrEqual,
+  Not,
   Repository,
 } from 'typeorm';
 import { TrainingPlan } from './entities/training-plan.entity';
@@ -115,6 +118,15 @@ interface PaceSet extends PlanReviewPaces {
   rep: number;
 }
 
+interface GeneratedPlanWeeks {
+  plans: TrainingPlan[];
+  summaries: PlanReviewWeek[];
+  paces: PaceSet;
+  assessment?: RaceTargetAssessment;
+  targetNote?: string;
+  patternNote?: string;
+}
+
 type SessionRole =
   | 'long'
   | 'quality1'
@@ -181,6 +193,7 @@ export class TrainingPlansService {
     private readonly athleteProfileService: AthleteProfileService,
     private readonly aiService: AiService,
     private readonly aiProviderState: AiProviderStateService,
+    @Inject(forwardRef(() => ActivityMatcherService))
     private readonly activityMatcher: ActivityMatcherService,
     private readonly dataSource: DataSource,
     @InjectRepository(PlanCalibration)
@@ -739,6 +752,230 @@ export class TrainingPlansService {
       new Date(),
       { recentOnly: true },
     );
+
+    const generated = await this.buildAndSavePlanWeeks(goal, profile, {
+      startDate,
+      includeWeekOneBenchmark: true,
+    });
+
+    this.schedulePostGenerationEffects(goal, profile, generated, startWeek);
+
+    return { plans: generated.plans };
+  }
+
+  async generatePlanAfterBenchmark(
+    goalId: string,
+    userId: string,
+    now: Date = new Date(),
+  ): Promise<Goal | null> {
+    const lock = await this.acquireCycleLock(goalId);
+    if (lock === 'busy') {
+      return this.goalRepository.findOne({ where: { id: goalId, userId } });
+    }
+
+    try {
+      const goal = await this.goalRepository.findOne({
+        where: { id: goalId, userId },
+      });
+      if (!goal) return null;
+      if (
+        goal.status !== 'pending_benchmark' &&
+        goal.status !== 'plan_failed'
+      ) {
+        return goal;
+      }
+
+      return await this.generatePlanForVerifiedBenchmark(goal, now);
+    } finally {
+      if (lock === 'acquired') await this.releaseCycleLock(goalId);
+    }
+  }
+
+  private async generatePlanForVerifiedBenchmark(
+    goal: Goal,
+    now: Date,
+  ): Promise<Goal> {
+    const createdPlans: TrainingPlan[] = [];
+    let profile: AthleteProfile;
+    let generated: GeneratedPlanWeeks;
+    let startDate: Date;
+
+    try {
+      startDate = await this.resolvePostBenchmarkStartDate(goal, now);
+      profile = await this.athleteProfileService.build(goal.userId, goal, now, {
+        recentOnly: true,
+      });
+      const previousPlans = await this.planRepository.find({
+        where: {
+          userId: goal.userId,
+          goalId: goal.id,
+          kind: 'plan',
+          supersededAt: IsNull(),
+        },
+      });
+      const pendingPlan = await this.findPendingBenchmarkPlan(
+        goal.userId,
+        goal.id,
+      );
+
+      generated = await this.buildAndSavePlanWeeks(goal, profile, {
+        startDate,
+        includeWeekOneBenchmark: false,
+        onPlanSaved: (plan) => createdPlans.push(plan),
+      });
+
+      await this.finalizePlanAfterBenchmark(
+        goal,
+        previousPlans,
+        pendingPlan,
+        now,
+      );
+    } catch (err) {
+      console.error('Erro ao gerar Plano após Sessão de benchmark:', err);
+      await this.failPlanGeneration(goal, createdPlans);
+      goal.status = 'plan_failed';
+      return goal;
+    }
+
+    goal.status = 'active';
+    this.schedulePostGenerationEffects(
+      goal,
+      profile,
+      generated,
+      this.getWeekStart(startDate),
+    );
+
+    return goal;
+  }
+
+  private async resolvePostBenchmarkStartDate(
+    goal: Goal,
+    now: Date,
+  ): Promise<Date> {
+    const currentWeek = this.getWeekStart(now);
+    if (goal.startDate) {
+      const date = new Date(goal.startDate);
+      if (!Number.isNaN(date.getTime())) {
+        const startWeek = this.getWeekStart(date);
+        if (startWeek.getTime() >= currentWeek.getTime()) return startWeek;
+      }
+    }
+
+    const completed = await this.hasCompletedSessionsInWeek(
+      goal.userId,
+      currentWeek,
+    );
+    return completed ? this.nextMonday(now) : currentWeek;
+  }
+
+  private async hasCompletedSessionsInWeek(
+    userId: string,
+    weekStart: Date,
+  ): Promise<boolean> {
+    const plans = await this.planRepository.find({
+      where: { userId, weekStart: weekStart.toISOString() },
+      relations: ['sessions'],
+    });
+
+    return plans.some((plan) =>
+      (plan.sessions ?? []).some((session) => session.completed),
+    );
+  }
+
+  private async finalizePlanAfterBenchmark(
+    goal: Goal,
+    previousPlans: TrainingPlan[],
+    pendingPlan: TrainingPlan | null,
+    now: Date,
+  ): Promise<void> {
+    await this.dataSource.transaction(async (manager) => {
+      const previousIds = previousPlans
+        .map((plan) => plan.id)
+        .filter((id) => !!id);
+      if (previousIds.length > 0) {
+        await manager
+          .getRepository(TrainingPlan)
+          .update({ id: In(previousIds) }, { supersededAt: now });
+      }
+
+      await manager
+        .getRepository(Goal)
+        .update(
+          { userId: goal.userId, status: 'active', id: Not(goal.id) },
+          { status: 'superseded' },
+        );
+
+      if (pendingPlan) {
+        await manager
+          .getRepository(TrainingSession)
+          .delete({ planId: pendingPlan.id });
+        await manager
+          .getRepository(TrainingPlan)
+          .delete({ id: pendingPlan.id });
+      }
+
+      await manager
+        .getRepository(Goal)
+        .update({ id: goal.id, userId: goal.userId }, { status: 'active' });
+    });
+  }
+
+  private async failPlanGeneration(
+    goal: Goal,
+    createdPlans: TrainingPlan[],
+  ): Promise<void> {
+    await this.dataSource.transaction(async (manager) => {
+      const createdIds = createdPlans
+        .map((plan) => plan.id)
+        .filter((id) => !!id);
+      if (createdIds.length > 0) {
+        await manager
+          .getRepository(TrainingSession)
+          .delete({ planId: In(createdIds) });
+        await manager
+          .getRepository(TrainingPlan)
+          .delete({ id: In(createdIds) });
+      }
+
+      await manager
+        .getRepository(Goal)
+        .update(
+          { id: goal.id, userId: goal.userId },
+          { status: 'plan_failed' },
+        );
+    });
+  }
+
+  private schedulePostGenerationEffects(
+    goal: Goal,
+    profile: AthleteProfile,
+    generated: GeneratedPlanWeeks,
+    startWeek: Date,
+  ): void {
+    this.enrichPlanWithAi(
+      goal,
+      profile,
+      generated.paces,
+      generated.plans,
+      generated.summaries,
+      generated.assessment,
+      generated.targetNote,
+      generated.patternNote,
+    ).catch((err) => console.error('Erro ao enriquecer plano com IA:', err));
+
+    this.backfillRecentActivities(goal.userId, startWeek);
+  }
+
+  private async buildAndSavePlanWeeks(
+    goal: Goal,
+    profile: AthleteProfile,
+    options: {
+      startDate: Date;
+      includeWeekOneBenchmark: boolean;
+      onPlanSaved?: (plan: TrainingPlan) => void;
+    },
+  ): Promise<GeneratedPlanWeeks> {
+    const startWeek = this.getWeekStart(options.startDate);
     const pattern = profile.pattern;
     const preferences = this.buildWorkoutPreferences(pattern);
     const raceKm = goal.targetDistance / 1000;
@@ -773,8 +1010,9 @@ export class TrainingPlansService {
     const ageMaxLongRunKm = ageAdjustment?.maxLongRunKm;
     const ageMaxWeeklyKm = ageAdjustment?.maxWeeklyKm;
     const benchmarkComposition =
-      !profile.recentForm?.hasData ||
-      this.isBenchmarkInconsistentMaintained(goal, profile)
+      options.includeWeekOneBenchmark &&
+      (!profile.recentForm?.hasData ||
+        this.isBenchmarkInconsistentMaintained(goal, profile))
         ? benchmarkCompositionForAge(profile.age)
         : null;
 
@@ -883,6 +1121,7 @@ export class TrainingPlansService {
       });
 
       const savedPlan = await this.planRepository.save(plan);
+      options.onPlanSaved?.(savedPlan);
 
       for (const session of sessions) {
         session.planId = savedPlan.id;
@@ -916,20 +1155,16 @@ export class TrainingPlansService {
       plans[0].coachNotes = firstWeekNotes;
     }
 
-    this.enrichPlanWithAi(
-      goal,
-      profile,
-      paces,
-      plans,
-      summaries,
-      assessment,
-      targetNote,
-      patternNote,
-    ).catch((err) => console.error('Erro ao enriquecer plano com IA:', err));
+    return { plans, summaries, paces, assessment, targetNote, patternNote };
+  }
 
-    this.backfillRecentActivities(goal.userId, startWeek);
-
-    return { plans };
+  private nextMonday(date: Date): Date {
+    const next = new Date(date);
+    const day = next.getDay();
+    const daysToAdd = day === 0 ? 1 : 8 - day;
+    next.setDate(next.getDate() + daysToAdd);
+    next.setHours(0, 0, 0, 0);
+    return next;
   }
 
   private recentActivitiesFor(

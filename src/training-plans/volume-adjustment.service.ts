@@ -44,6 +44,7 @@ export class VolumeAdjustmentService {
       relations: ['sessions'],
     });
     if (!plan) return;
+    if (plan.kind === 'benchmark') return;
 
     const currentWeekStart = this.getWeekStart(new Date());
     if (plan.weekStart !== currentWeekStart.toISOString()) return;

@@ -456,6 +456,7 @@ function goalSetup(profile: AthleteProfile, existingGoal?: Goal) {
   const trainingPlansService = {
     regenerateFromGoal: jest.fn(() => Promise.resolve({ plans: [] })),
     startBenchmarkCycle: jest.fn(() => Promise.resolve(null)),
+    generatePlanAfterBenchmark: jest.fn(() => Promise.resolve(null)),
     hasCompletedSessions: jest.fn(() => Promise.resolve(false)),
     deletePlansForGoal: jest.fn(),
   };
@@ -1001,5 +1002,118 @@ describe('GoalsService.create e update com Avaliação', () => {
     expect(updated?.daysPerWeek).toBe(3);
     expect(goalRepository.save).toHaveBeenCalledTimes(1);
     expect(trainingPlansService.regenerateFromGoal).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('GoalsService.retry', () => {
+  const validId = '11111111-1111-4111-8111-111111111111';
+
+  function retryGoal(overrides: Partial<Goal> = {}): Goal {
+    return {
+      id: validId,
+      userId: 'user-1',
+      title: 'Meta',
+      targetDistance: 10000,
+      targetDate: '2027-12-20T12:00:00.000Z',
+      discipline: 'Rua',
+      currentProgress: 0,
+      status: 'plan_failed',
+      threeKmTime: 900,
+      threeKmVerifiedAt: new Date('2026-09-15T12:00:00.000Z'),
+      milestones: [],
+      ...overrides,
+    } as Goal;
+  }
+
+  it('retry em plan_failed refaz o Plano e devolve a Meta', async () => {
+    const goal = retryGoal();
+    const { service, trainingPlansService } = goalSetup(makeProfile(), goal);
+    trainingPlansService.generatePlanAfterBenchmark.mockImplementation(() => {
+      goal.status = 'active';
+      return Promise.resolve(goal);
+    });
+
+    const result = await service.retry(validId, 'user-1');
+
+    expect(
+      trainingPlansService.generatePlanAfterBenchmark,
+    ).toHaveBeenCalledWith(validId, 'user-1');
+    expect(result?.id).toBe(validId);
+    expect(result?.status).toBe('active');
+  });
+
+  it('mantém plan_failed e devolve a Meta quando a nova geração falha', async () => {
+    const goal = retryGoal();
+    const { service, trainingPlansService } = goalSetup(makeProfile(), goal);
+    trainingPlansService.generatePlanAfterBenchmark.mockResolvedValue(goal);
+
+    const result = await service.retry(validId, 'user-1');
+
+    expect(
+      trainingPlansService.generatePlanAfterBenchmark,
+    ).toHaveBeenCalledWith(validId, 'user-1');
+    expect(result?.status).toBe('plan_failed');
+  });
+
+  it('devolve 404 GOAL_NOT_FOUND para Meta inexistente, malformada ou de outro atleta', async () => {
+    const missing = goalSetup(makeProfile());
+    const malformed = goalSetup(makeProfile(), retryGoal());
+
+    for (const [service, id] of [
+      [missing.service, validId],
+      [missing.service, 'nao-e-uuid'],
+      [malformed.service, 'nao-e-uuid'],
+    ] as const) {
+      const error = await service
+        .retry(id, 'user-1')
+        .catch((caught: unknown) => caught);
+      expect((error as { getStatus: () => number }).getStatus()).toBe(404);
+      expect(
+        (error as { getResponse: () => { code?: string } }).getResponse().code,
+      ).toBe('GOAL_NOT_FOUND');
+    }
+    expect(
+      missing.trainingPlansService.generatePlanAfterBenchmark,
+    ).not.toHaveBeenCalled();
+
+    const otherAthlete = goalSetup(makeProfile());
+    otherAthlete.goalRepository.findOne.mockResolvedValue(null);
+    const error = await otherAthlete.service
+      .retry(validId, 'user-2')
+      .catch((caught: unknown) => caught);
+    expect((error as { getStatus: () => number }).getStatus()).toBe(404);
+    expect(
+      (error as { getResponse: () => { code?: string } }).getResponse().code,
+    ).toBe('GOAL_NOT_FOUND');
+    expect(
+      otherAthlete.trainingPlansService.generatePlanAfterBenchmark,
+    ).not.toHaveBeenCalled();
+  });
+
+  it('recusa retry em estado sem retry com 400 GOAL_NOT_RETRYABLE', async () => {
+    for (const status of [
+      'pending_benchmark',
+      'benchmark_failed',
+      'active',
+      'completed',
+      'superseded',
+    ] as const) {
+      const { service, trainingPlansService } = goalSetup(
+        makeProfile(),
+        retryGoal({ status }),
+      );
+
+      const error = await service
+        .retry(validId, 'user-1')
+        .catch((caught: unknown) => caught);
+
+      expect((error as { getStatus: () => number }).getStatus()).toBe(400);
+      expect(
+        (error as { getResponse: () => { code?: string } }).getResponse().code,
+      ).toBe('GOAL_NOT_RETRYABLE');
+      expect(
+        trainingPlansService.generatePlanAfterBenchmark,
+      ).not.toHaveBeenCalled();
+    }
   });
 });

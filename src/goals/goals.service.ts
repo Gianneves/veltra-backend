@@ -22,6 +22,8 @@ import {
 } from './goal-assessment';
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 interface GoalDraft extends GoalAssessmentDraft {
   title: string;
@@ -280,6 +282,40 @@ export class GoalsService {
       await this.trainingPlansService.deletePlansForGoal(userId, id, manager);
 
       return { deleted: true, id };
+    });
+  }
+
+  async retry(id: string, userId: string): Promise<Goal> {
+    if (!UUID_PATTERN.test(id)) {
+      throw this.goalNotFound();
+    }
+
+    const goal = await this.findOne(id, userId);
+    if (!goal) {
+      throw this.goalNotFound();
+    }
+    if (goal.status !== 'plan_failed') {
+      throw this.goalNotRetryable();
+    }
+
+    const generated =
+      await this.trainingPlansService.generatePlanAfterBenchmark(id, userId);
+    const refreshed = await this.findOne(id, userId);
+    return refreshed ?? generated ?? goal;
+  }
+
+  private goalNotFound(): NotFoundException {
+    return new NotFoundException({
+      code: 'GOAL_NOT_FOUND',
+      message: 'Meta não encontrada.',
+    });
+  }
+
+  private goalNotRetryable(): BadRequestException {
+    return new BadRequestException({
+      code: 'GOAL_NOT_RETRYABLE',
+      message:
+        'Esta Meta não está em um estado que permite tentar novamente agora.',
     });
   }
 
