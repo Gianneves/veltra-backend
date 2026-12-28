@@ -674,6 +674,7 @@ export class CoachService {
           `- ${workout.date} · ${workout.name} · ${workout.completed ? 'concluído' : 'planejado'}${exercises ? ` · ${exercises}` : ''}`,
         );
       }
+    }
     const bodyMeasurements =
       await this.bodyMeasurementsService.getSnapshot(userId);
     if (bodyMeasurements) {
