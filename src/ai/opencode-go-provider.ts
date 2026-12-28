@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { ChatOpenAI, OpenAIEmbeddings } from '@langchain/openai';
+import { randomUUID } from 'crypto';
 import {
   AiProvider,
   PRIMARY_AI_PROVIDER,
@@ -18,9 +19,12 @@ const PROVIDER_NAME: AiProviderName = PRIMARY_AI_PROVIDER;
 const BASE_URL = 'https://opencode.ai/inference/go/openai/v1';
 const DEFAULT_MODEL = 'deepseek-v4.1-flash';
 const DEFAULT_EMBEDDING_MODEL = 'text-embedding-3-small';
+const CLIENT_USER_AGENT = 'veltra-coach/1.0';
 
 @Injectable()
 export class OpenCodeGoProvider extends AiProvider {
+  private readonly sessionId = randomUUID();
+
   constructor(private readonly modelRouter: AiModelRouter) {
     super();
   }
@@ -115,7 +119,13 @@ export class OpenCodeGoProvider extends AiProvider {
       temperature: request.temperature,
       maxTokens: request.maxTokens,
       streamUsage: false,
-      configuration: { baseURL: BASE_URL },
+      configuration: {
+        baseURL: BASE_URL,
+        defaultHeaders: {
+          'x-opencode-session': this.sessionId,
+          'User-Agent': CLIENT_USER_AGENT,
+        },
+      },
     });
   }
 
