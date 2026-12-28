@@ -720,25 +720,19 @@ export class WeeklyReviewsService {
     const strengthWorkoutsPromise = strengthWorkouts
       ? Promise.resolve(strengthWorkouts)
       : this.strengthWorkoutsFor(userId, window);
-    const [profile, achievementResult, nextWeeks, recentActivities, workouts] =
-      await Promise.all([
-        this.athleteProfileService.build(userId, goal ?? undefined),
-        this.achievementsService.getAchievements(userId),
-        this.nextWeeksFor(userId, window.weekStart, goal),
-        this.recentActivitiesFor(userId, now),
-        strengthWorkoutsPromise,
-      ]);
     const [
       profile,
       achievementResult,
       nextWeeks,
       recentActivities,
+      workouts,
       bodyMeasurements,
     ] = await Promise.all([
       this.athleteProfileService.build(userId, goal ?? undefined),
       this.achievementsService.getAchievements(userId),
       this.nextWeeksFor(userId, window.weekStart, goal),
       this.recentActivitiesFor(userId, now),
+      strengthWorkoutsPromise,
       this.bodyMeasurementsService.getSnapshot(userId),
     ]);
     const recentActivitySummary = buildRecentActivitySummary({

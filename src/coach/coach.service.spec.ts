@@ -247,6 +247,7 @@ describe('CoachService', () => {
         { provide: AthleteProfileService, useValue: athleteProfileService },
         { provide: AiService, useValue: aiService },
         { provide: HealthAlertsService, useValue: healthAlertsService },
+        { provide: BodyMeasurementsService, useValue: bodyMeasurementsService },
         {
           provide: StrengthWorkoutsService,
           useValue: strengthWorkoutsService,
@@ -439,6 +440,8 @@ describe('CoachService', () => {
       /nunca[\s\S]{0,60}(cria|crie|criar|altera|altere|alterar|propõe|proponha|propor)[\s\S]{0,40}Treino de força/i,
     );
     expect(prompt).toMatch(/Propostas[\s\S]{0,100}Sessões de corrida/i);
+  });
+
   it('inclui o bloco de Medidas corporais e a regra no contexto do chat e no streaming sem chamada nova de IA', async () => {
     const snapshot: BodyMeasurementsSnapshot = {
       current: {

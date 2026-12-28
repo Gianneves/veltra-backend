@@ -779,6 +779,7 @@ export function buildWeeklyReviewInputHash(
     input.strengthWorkouts,
     input.weekStart,
     input.weekEnd,
+  );
   const bodyMeasurements = normalizeBodyMeasurementsSnapshot(
     input.bodyMeasurements,
   );

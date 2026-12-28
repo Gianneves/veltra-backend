@@ -7,6 +7,7 @@ import {
   type AiProviderRequest,
 } from './ai-provider';
 import type { HealthRisk } from 'src/health-guidance/health-risk';
+import { BODY_MEASUREMENTS_RULES } from 'src/body-measurements/body-measurements-context';
 import { CRITICAL_EVIDENCE_RULES } from './evidence-rules';
 import { EmbeddingProvider } from './embedding-provider';
 import {
