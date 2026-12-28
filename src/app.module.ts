@@ -21,6 +21,7 @@ import { HealthModule } from './health/health.module';
 import { HealthGuidanceModule } from './health-guidance/health-guidance.module';
 import { WeeklyReviewsModule } from './weekly-reviews/weekly-reviews.module';
 import { BodyMeasurementsModule } from './body-measurements/body-measurements.module';
+import { ExerciseCatalogModule } from './exercise-catalog/exercise-catalog.module';
 
 @Module({
   imports: [
@@ -63,6 +64,7 @@ import { BodyMeasurementsModule } from './body-measurements/body-measurements.mo
     WeeklyReviewsModule,
     CoachUpdatesModule,
     BodyMeasurementsModule,
+    ExerciseCatalogModule,
   ],
   controllers: [],
   providers: [
