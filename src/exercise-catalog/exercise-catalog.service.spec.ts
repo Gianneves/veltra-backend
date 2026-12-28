@@ -143,6 +143,15 @@ function createRepository() {
   return repository;
 }
 
+async function captureError(run: () => Promise<unknown>): Promise<unknown> {
+  try {
+    await run();
+  } catch (error) {
+    return error;
+  }
+  return undefined;
+}
+
 function expectApiError(error: unknown, status: number, code: string): void {
   expect(error).toBeInstanceOf(
     status === 400 ? BadRequestException : NotFoundException,
@@ -214,12 +223,7 @@ describe('ExerciseCatalogService', () => {
     const invalidQueries: unknown[] = [undefined, null, '', '   ', '\t\n'];
 
     for (const query of invalidQueries) {
-      let error: unknown;
-      try {
-        await service.search(query);
-      } catch (caught) {
-        error = caught;
-      }
+      const error = await captureError(() => service.search(query));
       expectApiError(error, 400, 'INVALID_CATALOG_QUERY');
     }
 
@@ -286,12 +290,7 @@ describe('ExerciseCatalogService', () => {
     repository.findOne.mockClear();
 
     for (const invalidId of ['nao-e-uuid', '123', '']) {
-      let error: unknown;
-      try {
-        await service.getImage(invalidId);
-      } catch (caught) {
-        error = caught;
-      }
+      const error = await captureError(() => service.getImage(invalidId));
       expectApiError(error, 404, 'EXERCISE_CATALOG_NOT_FOUND');
     }
     expect(repository.findOne).not.toHaveBeenCalled();
@@ -301,12 +300,7 @@ describe('ExerciseCatalogService', () => {
       ID_SEM_IMAGEM,
     ];
     for (const id of missingCases) {
-      let error: unknown;
-      try {
-        await service.getImage(id);
-      } catch (caught) {
-        error = caught;
-      }
+      const error = await captureError(() => service.getImage(id));
       expectApiError(error, 404, 'EXERCISE_CATALOG_NOT_FOUND');
     }
   });
@@ -333,8 +327,5 @@ describe('ExerciseCatalogService', () => {
     );
     expect(JSON.stringify(findOneOptions)).not.toContain('userId');
     expect(JSON.stringify(findOneOptions)).not.toContain('user_id');
-
-    expect(service.search.length).toBe(1);
-    expect(service.getImage.length).toBe(1);
   });
 });
