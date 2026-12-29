@@ -21,6 +21,7 @@ import { HealthModule } from './health/health.module';
 import { HealthGuidanceModule } from './health-guidance/health-guidance.module';
 import { WeeklyReviewsModule } from './weekly-reviews/weekly-reviews.module';
 import { BodyMeasurementsModule } from './body-measurements/body-measurements.module';
+import { TrainingVolumeModule } from './training-volume/training-volume.module';
 import { ExerciseCatalogModule } from './exercise-catalog/exercise-catalog.module';
 import { HealthConditionsModule } from './health-conditions/health-conditions.module';
 
