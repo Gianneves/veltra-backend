@@ -49,6 +49,9 @@ export class User {
   bodyMeasurementsConsentAt?: Date | null;
 
   @Column({ type: 'timestamptz', nullable: true })
+  healthConditionConsentAt?: Date | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
   coachShortcutStartedAt?: Date | null;
 
   @CreateDateColumn({ type: 'timestamptz' })
