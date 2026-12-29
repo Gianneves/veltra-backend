@@ -135,7 +135,7 @@ function addDaysLocal(date: Date, days: number): Date {
   return copy;
 }
 
-function windowForWeekStart(weekStart: Date): TrainingWeekWindow {
+export function windowForWeekStart(weekStart: Date): TrainingWeekWindow {
   const weekEnd = addDaysLocal(weekStart, 7);
   return { weekStart, weekEnd };
 }
@@ -177,6 +177,13 @@ function sumRunMeters(activities: TrainingVolumeRunInput[]): number {
   );
 }
 
+export function runMetersInWeek(
+  activities: TrainingVolumeRunInput[],
+  window: TrainingWeekWindow,
+): number {
+  return sumRunMeters(runActivitiesInWindow(activities, window));
+}
+
 function completedWorkoutsInWindow(
   workouts: TrainingVolumeStrengthWorkoutInput[],
   window: TrainingWeekWindow,
@@ -207,6 +214,13 @@ function sumStrengthSets(
   workouts: TrainingVolumeStrengthWorkoutInput[],
 ): number {
   return workouts.reduce((sum, workout) => sum + workoutSets(workout), 0);
+}
+
+export function strengthSetsInWeek(
+  workouts: TrainingVolumeStrengthWorkoutInput[],
+  window: TrainingWeekWindow,
+): number {
+  return sumStrengthSets(completedWorkoutsInWindow(workouts, window));
 }
 
 function frequencyTrigger(
@@ -268,9 +282,7 @@ export function buildExcessAlert(
   const window = windowForWeekStart(input.weekStart);
   const reasons: ExcessAlertReason[] = [];
 
-  const actualRun = sumRunMeters(
-    runActivitiesInWindow(input.activities, window),
-  );
+  const actualRun = runMetersInWeek(input.activities, window);
 
   if (input.hasPlan && input.plannedMeters !== null) {
     const planned = input.plannedMeters;
@@ -300,9 +312,7 @@ export function buildExcessAlert(
     }
   }
 
-  const actualSets = sumStrengthSets(
-    completedWorkoutsInWindow(input.strengthWorkouts, window),
-  );
+  const actualSets = strengthSetsInWeek(input.strengthWorkouts, window);
   const previousStrength = [1, 2, 3].map((weeksAgo) =>
     completedWorkoutsInWindow(
       input.strengthWorkouts,

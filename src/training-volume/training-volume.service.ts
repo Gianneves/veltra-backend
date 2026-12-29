@@ -18,7 +18,10 @@ import {
   buildExcessAlert,
   localDateOnly,
   resolveTrainingWeekWindow,
+  runMetersInWeek,
   startOfLocalWeek,
+  strengthSetsInWeek,
+  windowForWeekStart,
   type ExcessAlert,
   type TrainingWeekWindow,
   type WeeklyCheckInLevel,
@@ -128,8 +131,8 @@ export class TrainingVolumeService {
       }),
     ]);
 
-    const actualMeters = this.runMetersInWeek(activities, window);
-    const strengthSets = this.strengthSetsInWeek(workouts, window);
+    const actualMeters = runMetersInWeek(activities, window);
+    const strengthSets = strengthSetsInWeek(workouts, window);
     const excessAlert = buildExcessAlert({
       weekStart: window.weekStart,
       activities,
@@ -156,8 +159,7 @@ export class TrainingVolumeService {
   ): Promise<WeeklyCheckInsView> {
     const currentStart = startOfLocalWeek(now);
     const currentIso = currentStart.toISOString();
-    const weekEnd = new Date(currentStart.getTime());
-    weekEnd.setDate(weekEnd.getDate() + 7);
+    const { weekEnd } = windowForWeekStart(currentStart);
 
     const rows = await this.checkInRepository.find({
       where: { userId },
@@ -166,7 +168,6 @@ export class TrainingVolumeService {
     const currentRow = rows.find((row) => row.weekStart === currentIso) ?? null;
     const history = rows
       .filter((row) => row.weekStart < currentIso)
-      .sort((a, b) => b.weekStart.localeCompare(a.weekStart))
       .map((row) => this.toCheckInView(row, now));
 
     return {
@@ -213,32 +214,46 @@ export class TrainingVolumeService {
       where: { userId, weekStart: weekStartIso },
     });
     if (existing) {
-      existing.level = level;
-      existing.note = note;
-      const saved = await this.checkInRepository.save(existing);
+      const saved = await this.persistCheckIn(existing, level, note);
       return this.toCheckInView(saved, now);
     }
 
+    const saved = await this.createCheckIn(userId, weekStartIso, level, note);
+    return this.toCheckInView(saved, now);
+  }
+
+  private persistCheckIn(
+    row: WeeklyCheckIn,
+    level: WeeklyCheckInLevel,
+    note: string | null,
+  ): Promise<WeeklyCheckIn> {
+    row.level = level;
+    row.note = note;
+    return this.checkInRepository.save(row);
+  }
+
+  private async createCheckIn(
+    userId: string,
+    weekStart: string,
+    level: WeeklyCheckInLevel,
+    note: string | null,
+  ): Promise<WeeklyCheckIn> {
     const created = this.checkInRepository.create({
       userId,
-      weekStart: weekStartIso,
+      weekStart,
       level,
       note,
     });
     try {
-      const saved = await this.checkInRepository.save(created);
-      return this.toCheckInView(saved, now);
+      return await this.checkInRepository.save(created);
     } catch (err) {
       if (!this.isUniqueViolation(err)) throw err;
 
       const concurrent = await this.checkInRepository.findOne({
-        where: { userId, weekStart: weekStartIso },
+        where: { userId, weekStart },
       });
       if (!concurrent) throw err;
-      concurrent.level = level;
-      concurrent.note = note;
-      const saved = await this.checkInRepository.save(concurrent);
-      return this.toCheckInView(saved, now);
+      return this.persistCheckIn(concurrent, level, note);
     }
   }
 
@@ -319,49 +334,10 @@ export class TrainingVolumeService {
       .reduce((sum, session) => sum + (session.plannedDistance ?? 0), 0);
   }
 
-  private runMetersInWeek(
-    activities: Activity[],
-    window: TrainingWeekWindow,
-  ): number {
-    return activities
-      .filter((activity) => {
-        if (!RUN_SPORTS.includes(activity.sport_type)) return false;
-        const date = activity.start_date;
-        return (
-          date instanceof Date &&
-          date.getTime() >= window.weekStart.getTime() &&
-          date.getTime() < window.weekEnd.getTime()
-        );
-      })
-      .reduce((sum, activity) => sum + (activity.distance ?? 0), 0);
-  }
-
-  private strengthSetsInWeek(
-    workouts: StrengthWorkout[],
-    window: TrainingWeekWindow,
-  ): number {
-    const start = localDateOnly(window.weekStart);
-    const end = localDateOnly(window.weekEnd);
-    return workouts
-      .filter(
-        (workout) =>
-          workout.completed && workout.date >= start && workout.date < end,
-      )
-      .reduce(
-        (sum, workout) =>
-          sum +
-          (workout.exercises ?? []).reduce(
-            (exerciseSum, exercise) => exerciseSum + (exercise.sets ?? 0),
-            0,
-          ),
-        0,
-      );
-  }
-
   private toCheckInView(row: WeeklyCheckIn, now: Date): WeeklyCheckInView {
-    const start = new Date(row.weekStart);
-    const end = new Date(start.getTime());
-    end.setDate(end.getDate() + 7);
+    const { weekStart: start, weekEnd: end } = windowForWeekStart(
+      new Date(row.weekStart),
+    );
     const editable =
       now.getTime() >= start.getTime() && now.getTime() < end.getTime();
 

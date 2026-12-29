@@ -1258,6 +1258,30 @@ describe('TrainingVolumeService', () => {
       );
       expect(harness.state.checkIns).toHaveLength(0);
 
+      const withExisting = createHarness({
+        checkIns: [
+          {
+            id: 'existing-checkin',
+            userId: 'user-1',
+            weekStart: WEEK_START_ISO,
+            level: 'adequado',
+            note: 'mantida',
+          },
+        ],
+      });
+      const before = withExisting.state.checkIns.map((row) => ({ ...row }));
+      await expectHttpError(
+        withExisting.service.saveCheckIn(
+          'user-1',
+          WEEK_START_ISO,
+          { level: 'leve', note: 'a'.repeat(501) },
+          NOW,
+        ),
+        400,
+        'INVALID_CHECKIN',
+      );
+      expect(withExisting.state.checkIns).toEqual(before);
+
       const boundary = await harness.service.saveCheckIn(
         'user-1',
         WEEK_START_ISO,
