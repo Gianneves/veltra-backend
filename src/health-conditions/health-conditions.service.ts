@@ -4,7 +4,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { IsNull, Repository } from 'typeorm';
 import { User } from 'src/users/entities/user.entity';
 import type { CreateHealthConditionDto } from './dto/create-health-condition.dto';
 import type { UpdateHealthConditionDto } from './dto/update-health-condition.dto';
@@ -45,9 +45,10 @@ export class HealthConditionsService {
   ): Promise<HealthConditionsView> {
     const user = await this.findUserConsent(userId);
     if (user && !user.healthConditionConsentAt) {
-      await this.userRepository.update(user.id, {
-        healthConditionConsentAt: now,
-      });
+      await this.userRepository.update(
+        { id: user.id, healthConditionConsentAt: IsNull() },
+        { healthConditionConsentAt: now },
+      );
     }
     return this.getView(userId);
   }

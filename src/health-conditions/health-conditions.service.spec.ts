@@ -1,6 +1,7 @@
 import { HttpException, Logger } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { FindOperator } from 'typeorm';
 import { User } from 'src/users/entities/user.entity';
 import { HealthConditionsService } from './health-conditions.service';
 import { HealthCondition } from './entities/health-condition.entity';
@@ -28,7 +29,7 @@ interface DbState {
   conditions: StoredCondition[];
 }
 
-const PRD_CATEGORIES = [
+const PRD_CATEGORIES: { value: HealthConditionCategory; label: string }[] = [
   {
     value: 'musculoskeletal_injury',
     label: 'Lesão ou dor musculoesquelética em recuperação',
@@ -52,9 +53,16 @@ function matchesWhere(
   row: Record<string, unknown>,
   where: Record<string, unknown>,
 ): boolean {
-  return Object.entries(where).every(
-    ([key, expected]) => row[key] === expected,
-  );
+  return Object.entries(where).every(([key, expected]) => {
+    const actual = row[key];
+    if (expected instanceof FindOperator) {
+      const operator = expected as unknown as { _type?: string; type?: string };
+      const type = operator._type ?? operator.type;
+      if (type === 'isNull') return actual === null || actual === undefined;
+      throw new Error(`FindOperator não suportado no dublê: ${type}`);
+    }
+    return actual === expected;
+  });
 }
 
 function createHarness(initial: {
@@ -93,7 +101,7 @@ function createHarness(initial: {
         state.users = state.users.map((user) => {
           if (user.id !== criteria.id) return user;
           affected += 1;
-          return { ...user, ...partial };
+          return { ...user, ...partial } as User;
         });
         return Promise.resolve({ affected });
       },
@@ -153,12 +161,22 @@ function createHarness(initial: {
       },
     ),
     update: jest.fn(
-      (id: string, partial: Partial<User>): Promise<{ affected: number }> => {
+      (
+        criteria: string | Record<string, unknown>,
+        partial: Partial<User>,
+      ): Promise<{ affected: number }> => {
         let affected = 0;
         state.users = state.users.map((user) => {
-          if (user.id !== id) return user;
+          const matches =
+            typeof criteria === 'string'
+              ? user.id === criteria
+              : matchesWhere(
+                  user as unknown as Record<string, unknown>,
+                  criteria,
+                );
+          if (!matches) return user;
           affected += 1;
-          return { ...user, ...partial };
+          return { ...user, ...partial } as User;
         });
         return Promise.resolve({ affected });
       },
@@ -501,7 +519,7 @@ describe('HealthConditionsService', () => {
           ...user('user-1', NOW),
           healthConsentAt: first,
           bodyMeasurementsConsentAt: second,
-        },
+        } as User,
         user('user-2', NOW),
       ],
       conditions: [
@@ -897,7 +915,7 @@ describe('HealthConditionsService', () => {
           ...user('user-1', NOW),
           healthConsentAt,
           bodyMeasurementsConsentAt: measurementConsentAt,
-        },
+        } as User,
       ],
     });
     const service = await buildService(harness);
